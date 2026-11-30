@@ -4,6 +4,7 @@
 //! database types defined here; callers keep them in the OS keychain.
 
 mod app_awareness;
+mod comfy;
 mod db;
 mod gguf;
 mod llama;
@@ -16,6 +17,10 @@ mod tokens;
 mod tools;
 mod types;
 
+pub use comfy::{
+    batch_warning, build_prompt, missing_class_types, parse_workflow, parse_workflow_with_info,
+    CreateOutput, CreateRun, InputValue, ParsedWorkflow, StoredWorkflow, WorkflowInput, WorkflowOutput,
+};
 pub use app_awareness::{
     open_tab_name, propose_setting, provider_key_line, quant_label, setting_is_forbidden,
     settings_report, SettingProposal, SettingSnapshot, SettingValue,

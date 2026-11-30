@@ -6,8 +6,8 @@ use uuid::Uuid;
 use std::collections::HashMap;
 
 use crate::{
-    AppSettings, Attachment, Chat, ChatMessage, ChatSettings, ChatSummary, CoreError, FeedbackEntry,
-    ProviderId,
+    AppSettings, Attachment, Chat, ChatMessage, ChatSettings, ChatSummary, CoreError, CreateOutput,
+    CreateRun, FeedbackEntry, ProviderId, StoredWorkflow,
 };
 
 pub fn now_stamp() -> String {
@@ -125,6 +125,26 @@ impl Store {
             CREATE TABLE IF NOT EXISTS model_prefs (
                 model_id TEXT PRIMARY KEY,
                 context_length INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS workflows (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                format TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                inputs_json TEXT NOT NULL,
+                outputs_json TEXT NOT NULL,
+                missing_json TEXT NOT NULL,
+                graph_path TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS create_runs (
+                id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                error TEXT NOT NULL,
+                outputs_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS feedback (
                 id TEXT PRIMARY KEY,
@@ -570,6 +590,112 @@ impl Store {
             .execute(&format!("ALTER TABLE {table} ADD COLUMN {definition}"), [])?;
         Ok(())
     }
+}
+
+impl Store {
+    pub fn insert_workflow(&self, workflow: &StoredWorkflow) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO workflows (id, name, format, kind, tags_json, inputs_json, outputs_json, missing_json, graph_path, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                workflow.id,
+                workflow.name,
+                workflow.format,
+                workflow.kind,
+                serde_json::to_string(&workflow.tags)?,
+                serde_json::to_string(&workflow.inputs)?,
+                serde_json::to_string(&workflow.outputs)?,
+                serde_json::to_string(&workflow.missing_nodes)?,
+                workflow.graph_path,
+                workflow.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_workflows(&self) -> Result<Vec<StoredWorkflow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, format, kind, tags_json, inputs_json, outputs_json, missing_json, graph_path, created_at
+             FROM workflows ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], workflow_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn set_workflow_tags(&self, id: &str, tags: &[String]) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE workflows SET tags_json = ?1 WHERE id = ?2",
+            params![serde_json::to_string(tags)?, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_workflow(&self, id: &str) -> Result<(), CoreError> {
+        self.conn.execute("DELETE FROM workflows WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn insert_run(&self, run: &CreateRun) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO create_runs (id, workflow_id, status, error, outputs_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                run.id,
+                run.workflow_id,
+                run.status,
+                run.error,
+                serde_json::to_string(&run.outputs)?,
+                run.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_run(&self, id: &str, status: &str, error: &str, outputs: &[CreateOutput]) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE create_runs SET status = ?1, error = ?2, outputs_json = ?3 WHERE id = ?4",
+            params![status, error, serde_json::to_string(outputs)?, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_runs(&self, workflow_id: &str) -> Result<Vec<CreateRun>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, workflow_id, status, error, outputs_json, created_at FROM create_runs
+             WHERE workflow_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![workflow_id], |row| {
+            let outputs: String = row.get(4)?;
+            Ok(CreateRun {
+                id: row.get(0)?,
+                workflow_id: row.get(1)?,
+                status: row.get(2)?,
+                error: row.get(3)?,
+                outputs: serde_json::from_str(&outputs).unwrap_or_default(),
+                created_at: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+}
+
+fn workflow_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredWorkflow> {
+    let tags: String = row.get(4)?;
+    let inputs: String = row.get(5)?;
+    let outputs: String = row.get(6)?;
+    let missing: String = row.get(7)?;
+    Ok(StoredWorkflow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        format: row.get(2)?,
+        kind: row.get(3)?,
+        tags: serde_json::from_str(&tags).unwrap_or_default(),
+        inputs: serde_json::from_str(&inputs).unwrap_or_default(),
+        outputs: serde_json::from_str(&outputs).unwrap_or_default(),
+        missing_nodes: serde_json::from_str(&missing).unwrap_or_default(),
+        graph_path: row.get(8)?,
+        created_at: row.get(9)?,
+    })
 }
 
 fn appearance_name(appearance: crate::Appearance) -> &'static str {

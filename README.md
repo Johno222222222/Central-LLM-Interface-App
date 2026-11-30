@@ -43,7 +43,9 @@ If you already run llama-server yourself, paste its URL under **Local runtime** 
 
 App tools, on by default in the Tools menu, let a chat read the open tab, settings, models, chats, and the local server. A settings change shows the old and new value and waits for Approve. It cannot see or write API keys, and it cannot turn on Shell or Files.
 
-Each assistant reply shows a live timer while it is working, including thinking and each tool call. When it ends, the line says Done, Stopped, Cut off (context limit or max tokens), or Error. The next milestone is v0.2 Create with ComfyUI. Desktop control stays later. The last milestone is the smart context helper.
+Each assistant reply shows a live timer while it is working, including thinking and each tool call. When it ends, the line says Done, Stopped, Cut off (context limit or max tokens), or Error.
+
+Create imports a ComfyUI workflow and files it under Image, Video, Music, or 3D. Start ComfyUI Desktop first. In Settings, set the host, port (usually 8188), and the install path, then choose Check connection. There is no Update ComfyUI button. Built-in recipes come later. The last milestone is the smart context helper. Desktop control stays later.
 
 ## Run from source
 

@@ -15,8 +15,12 @@ import {
   type ScreenId,
   type ProviderId,
   type ProviderStatus,
+  type ComfyStatus,
+  type CreateProgress,
+  type CreateRun,
   type RuntimeStatus,
   type SendStarted,
+  type StoredWorkflow,
   type ToolStep,
 } from "./types";
 
@@ -94,6 +98,15 @@ export const api = {
   saveWebSearchKey,
   clearWebSearchKey,
   testWebSearch,
+  comfyStatus,
+  importWorkflow,
+  listWorkflows,
+  deleteWorkflow,
+  setWorkflowTags,
+  listCreateRuns,
+  runWorkflow,
+  installNodePack,
+  revealInFolder,
 };
 
 async function getSettings(): Promise<AppSettings> {
@@ -288,6 +301,70 @@ async function clearWebSearchKey(): Promise<void> {
     return;
   }
   await invoke("clear_web_search_key");
+}
+
+async function comfyStatus(): Promise<ComfyStatus> {
+  if (!isTauri()) {
+    return {
+      connected: false,
+      detail: "ComfyUI Desktop is not running at http://127.0.0.1:8188. Start Desktop, then check again. This app does not update that install.",
+      nodeCount: 0,
+    };
+  }
+  return invoke("comfy_status");
+}
+
+async function importWorkflow(path: string): Promise<StoredWorkflow> {
+  if (!isTauri()) throw new Error("Import a workflow from the Windows app.");
+  return invoke("import_workflow", { path });
+}
+
+async function listWorkflows(): Promise<StoredWorkflow[]> {
+  if (!isTauri()) return structuredClone(previewWorkflows);
+  return invoke("list_workflows");
+}
+
+async function deleteWorkflow(id: string): Promise<void> {
+  if (!isTauri()) {
+    previewWorkflows = previewWorkflows.filter((item) => item.id !== id);
+    return;
+  }
+  await invoke("delete_workflow", { id });
+}
+
+async function setWorkflowTags(id: string, tags: string[]): Promise<void> {
+  if (!isTauri()) {
+    const workflow = previewWorkflows.find((item) => item.id === id);
+    if (workflow) workflow.tags = tags;
+    return;
+  }
+  await invoke("set_workflow_tags", { id, tags });
+}
+
+async function listCreateRuns(workflowId: string): Promise<CreateRun[]> {
+  if (!isTauri()) return [];
+  return invoke("list_create_runs", { workflowId });
+}
+
+async function runWorkflow(workflowId: string, values: { nodeId: string; name: string; value: unknown }[]): Promise<CreateRun> {
+  if (!isTauri()) throw new Error("ComfyUI Desktop is not running. Start it, then try Create again.");
+  return invoke("run_workflow", { workflowId, values });
+}
+
+async function installNodePack(gitUrl: string): Promise<string> {
+  if (!isTauri()) throw new Error("Node packs install from the Windows app.");
+  return invoke("install_node_pack", { gitUrl });
+}
+
+async function revealInFolder(path: string): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("reveal_in_folder", { path });
+}
+
+export async function onCreateProgress(handler: (event: CreateProgress) => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const unlisten = await listen<CreateProgress>("create-progress", (event) => handler(event.payload));
+  return unlisten;
 }
 
 async function testWebSearch(): Promise<string> {
@@ -571,6 +648,24 @@ const seededReply = [
   "",
   "Switch models between turns from the picker. This thread stays on this computer.",
 ].join("\n");
+
+let previewWorkflows: StoredWorkflow[] = [
+  {
+    id: "preview-mesh",
+    name: "Image to mesh",
+    format: "api",
+    kind: "3d",
+    tags: ["sample"],
+    inputs: [
+      { nodeId: "1", name: "image", kind: "image", label: "Image", defaultValue: "", options: [] },
+      { nodeId: "2", name: "batch_size", kind: "number", label: "Batch size", defaultValue: 1, min: 1, max: 8, options: [] },
+    ],
+    outputs: [{ nodeId: "3", kind: "3d" }],
+    missingNodes: ["Pixal3D"],
+    graphPath: "",
+    createdAt: "2026-11-23T12:00:00.000Z",
+  },
+];
 
 const preview = {
   settings: {

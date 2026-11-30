@@ -123,6 +123,67 @@ export interface CatalogModel {
   mmprojPath?: string | null;
 }
 
+export type CreateKind = "image" | "video" | "music" | "3d";
+
+export interface WorkflowInput {
+  nodeId: string;
+  name: string;
+  kind: string;
+  label: string;
+  defaultValue: unknown;
+  min?: number | null;
+  max?: number | null;
+  options: string[];
+}
+
+export interface WorkflowOutput {
+  nodeId: string;
+  kind: string;
+}
+
+export interface StoredWorkflow {
+  id: string;
+  name: string;
+  format: string;
+  kind: CreateKind | string;
+  tags: string[];
+  inputs: WorkflowInput[];
+  outputs: WorkflowOutput[];
+  missingNodes: string[];
+  graphPath: string;
+  createdAt: string;
+}
+
+export interface CreateOutput {
+  filename: string;
+  kind: string;
+  path: string;
+}
+
+export interface CreateRun {
+  id: string;
+  workflowId: string;
+  status: string;
+  error: string;
+  outputs: CreateOutput[];
+  createdAt: string;
+}
+
+export interface ComfyStatus {
+  connected: boolean;
+  detail: string;
+  nodeCount: number;
+}
+
+export interface CreateProgress {
+  runId: string;
+  status: string;
+  value: number;
+  max: number;
+  node: string;
+  message: string;
+}
+
 export interface ProviderStatus {
   provider: ProviderId;
   saved: boolean;

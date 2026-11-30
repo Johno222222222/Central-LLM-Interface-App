@@ -1,0 +1,329 @@
+import { useEffect, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { api, isTauri, onCreateProgress } from "../api";
+import { MeshView } from "../components/MeshView";
+import type { ComfyStatus, CreateKind, CreateRun, StoredWorkflow, WorkflowInput } from "../types";
+
+const HEADERS: { id: CreateKind; label: string; later: string }[] = [
+  { id: "image", label: "Image", later: "Generate, Edit, Cutout, Enhance, and Character come after import is solid." },
+  { id: "video", label: "Video", later: "Text, image, and multiview video, plus Animate and Extend, come later." },
+  { id: "music", label: "Music", later: "A built-in music recipe comes later." },
+  { id: "3d", label: "3D", later: "Text, image, and multiview 3D recipes come later. Imported mesh workflows are here." },
+];
+
+export function CreateScreen() {
+  const [kind, setKind] = useState<CreateKind>("3d");
+  const [status, setStatus] = useState<ComfyStatus | null>(null);
+  const [workflows, setWorkflows] = useState<StoredWorkflow[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [tags, setTags] = useState("");
+  const [gitUrl, setGitUrl] = useState("");
+  const [notice, setNotice] = useState<string | null>(null);
+  const [progress, setProgress] = useState("Idle");
+  const [busy, setBusy] = useState(false);
+  const [runs, setRuns] = useState<CreateRun[]>([]);
+  const [confirmBatch, setConfirmBatch] = useState(false);
+  const [confirmInstall, setConfirmInstall] = useState(false);
+  const selected = workflows.find((item) => item.id === selectedId) ?? null;
+  const header = HEADERS.find((item) => item.id === kind) ?? HEADERS[0];
+  const visible = workflows.filter((item) => item.kind === kind);
+
+  useEffect(() => {
+    void refresh();
+    let stop = () => {};
+    void onCreateProgress((event) => {
+      const max = event.max || 1;
+      setProgress(`${event.message} ${event.value}/${max}${event.node ? ` · node ${event.node}` : ""}`);
+    }).then((unlisten) => {
+      stop = unlisten;
+    });
+    return () => stop();
+  }, []);
+
+  async function refresh() {
+    const [nextStatus, nextWorkflows] = await Promise.all([api.comfyStatus(), api.listWorkflows()]);
+    setStatus(nextStatus);
+    setWorkflows(nextWorkflows);
+  }
+
+  function choose(workflow: StoredWorkflow) {
+    setSelectedId(workflow.id);
+    setTags(workflow.tags.join(", "));
+    const next: Record<string, string> = {};
+    for (const input of workflow.inputs) {
+      const key = fieldKey(input);
+      const batch = input.name.toLowerCase().includes("batch");
+      next[key] = batch ? "1" : stringify(input.defaultValue);
+    }
+    setValues(next);
+    void api.listCreateRuns(workflow.id).then(setRuns);
+  }
+
+  async function importFile() {
+    if (!isTauri()) {
+      setNotice("Import runs in the Windows app, against your ComfyUI Desktop install.");
+      return;
+    }
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({ multiple: false, filters: [{ name: "ComfyUI workflow", extensions: ["json"] }] });
+    if (typeof picked !== "string") return;
+    setNotice(null);
+    try {
+      const workflow = await api.importWorkflow(picked);
+      setWorkflows(await api.listWorkflows());
+      setKind((workflow.kind as CreateKind) || "image");
+      choose(workflow);
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : String(reason));
+    }
+  }
+
+  async function create(force: boolean) {
+    if (!selected) return;
+    const batch = selected.inputs.find((input) => input.name.toLowerCase().includes("batch"));
+    if (batch && Number(values[fieldKey(batch)] || "1") > 1 && !force) {
+      setConfirmBatch(true);
+      return;
+    }
+    setConfirmBatch(false);
+    setBusy(true);
+    setNotice(null);
+    setProgress("Sending the workflow to ComfyUI.");
+    try {
+      const result = await api.runWorkflow(
+        selected.id,
+        selected.inputs.map((input) => ({
+          nodeId: input.nodeId,
+          name: input.name,
+          value: typedValue(input, values[fieldKey(input)] ?? ""),
+        })),
+      );
+      setRuns((list) => [result, ...list]);
+      setProgress("Create finished.");
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      setNotice(message);
+      setProgress(message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveTags() {
+    if (!selected) return;
+    const next = tags.split(",").map((item) => item.trim()).filter(Boolean);
+    await api.setWorkflowTags(selected.id, next);
+    setWorkflows((list) => list.map((item) => (item.id === selected.id ? { ...item, tags: next } : item)));
+  }
+
+  async function install() {
+    setConfirmInstall(false);
+    try {
+      setNotice(await api.installNodePack(gitUrl));
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : String(reason));
+    }
+  }
+
+  return (
+    <main className="page create-page">
+      <p className="eyebrow">Create</p>
+      <h1>Create</h1>
+      <p className={status?.connected ? "status-ok" : "muted"}>{status?.detail ?? "Checking ComfyUI…"}</p>
+      <div className="choice-row">
+        {HEADERS.map((item) => (
+          <button key={item.id} type="button" className={kind === item.id ? "choice on" : "choice"} onClick={() => setKind(item.id)}>
+            {item.label}
+          </button>
+        ))}
+      </div>
+      <p className="hint">{header.later}</p>
+      <div className="create-layout">
+        <section className="card">
+          <h2>Workflows</h2>
+          <button type="button" className="secondary" onClick={() => void importFile()}>
+            Import workflow
+          </button>
+          {visible.length === 0 ? <p className="muted">No {header.label.toLowerCase()} workflows yet.</p> : null}
+          {visible.map((workflow) => (
+            <button
+              key={workflow.id}
+              type="button"
+              className={workflow.id === selectedId ? "chat-open on" : "chat-open"}
+              onClick={() => choose(workflow)}
+            >
+              <strong>{workflow.name}</strong>
+              <span>{workflow.kind} · {workflow.format}</span>
+            </button>
+          ))}
+        </section>
+        <section className="card">
+          {selected ? (
+            <>
+              <h2>{selected.name}</h2>
+              <label className="field">
+                Tags
+                <input value={tags} onChange={(event) => setTags(event.target.value)} onBlur={() => void saveTags()} />
+              </label>
+              {selected.missingNodes.length > 0 ? (
+                <div className="banner">
+                  ComfyUI is missing {selected.missingNodes.join(", ")}. Paste a git URL for that pack if you want it installed into custom_nodes.
+                  <label className="field">
+                    Node pack URL
+                    <input value={gitUrl} placeholder="https://github.com/…" onChange={(event) => setGitUrl(event.target.value)} />
+                  </label>
+                  <button type="button" className="secondary" onClick={() => setConfirmInstall(true)} disabled={!gitUrl.trim()}>
+                    Install pack
+                  </button>
+                </div>
+              ) : null}
+              {selected.inputs.map((input) => (
+                <InputField
+                  key={fieldKey(input)}
+                  input={input}
+                  value={values[fieldKey(input)] ?? ""}
+                  onChange={(value) => setValues((current) => ({ ...current, [fieldKey(input)]: value }))}
+                />
+              ))}
+              <button type="button" className="primary" disabled={busy} onClick={() => void create(false)}>
+                {busy ? "Working…" : "Create"}
+              </button>
+              <p className="hint">{progress}</p>
+              {confirmBatch ? (
+                <div className="approval-card">
+                  <strong>Batch size is above 1</strong>
+                  <p>On a 12 GB card that often runs out of VRAM. Run this workflow anyway?</p>
+                  <div className="choice-row">
+                    <button type="button" className="primary" onClick={() => void create(true)}>Approve</button>
+                    <button type="button" className="secondary" onClick={() => setConfirmBatch(false)}>Deny</button>
+                  </div>
+                </div>
+              ) : null}
+              {confirmInstall ? (
+                <div className="approval-card">
+                  <strong>Install node pack</strong>
+                  <p>This clones {gitUrl} into the ComfyUI custom_nodes folder. It does not update ComfyUI itself. Restart Desktop after it finishes.</p>
+                  <div className="choice-row">
+                    <button type="button" className="primary" onClick={() => void install()}>Approve</button>
+                    <button type="button" className="secondary" onClick={() => setConfirmInstall(false)}>Deny</button>
+                  </div>
+                </div>
+              ) : null}
+              {runs.map((run) => (
+                <article key={run.id} className="gallery">
+                  <p className="hint">{run.status}{run.error ? ` · ${run.error}` : ""}</p>
+                  {run.outputs.map((output) => (
+                    <OutputView key={output.path} kind={output.kind} path={output.path} filename={output.filename} />
+                  ))}
+                </article>
+              ))}
+            </>
+          ) : (
+            <p className="muted">Import a ComfyUI workflow JSON. A graph that saves a mesh or .glb is filed under 3D.</p>
+          )}
+          {notice ? <p className="banner">{notice}</p> : null}
+        </section>
+      </div>
+    </main>
+  );
+}
+
+function InputField({ input, value, onChange }: { input: WorkflowInput; value: string; onChange: (value: string) => void }) {
+  if (input.kind === "image" || input.kind === "video" || input.kind === "audio") {
+    return (
+      <label className="field">
+        {input.label}
+        <div className="button-row">
+          <input value={value} onChange={(event) => onChange(event.target.value)} placeholder="Choose a file" />
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => {
+              void (async () => {
+                if (!isTauri()) return;
+                const { open } = await import("@tauri-apps/plugin-dialog");
+                const picked = await open({ multiple: false });
+                if (typeof picked === "string") onChange(picked);
+              })();
+            }}
+          >
+            Browse
+          </button>
+        </div>
+      </label>
+    );
+  }
+  if (input.kind === "text") {
+    return (
+      <label className="field">
+        {input.label}
+        <textarea rows={3} value={value} onChange={(event) => onChange(event.target.value)} />
+      </label>
+    );
+  }
+  if (input.kind === "sampler" && input.options.length > 0) {
+    return (
+      <label className="field">
+        {input.label}
+        <select value={value} onChange={(event) => onChange(event.target.value)}>
+          {input.options.map((option) => (
+            <option key={option} value={option}>{option}</option>
+          ))}
+        </select>
+      </label>
+    );
+  }
+  return (
+    <label className="field">
+      {input.label}
+      <div className="button-row">
+        <input
+          type={input.kind === "number" || input.kind === "seed" ? "number" : "text"}
+          min={input.min ?? undefined}
+          max={input.max ?? undefined}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+        />
+        {input.kind === "seed" ? (
+          <button type="button" className="secondary" onClick={() => onChange(String(Math.floor(Math.random() * 1_000_000_000)))}>
+            Random
+          </button>
+        ) : null}
+      </div>
+    </label>
+  );
+}
+
+function OutputView({ kind, path, filename }: { kind: string; path: string; filename: string }) {
+  const url = isTauri() ? convertFileSrc(path) : path;
+  return (
+    <figure>
+      {kind === "3d" ? <MeshView url={url} /> : null}
+      {kind === "video" ? <video src={url} controls /> : null}
+      {kind === "audio" ? <audio src={url} controls /> : null}
+      {kind === "image" ? <img src={url} alt={filename} /> : null}
+      <figcaption>
+        {filename}
+        <button type="button" className="secondary" onClick={() => void api.revealInFolder(path)}>Reveal in folder</button>
+      </figcaption>
+    </figure>
+  );
+}
+
+function fieldKey(input: WorkflowInput) {
+  return `${input.nodeId}:${input.name}`;
+}
+
+function stringify(value: unknown) {
+  if (value == null) return "";
+  return typeof value === "string" ? value : String(value);
+}
+
+function typedValue(input: WorkflowInput, raw: string) {
+  if (input.kind === "number" || input.kind === "seed") {
+    const number = Number(raw);
+    return Number.isFinite(number) ? number : 0;
+  }
+  return raw;
+}

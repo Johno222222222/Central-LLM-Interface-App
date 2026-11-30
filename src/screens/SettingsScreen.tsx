@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, isTauri, onSettingsChanged } from "../api";
 import { applyTheme } from "../theme";
-import { PROVIDERS, type AppSettings, type Appearance, type CatalogModel, type ProviderId, type ProviderStatus, type RuntimeStatus } from "../types";
+import { PROVIDERS, type AppSettings, type Appearance, type CatalogModel, type ComfyStatus, type ProviderId, type ProviderStatus, type RuntimeStatus } from "../types";
 import { contextSteps } from "../components/MessageView";
 import { formatTokens } from "../lib/chatText";
 
@@ -181,6 +181,11 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
           </div>
         </section>
 
+        <section className="card" data-setting="comfy">
+          <h2>ComfyUI</h2>
+          <ComfyCard settings={settings} onChange={setSettings} onNotice={setNotice} />
+        </section>
+
         <section className="card" data-setting="modelsDir">
           <h2>Models folder</h2>
           <p>{settings.modelsDir}</p>
@@ -242,6 +247,63 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
         {notice ? <p className="hint">{notice}</p> : null}
       </div>
     </main>
+  );
+}
+
+function ComfyCard({
+  settings,
+  onChange,
+  onNotice,
+}: {
+  settings: AppSettings;
+  onChange: (settings: AppSettings) => void;
+  onNotice: (text: string) => void;
+}) {
+  const [status, setStatus] = useState<ComfyStatus | null>(null);
+  async function save() {
+    const saved = await api.saveSettings(settings);
+    onChange(saved);
+    const next = await api.comfyStatus();
+    setStatus(next);
+    onNotice(next.detail);
+  }
+  async function browse() {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({ directory: true, multiple: false });
+    if (typeof picked === "string") onChange({ ...settings, comfyPath: picked });
+  }
+  return (
+    <>
+      <p className={status?.connected ? "status-ok" : "muted"}>
+        {status?.detail ?? "Uses the ComfyUI Desktop you already installed. This app does not update it."}
+      </p>
+      <label className="field">
+        Host
+        <input value={settings.comfyHost} onChange={(event) => onChange({ ...settings, comfyHost: event.target.value })} />
+      </label>
+      <label className="field">
+        Port
+        <input
+          type="number"
+          min={1}
+          value={settings.comfyPort}
+          onChange={(event) => onChange({ ...settings, comfyPort: Number(event.target.value) })}
+        />
+      </label>
+      <label className="field">
+        Install path
+        <input value={settings.comfyPath} onChange={(event) => onChange({ ...settings, comfyPath: event.target.value })} />
+      </label>
+      <p className="hint">Default is C:\Users\borna\ComfyUI\Installs\ComfyUI\ComfyUI. Usual port is 8188.</p>
+      <div className="button-row">
+        <button type="button" className="primary" onClick={() => void save().catch((reason: unknown) => onNotice(String(reason)))}>
+          Check connection
+        </button>
+        <button type="button" className="secondary" onClick={() => void browse()}>
+          Browse
+        </button>
+      </div>
+    </>
   );
 }
 

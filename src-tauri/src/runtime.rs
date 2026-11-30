@@ -330,6 +330,18 @@ fn normalize_origin(value: &str) -> String {
         .to_string()
 }
 
+pub fn spawn_hidden(mut command: Command) -> std::io::Result<Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let child = command.spawn()?;
+    #[cfg(windows)]
+    assign_kill_on_close(&child);
+    Ok(child)
+}
+
 fn stop_child(slot: &mut Option<Child>) {
     let Some(mut child) = slot.take() else {
         return;

@@ -402,6 +402,8 @@ Looking is the screenshot tool from v0.1.1, used on purpose so the model can see
 
 **0.2.4 3D viewer.** A three.js viewer for `.glb` and `.gltf` outputs from Create, 3D, plus a reveal-in-folder action. Done when a mesh from a run can be rotated and zoomed in the app.
 
+Built-in recipes (Generate, Edit, Animate, and the rest) stay later. This slice is the connection, import, generated controls, a run, and the 3D viewer.
+
 ### v0.3 Models
 
 **0.3.1 Installed list.** List installed chat GGUFs and, when folders are configured, Image, Video, and LoRA files, with size, quant, and source path. Chat GGUFs get a fit badge. Done when an installed local chat model shows up here and in the chat picker.

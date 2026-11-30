@@ -287,6 +287,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   padding: 4px 6px;
 }
 .thumb-row { display: flex; gap: 6px; }
+.create-layout { display: grid; grid-template-columns: 280px 1fr; gap: 16px; align-items: start; }
+.create-page .gallery img, .create-page .gallery video { max-width: 100%; border-radius: 10px; }
+.create-page figure { margin: 12px 0; }
+.mesh-view { width: 100%; min-height: 360px; border-radius: 12px; overflow: hidden; background: var(--bg-sunken); }
+.chat-open.on { outline: 1px solid var(--accent); }
 .reply-meta { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
 .reply-meta.cut_off { color: var(--accent); }
 .reply-meta.error { color: var(--danger); }
