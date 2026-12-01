@@ -165,6 +165,14 @@ fn openai_body(request: &CompletionRequest) -> Value {
         } else {
             json!("none")
         };
+        // Keep a local model from looping the same sentence until max tokens.
+        body["repeat_penalty"] = json!(1.1);
+        body["frequency_penalty"] = json!(0.4);
+        body["presence_penalty"] = json!(0.2);
+        body["dry_multiplier"] = json!(0.8);
+        body["dry_base"] = json!(1.75);
+        body["dry_allowed_length"] = json!(2);
+        body["dry_penalty_last_n"] = json!(256);
     } else if request.settings.think {
         body["reasoning_effort"] = json!(request.settings.effort.api_value());
     }
@@ -416,6 +424,21 @@ pub fn redact(secret: &str, text: &str) -> String {
     text.replace(secret, "•••")
 }
 
+/// llama-server returns this while the GGUF is still loading. The TCP port is open before `/health` is ok.
+pub fn is_model_loading_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("503") && lower.contains("loading model")
+}
+
+/// `GET /health` is ready only on HTTP 200 with an ok status, not a loading body.
+pub fn health_body_ready(status: u16, body: &str) -> bool {
+    if status != 200 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("ok") && !lower.contains("loading model")
+}
+
 pub fn friendly_http_error(provider: ProviderId, status: u16, body: &str) -> String {
     if matches!(provider, ProviderId::Ollama | ProviderId::OllamaCloud) {
         if let Some(message) = ollama_http_error(status, body) {
@@ -540,11 +563,30 @@ fn path_encode(value: &str) -> String {
     out
 }
 
+/// The same 8-word phrase three times means the model is stuck.
+pub fn is_repetition_loop(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < 24 {
+        return false;
+    }
+    let mut counts = std::collections::HashMap::<String, u32>::new();
+    for window in words.windows(8) {
+        let key = window.join(" ").to_ascii_lowercase();
+        let count = counts.entry(key).or_insert(0);
+        *count += 1;
+        if *count >= 3 {
+            return true;
+        }
+    }
+    false
+}
+
 pub async fn stream_completion<F>(
     client: &reqwest::Client,
     request: &CompletionRequest,
     api_key: &str,
     cancel: &AtomicBool,
+    halt: &AtomicBool,
     mut on_piece: F,
 ) -> Result<StreamOutcome, CoreError>
 where
@@ -583,6 +625,10 @@ where
     while let Some(item) = stream.next().await {
         if cancel.load(Ordering::Relaxed) {
             outcome.cancelled = true;
+            break;
+        }
+        if halt.load(Ordering::Relaxed) {
+            outcome.finish_reason = Some("repetition".into());
             break;
         }
         let bytes = item.map_err(|error| CoreError::Message(error.to_string()))?;
@@ -725,6 +771,41 @@ mod tests {
     }
 
     #[test]
+    fn a_local_tool_result_stays_in_the_next_request() {
+        let mut request = text_request(ProviderId::Local);
+        let mut assistant = OutgoingMessage::text("assistant", "Looking.");
+        assistant.tool_calls.push(ToolCall {
+            index: 0,
+            id: "call-1".into(),
+            name: "code_read".into(),
+            arguments: r#"{"path":"GameModes/WorldSettings.h"}"#.into(),
+        });
+        let mut tool = OutgoingMessage::text("tool", "class WorldSettings {};");
+        tool.tool_call_id = Some("call-1".into());
+        tool.tool_name = Some("code_read".into());
+        request.messages.push(assistant);
+        request.messages.push(tool);
+        let body = build_body(&request);
+        let messages = body["messages"].as_array().unwrap();
+        let tool_message = messages.iter().find(|item| item["role"] == "tool").unwrap();
+        assert_eq!(tool_message["tool_call_id"], "call-1");
+        assert!(tool_message["content"].as_str().unwrap().contains("WorldSettings"));
+        let assistant_message = messages.iter().find(|item| item["role"] == "assistant").unwrap();
+        assert_eq!(assistant_message["tool_calls"][0]["function"]["name"], "code_read");
+    }
+
+    #[test]
+    fn a_loading_model_is_a_503_and_health_waits_for_ok() {
+        assert!(is_model_loading_error(
+            "The provider had an internal error (503). Loading model"
+        ));
+        assert!(!is_model_loading_error("The provider had an internal error (500). failed to load"));
+        assert!(health_body_ready(200, r#"{"status":"ok"}"#));
+        assert!(!health_body_ready(503, r#"{"error":{"message":"Loading model"}}"#));
+        assert!(!health_body_ready(200, "Loading model"));
+    }
+
+    #[test]
     fn openai_sampling_is_top_level() {
         let body = build_body(&text_request(ProviderId::Openai));
         assert_eq!(body["temperature"], 0.4);
@@ -756,6 +837,14 @@ mod tests {
         let on = build_body(&request);
         assert_eq!(on["reasoning_effort"], "high");
         assert_eq!(on["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(on["repeat_penalty"], 1.1);
+        assert_eq!(on["frequency_penalty"], 0.4);
+        assert!(is_repetition_loop(
+            "I will look at the ACharacterBase class in the Source folder. \
+             I will look at the ACharacterBase class in the Source folder. \
+             I will look at the ACharacterBase class in the Source folder."
+        ));
+        assert!(!is_repetition_loop("The class ACharacterBase is in Source/Game/ACharacterBase.h."));
     }
 
     #[test]
@@ -845,6 +934,7 @@ mod tests {
             &request,
             "sk-test",
             &AtomicBool::new(false),
+            &AtomicBool::new(false),
             |_| {},
         )
         .await
@@ -904,7 +994,7 @@ mod tests {
         let mut request = text_request(ProviderId::Ollama);
         request.origin = format!("http://{addr}");
         request.model = "qwen2.5:7b".into();
-        let outcome = stream_completion(&client, &request, "", &AtomicBool::new(false), |_| {})
+        let outcome = stream_completion(&client, &request, "", &AtomicBool::new(false), &AtomicBool::new(false), |_| {})
             .await
             .unwrap();
         assert_eq!(outcome.text, "hi");

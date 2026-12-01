@@ -21,10 +21,26 @@ $Staging = Join-Path $env:TEMP "cllm-llama-$Tag"
 if (Test-Path $Staging) { Remove-Item -Recurse -Force $Staging }
 New-Item -ItemType Directory -Force -Path $Staging | Out-Null
 
+function Save-Url($Url, $Zip) {
+    $last = $null
+    for ($try = 1; $try -le 4; $try++) {
+        try {
+            if (Test-Path $Zip) { Remove-Item -Force $Zip }
+            Invoke-WebRequest -Uri $Url -OutFile $Zip
+            return
+        } catch {
+            $last = $_
+            Write-Host "Download failed (try ${try}): $($_.Exception.Message)"
+            Start-Sleep -Seconds (2 * $try)
+        }
+    }
+    throw $last
+}
+
 foreach ($Name in $Files) {
     $Zip = Join-Path $Staging $Name
     Write-Host "Downloading $Name"
-    Invoke-WebRequest -Uri "$Base/$Name" -OutFile $Zip
+    Save-Url "$Base/$Name" $Zip
     Expand-Archive -Path $Zip -DestinationPath $Staging -Force
 }
 

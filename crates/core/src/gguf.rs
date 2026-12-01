@@ -10,6 +10,8 @@ pub struct GgufMeta {
     pub embedding_length: Option<u32>,
     pub head_count: Option<u32>,
     pub head_count_kv: Option<u32>,
+    /// `tokenizer.chat_template` is present. Chat vs embedding uses this with architecture.
+    pub has_chat_template: bool,
 }
 
 /// Read the start of a GGUF for architecture, context, and attention shape.
@@ -43,6 +45,7 @@ pub fn parse_gguf_meta(data: &[u8]) -> Option<GgufMeta> {
         embedding_length: None,
         head_count: None,
         head_count_kv: None,
+        has_chat_template: false,
     };
     for _ in 0..kv_count {
         let Some(key) = read_string(data, &mut cursor) else {
@@ -54,6 +57,12 @@ pub fn parse_gguf_meta(data: &[u8]) -> Option<GgufMeta> {
         let stored = if key == "general.architecture" && value_type == 8 {
             meta.architecture = read_string(data, &mut cursor);
             meta.architecture.is_some()
+        } else if key == "tokenizer.chat_template" && value_type == 8 {
+            let template = read_string(data, &mut cursor);
+            meta.has_chat_template = template
+                .as_ref()
+                .is_some_and(|text| !text.trim().is_empty());
+            template.is_some()
         } else if key.ends_with(".context_length") && (value_type == 4 || value_type == 10) {
             meta.context_length = read_uint(data, &mut cursor, value_type);
             meta.context_length.is_some()
@@ -74,15 +83,6 @@ pub fn parse_gguf_meta(data: &[u8]) -> Option<GgufMeta> {
             skip_value(data, &mut cursor, value_type).is_some()
         };
         if !stored {
-            break;
-        }
-        if meta.architecture.is_some()
-            && meta.context_length.is_some()
-            && meta.block_count.is_some()
-            && meta.embedding_length.is_some()
-            && meta.head_count.is_some()
-            && meta.head_count_kv.is_some()
-        {
             break;
         }
     }

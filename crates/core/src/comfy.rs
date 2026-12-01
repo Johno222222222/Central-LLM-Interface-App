@@ -70,6 +70,16 @@ pub struct CreateOutput {
     pub filename: String,
     pub kind: String,
     pub path: String,
+    #[serde(default)]
+    pub subfolder: String,
+    #[serde(default)]
+    pub folder_type: String,
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub class_type: String,
+    #[serde(default)]
+    pub preview: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -461,8 +471,33 @@ fn input_from_value(node_id: &str, name: &str, value: &Value) -> WorkflowInput {
     }
 }
 
+fn media_filename_kind(value: &Value) -> Option<&'static str> {
+    let text = value.as_str()?.trim();
+    if text.is_empty() || text.contains(' ') {
+        return None;
+    }
+    let lower = text.rsplit(['/', '\\']).next().unwrap_or(text).to_ascii_lowercase();
+    if lower.ends_with(".mp4") || lower.ends_with(".webm") || lower.ends_with(".mov") || lower.ends_with(".mkv") {
+        Some("video")
+    } else if lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+    {
+        Some("image")
+    } else {
+        None
+    }
+}
+
 fn kind_for(name: &str, value: &Value) -> String {
     let key = name.to_ascii_lowercase();
+    if let Some(kind) = media_filename_kind(value) {
+        if key == "file" || key == "upload" || key == "mask" || key.contains("video") || key.contains("image") {
+            return kind.into();
+        }
+    }
     if key.contains("image") {
         return "image".into();
     }

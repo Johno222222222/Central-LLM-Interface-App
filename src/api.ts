@@ -113,6 +113,9 @@ export const api = {
   listCreateRuns,
   runWorkflow,
   installNodePack,
+  previewFile,
+  previewMedia,
+  openInEditor,
   revealInFolder,
   createDebugLog,
   listLibrary,
@@ -345,9 +348,9 @@ async function clearWebSearchKey(): Promise<void> {
 async function comfyStatus(): Promise<ComfyStatus> {
   if (!isTauri()) {
     return {
-      connected: false,
-      detail: "ComfyUI Desktop is not running at http://127.0.0.1:8188. Start Desktop, then check again. This app does not update that install.",
-      nodeCount: 0,
+      connected: true,
+      detail: "Connected to ComfyUI at http://127.0.0.1:8188.",
+      nodeCount: 12,
     };
   }
   return invoke("comfy_status");
@@ -381,7 +384,19 @@ async function setWorkflowTags(id: string, tags: string[]): Promise<void> {
 }
 
 async function listCreateRuns(workflowId: string): Promise<CreateRun[]> {
-  if (!isTauri()) return [];
+  if (!isTauri()) {
+    if (workflowId !== "preview-upscale" && workflowId !== "preview-edit") return [];
+    return [
+      {
+        id: "preview-run",
+        workflowId,
+        status: "done",
+        error: "",
+        createdAt: "2026-12-01T12:00:00.000Z",
+        outputs: [{ filename: "image_00003_.png", kind: "image", path: previewImage }],
+      },
+    ];
+  }
   return invoke("list_create_runs", { workflowId });
 }
 
@@ -401,13 +416,19 @@ async function createDebugLog(): Promise<string> {
 }
 
 async function listLibrary(kind: string): Promise<LibraryItem[]> {
-  if (!isTauri()) return [];
+  if (!isTauri()) {
+    if (kind !== "image") return [];
+    return [
+      { filename: "Qwen_image_2.1_00009.png", path: previewImage, kind: "image", modified: "2026-12-01T12:00:00.000Z" },
+      { filename: "ComfyUI_00006_.png", path: previewImage, kind: "image", modified: "2026-12-01T11:00:00.000Z" },
+    ];
+  }
   return invoke("list_library", { kind });
 }
 
 async function listVoices(): Promise<{ id: string; label: string; available: boolean; note: string }[]> {
   if (!isTauri()) {
-    return [{ id: "en_US-lessac-medium", label: "Piper · Lessac (US English)", available: false, note: "Windows installer" }];
+    return [{ id: "en_US-lessac-medium", label: "Piper · Lessac (US English)", available: true, note: "" }];
   }
   return invoke("list_voices");
 }
@@ -427,6 +448,21 @@ async function deleteLibraryFile(path: string): Promise<void> {
   await invoke("delete_library_file", { path });
 }
 
+async function previewMedia(source: string): Promise<{ mime: string; base64: string }> {
+  if (!isTauri()) throw new Error("File preview runs in the Windows app.");
+  return invoke("preview_media", { source });
+}
+
+async function previewFile(path: string): Promise<{ mime: string; base64: string }> {
+  if (!isTauri()) throw new Error("File preview runs in the Windows app.");
+  return invoke("preview_file", { path });
+}
+
+async function openInEditor(path: string): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("open_in_editor", { path });
+}
+
 async function revealInFolder(path: string): Promise<void> {
   if (!isTauri()) return;
   await invoke("reveal_in_folder", { path });
@@ -442,13 +478,22 @@ async function moveWorkflow(id: string, direction: number): Promise<void> {
   await invoke("move_workflow", { id, direction });
 }
 
-async function listCodeTree(chatId: string): Promise<string> {
-  if (!isTauri()) return "src/main.ts\nREADME.md";
-  return invoke("list_code_tree", { chatId });
+async function listCodeTree(chatId: string, path = ""): Promise<{ name: string; path: string; dir: boolean }[]> {
+  if (!isTauri()) {
+    if (path.replace(/\/$/, "") === "Source") {
+      return [{ name: "GameMode.cpp", path: "Source/GameMode.cpp", dir: false }];
+    }
+    return [
+      { name: "Source", path: "Source/", dir: true },
+      { name: "Content", path: "Content/", dir: true },
+      { name: "README.md", path: "README.md", dir: false },
+    ];
+  }
+  return invoke("list_code_tree", { chatId, path });
 }
 
 async function readCodeFile(chatId: string, path: string): Promise<string> {
-  if (!isTauri()) return "Preview file";
+  if (!isTauri()) return "void AGameMode::StartPlay()\n{\n    Super::StartPlay();\n}\n";
   return invoke("read_code_file", { chatId, path });
 }
 
@@ -476,24 +521,28 @@ async function listWeightFiles(): Promise<WeightFile[]> {
   return invoke("list_weight_files");
 }
 
-async function searchHub(query: string): Promise<HfRepo[]> {
+async function searchHub(query: string, categories: string[] = [], limit = 50): Promise<HfRepo[]> {
   if (!isTauri()) {
-    if (!query.trim()) throw new Error("Type a model name to search.");
-    return [
-      {
-        id: "Qwen/Qwen2.5-7B-Instruct-GGUF",
-        downloads: 1_000_000,
-        pipeline: "text-generation",
-        categories: ["Small and fast"],
-        files: [
-          { name: "qwen2.5-7b-instruct-q4_k_m.gguf", sizeBytes: 4_700_000_000, quant: "Q4_K_M", vision: false },
-          { name: "qwen2.5-7b-instruct-iq2_xxs.gguf", sizeBytes: 2_400_000_000, quant: "IQ2_XXS", vision: false },
-        ],
-        defaultFile: "qwen2.5-7b-instruct-q4_k_m.gguf",
-      },
+    const needle = `${query} ${categories.join(" ")}`.trim().toLowerCase();
+    if (!needle) throw new Error("Type a model name or pick a filter.");
+    const many = [
+      "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
+      "Qwen/Qwen2.5-7B-Instruct-GGUF",
+      "bartowski/Llama-3.1-8B-Instruct-GGUF",
+      "unsloth/gemma-2-2b-it-GGUF",
+      "mistralai/Mistral-7B-Instruct-v0.3-GGUF",
+      "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B-GGUF",
     ];
+    return many.slice(0, Math.min(many.length, Math.max(4, Math.ceil(limit / 20)))).map((id, index) => ({
+      id,
+      downloads: 2_000_000 - index * 100_000,
+      pipeline: "text-generation",
+      categories: categories.length ? categories : ["Coding"],
+      files: [{ name: "model-q4_k_m.gguf", sizeBytes: 4_000_000_000, quant: "Q4_K_M", vision: false }],
+      defaultFile: "model-q4_k_m.gguf",
+    }));
   }
-  return invoke("search_hub", { query });
+  return invoke("search_hub", { query, categories, limit });
 }
 
 async function hubModel(repo: string): Promise<HfRepo> {
@@ -911,10 +960,44 @@ const seededReply = [
   "Switch models between turns from the picker. This thread stays on this computer.",
 ].join("\n");
 
+const previewImage =
+  "data:image/svg+xml," +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="480"><rect width="100%" height="100%" fill="#2a211c"/><circle cx="400" cy="230" r="90" fill="#c9843a"/><text x="40" y="60" fill="#f3eadf" font-size="28" font-family="sans-serif">Create result</text></svg>',
+  );
+
 let previewWorkflows: StoredWorkflow[] = [
   {
+    id: "preview-upscale",
+    name: "Image-SeedVR2 (Image Upscale)",
+    format: "api",
+    kind: "image",
+    tags: ["upscale"],
+    inputs: [
+      { nodeId: "1", name: "image", kind: "image", label: "Image", defaultValue: previewImage, options: [] },
+    ],
+    outputs: [{ nodeId: "9", kind: "image" }],
+    missingNodes: [],
+    graphPath: "",
+    createdAt: "2026-11-23T12:00:00.000Z",
+  },
+  {
+    id: "preview-edit",
+    name: "Image-Qwen 2.1 Turbo (Background Remove)",
+    format: "api",
+    kind: "image",
+    tags: ["edit"],
+    inputs: [
+      { nodeId: "1", name: "image", kind: "image", label: "Image", defaultValue: previewImage, options: [] },
+    ],
+    outputs: [{ nodeId: "9", kind: "image" }],
+    missingNodes: [],
+    graphPath: "",
+    createdAt: "2026-11-23T12:00:00.000Z",
+  },
+  {
     id: "preview-mesh",
-    name: "Image to mesh",
+    name: "3D-Tripo (Gaussian Splat)",
     format: "api",
     kind: "3d",
     tags: ["sample"],
@@ -923,7 +1006,7 @@ let previewWorkflows: StoredWorkflow[] = [
       { nodeId: "2", name: "batch_size", kind: "number", label: "Batch size", defaultValue: 1, min: 1, max: 8, options: [] },
     ],
     outputs: [{ nodeId: "3", kind: "3d" }],
-    missingNodes: ["Pixal3D"],
+    missingNodes: [],
     graphPath: "",
     createdAt: "2026-11-23T12:00:00.000Z",
   },
@@ -1050,7 +1133,7 @@ const preview = {
       provider: "local",
       contextUsed: 220,
       contextLimit: 32768,
-      settings: defaultChatSettings(),
+      settings: { ...defaultChatSettings(), workspace: "C:\\Users\\borna\\Desktop\\UE5 Fantasy RPG Game" },
       messages: [
         {
           id: "preview-user",

@@ -199,7 +199,12 @@ const CHATTERBOX_GGUF: &str =
 const AUDIOCPP_CUDA: &str =
     "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.7/audio-v0.9.7-bin-windows-x64-cuda13.3.zip";
 
-async fn speak_chatterbox(app: &AppHandle, state: &AppState, models_dir: &str, text: &str) -> Result<String, String> {
+async fn speak_chatterbox(
+    app: &AppHandle,
+    state: &AppState,
+    models_dir: &str,
+    text: &str,
+) -> Result<String, String> {
     let binary = chatterbox_binary(app, state).await?;
     let local = PathBuf::from(models_dir).join("chatterbox-q8_0.gguf");
     let official = official_chatterbox(app);
@@ -215,9 +220,16 @@ async fn speak_chatterbox(app: &AppHandle, state: &AppState, models_dir: &str, t
         official.clone()
     };
     let voice_ref = chatterbox_voice_ref(app, state).await?;
-    let dir = app.path().app_data_dir().map_err(|error| error.to_string())?.join("speech");
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("speech");
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    let wav = dir.join(format!("say-{}.wav", central_llm_core::now_stamp().replace(':', "-")));
+    let wav = dir.join(format!(
+        "say-{}.wav",
+        central_llm_core::now_stamp().replace(':', "-")
+    ));
     let backend = chatterbox_backend();
     match run_audiocpp(&binary, &model, &voice_ref, &wav, text, &backend).await {
         Ok(()) => Ok(wav.display().to_string()),
@@ -261,7 +273,10 @@ async fn download_official_chatterbox(state: &AppState, official: &Path) -> Resu
 
 fn chatterbox_file_rejected(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
-    lower.contains("namespace") || lower.contains("packed gguf") || lower.contains("failed to load") || lower.contains("not a valid")
+    lower.contains("namespace")
+        || lower.contains("packed gguf")
+        || lower.contains("failed to load")
+        || lower.contains("not a valid")
 }
 
 async fn chatterbox_binary(app: &AppHandle, state: &AppState) -> Result<PathBuf, String> {
@@ -313,11 +328,17 @@ async fn chatterbox_voice_ref(app: &AppHandle, state: &AppState) -> Result<PathB
     let mut command = Command::new(&piper);
     command
         .current_dir(piper.parent().unwrap_or(Path::new(".")))
-        .args(["--model", &model.display().to_string(), "--output_file", &path.display().to_string()])
+        .args([
+            "--model",
+            &model.display().to_string(),
+            "--output_file",
+            &path.display().to_string(),
+        ])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = spawn_hidden(command).map_err(|error| format!("Could not start Piper for the Chatterbox voice. {error}"))?;
+    let mut child = spawn_hidden(command)
+        .map_err(|error| format!("Could not start Piper for the Chatterbox voice. {error}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
         let _ = stdin.write_all(b"Hello. This is the default speaking voice.");
@@ -332,7 +353,14 @@ async fn chatterbox_voice_ref(app: &AppHandle, state: &AppState) -> Result<PathB
     Ok(path)
 }
 
-async fn run_audiocpp(binary: &Path, model: &Path, voice_ref: &Path, wav: &Path, text: &str, backend: &str) -> Result<(), String> {
+async fn run_audiocpp(
+    binary: &Path,
+    model: &Path,
+    voice_ref: &Path,
+    wav: &Path,
+    text: &str,
+    backend: &str,
+) -> Result<(), String> {
     let mut command = Command::new(binary);
     command
         .current_dir(binary.parent().unwrap_or(Path::new(".")))
@@ -354,21 +382,117 @@ async fn run_audiocpp(binary: &Path, model: &Path, voice_ref: &Path, wav: &Path,
         ])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let child = spawn_hidden(command).map_err(|error| format!("Could not start Chatterbox. {error}"))?;
+    let child =
+        spawn_hidden(command).map_err(|error| format!("Could not start Chatterbox. {error}"))?;
     let output = tokio::task::spawn_blocking(move || child.wait_with_output())
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
-    if output.status.success() && wav.is_file() {
+    let err = String::from_utf8_lossy(&output.stderr);
+    let out = String::from_utf8_lossy(&output.stdout);
+    let note = format!("{err}{out}").chars().take(400).collect::<String>();
+    if !output.status.success() || !wav.is_file() {
+        return Err(format!(
+            "Chatterbox ({backend}) could not speak that line. {note}"
+        ));
+    }
+    match ensure_pcm_wav(wav) {
+        Ok(()) => Ok(()),
+        Err(reason) => Err(format!(
+            "Chatterbox ({backend}) did not write playable audio. {reason} {note}"
+        )),
+    }
+}
+
+/// Piper writes PCM WAV. audio.cpp can write float WAV or an error body. Playback
+/// needs a 16-bit PCM WAV, and a bad file is reported instead of handed to the player.
+fn ensure_pcm_wav(path: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(120)]);
+        return Err(format!("The file is not a WAV ({preview})."));
+    }
+    let mut cursor = 12usize;
+    let mut format = 0u16;
+    let mut channels = 0u16;
+    let mut rate = 0u32;
+    let mut bits = 0u16;
+    let mut data: Option<(usize, usize)> = None;
+    while cursor + 8 <= bytes.len() {
+        let id = &bytes[cursor..cursor + 4];
+        let size =
+            u32::from_le_bytes(bytes[cursor + 4..cursor + 8].try_into().unwrap_or([0; 4])) as usize;
+        let start = cursor + 8;
+        let end = start.saturating_add(size).min(bytes.len());
+        if id == b"fmt " && end >= start + 16 {
+            format = u16::from_le_bytes(bytes[start..start + 2].try_into().unwrap_or([0; 2]));
+            channels = u16::from_le_bytes(bytes[start + 2..start + 4].try_into().unwrap_or([0; 2]));
+            rate = u32::from_le_bytes(bytes[start + 4..start + 8].try_into().unwrap_or([0; 4]));
+            bits = u16::from_le_bytes(bytes[start + 14..start + 16].try_into().unwrap_or([0; 2]));
+        } else if id == b"data" {
+            data = Some((start, end));
+        }
+        cursor = end + (size % 2);
+    }
+    let Some((start, end)) = data else {
+        return Err("The WAV has no audio data.".into());
+    };
+    if channels == 0 || rate == 0 || end <= start {
+        return Err(format!(
+            "The WAV header is empty (format {format}, {rate} Hz, {bits}-bit)."
+        ));
+    }
+    if format == 1 && bits == 16 {
         return Ok(());
     }
-    let err = String::from_utf8_lossy(&output.stderr);
-    let err = err.chars().take(280).collect::<String>();
-    Err(format!("Chatterbox ({backend}) could not speak that line. {err}"))
+    let samples = if format == 3 && bits == 32 {
+        bytes[start..end]
+            .chunks_exact(4)
+            .map(|chunk| {
+                let value = f32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
+                (value.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+            })
+            .collect::<Vec<_>>()
+    } else if format == 1 && bits == 32 {
+        bytes[start..end]
+            .chunks_exact(4)
+            .map(|chunk| (i32::from_le_bytes(chunk.try_into().unwrap_or([0; 4])) / 65536) as i16)
+            .collect::<Vec<_>>()
+    } else {
+        return Err(format!(
+            "Unsupported WAV format {format}, {channels} ch, {rate} Hz, {bits}-bit."
+        ));
+    };
+    if samples.is_empty() {
+        return Err("The WAV data is empty.".into());
+    }
+    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+    let data_bytes = (samples.len() * 2) as u32;
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    let block = channels.saturating_mul(2);
+    out.extend_from_slice(&(rate.saturating_mul(u32::from(block))).to_le_bytes());
+    out.extend_from_slice(&block.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    std::fs::write(path, out).map_err(|error| error.to_string())
 }
 
 async fn ensure_cuda_audiocpp(app: &AppHandle, state: &AppState) -> Result<PathBuf, String> {
-    let dir = app.path().app_data_dir().map_err(|error| error.to_string())?.join("audiocpp-cuda");
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("audiocpp-cuda");
     let exe = dir.join("audiocpp_cli.exe");
     if exe.is_file() {
         return Ok(exe);
@@ -405,7 +529,10 @@ async fn ensure_cuda_audiocpp(app: &AppHandle, state: &AppState) -> Result<PathB
     #[cfg(not(windows))]
     {
         let _ = (app, state);
-        Err("The Chatterbox GPU runtime is downloaded on Windows. Speech will use the CPU runtime.".into())
+        Err(
+            "The Chatterbox GPU runtime is downloaded on Windows. Speech will use the CPU runtime."
+                .into(),
+        )
     }
 }
 

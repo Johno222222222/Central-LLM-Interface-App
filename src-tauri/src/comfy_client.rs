@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use central_llm_core::{
-    apply_prompt_overrides, batch_warning, class_types_of_prompt, form_from_api_prompt,
-    kind_from_class_types, missing_class_types, missing_model_files, CreateOutput, CreateRun,
-    InputValue, StoredWorkflow,
+    apply_prompt_overrides, batch_warning, class_types_of_prompt, folders_from_system_stats,
+    form_from_api_prompt, kind_from_class_types, missing_class_types, missing_model_files,
+    view_ref_from_source, view_url, CreateOutput, CreateRun, InputValue, StoredWorkflow, ViewRef,
 };
 use futures_util::StreamExt;
 use serde::Serialize;
@@ -32,6 +32,7 @@ struct CreateProgress {
     max: u32,
     node: String,
     message: String,
+    preview_url: String,
 }
 
 #[tauri::command]
@@ -316,7 +317,7 @@ pub async fn run_workflow(
         .insert_run(&run)
         .map_err(|error| error.to_string())?;
     let prompt_id = queue_prompt(&state.client, &origin, &prompt, &client_id).await?;
-    emit_progress(&app, &run_id, "running", 0, 1, "", "Queued in ComfyUI.");
+    emit_progress(&app, &run_id, "running", 0, 1, "", "Queued in ComfyUI.", "");
     let ws_origin = origin.replacen("http", "ws", 1);
     let ws_url = format!("{ws_origin}/ws?clientId={client_id}");
     let outputs =
@@ -328,7 +329,7 @@ pub async fn run_workflow(
         .map_err(|_| "The app is busy.")?
         .update_run(&run_id, "done", "", &saved)
         .map_err(|error| error.to_string())?;
-    emit_progress(&app, &run_id, "done", 1, 1, "", "Create finished.");
+    emit_progress(&app, &run_id, "done", 1, 1, "", "Create finished.", "");
     Ok(CreateRun {
         status: "done".into(),
         outputs: saved,
@@ -398,35 +399,44 @@ pub fn create_debug_log(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn list_library(state: State<AppState>, kind: String) -> Result<Vec<LibraryItem>, String> {
+pub async fn list_library(state: State<'_, AppState>, kind: String) -> Result<Vec<LibraryItem>, String> {
     let settings = state
         .store
         .lock()
         .map_err(|_| "The app is busy.")?
         .get_settings()
         .map_err(|error| error.to_string())?;
+    let folders = comfy_folders(&state).await;
     let mut items = Vec::new();
     collect_library(Path::new(&settings.output_dir), &kind, &mut items);
     let comfy_output = PathBuf::from(&settings.comfy_path).join("output");
     collect_library(&comfy_output, &kind, &mut items);
+    if !folders.output_dir.is_empty() {
+        collect_library(Path::new(&folders.output_dir), &kind, &mut items);
+    }
     items.sort_by(|a, b| b.modified.cmp(&a.modified));
+    items.dedup_by(|a, b| a.path == b.path);
     items.truncate(240);
     Ok(items)
 }
 
 #[tauri::command]
-pub fn delete_library_file(state: State<AppState>, path: String) -> Result<(), String> {
+pub async fn delete_library_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
     let settings = state
         .store
         .lock()
         .map_err(|_| "The app is busy.")?
         .get_settings()
         .map_err(|error| error.to_string())?;
+    let folders = comfy_folders(&state).await;
     let file = PathBuf::from(&path);
-    let allowed = [
+    let mut allowed = vec![
         PathBuf::from(&settings.output_dir),
         PathBuf::from(&settings.comfy_path).join("output"),
     ];
+    if !folders.output_dir.is_empty() {
+        allowed.push(PathBuf::from(&folders.output_dir));
+    }
     if !allowed
         .iter()
         .any(|root| central_llm_core::path_is_inside(root, &file))
@@ -454,6 +464,12 @@ fn collect_library(root: &Path, kind: &str, items: &mut Vec<LibraryItem>) {
             let Some(name) = path.file_name().and_then(|item| item.to_str()) else {
                 continue;
             };
+            if name.to_ascii_lowercase().contains("comfyui_temp") {
+                continue;
+            }
+            if path.parent().and_then(|dir| dir.file_name()).and_then(|item| item.to_str()).is_some_and(|dir| dir.eq_ignore_ascii_case("temp")) {
+                continue;
+            }
             let file_kind = kind_for_file(name);
             let wanted = match kind {
                 "image" => file_kind == "image",
@@ -486,12 +502,214 @@ fn collect_library(root: &Path, kind: &str, items: &mut Vec<LibraryItem>) {
     walk(root, kind, 6, items);
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewBytes {
+    pub mime: String,
+    pub base64: String,
+}
+
 #[tauri::command]
-pub fn reveal_in_folder(path: String) -> Result<(), String> {
-    let file = PathBuf::from(&path);
-    if !file.exists() {
-        return Err("That file is not on this computer anymore.".into());
+pub async fn preview_media(state: State<'_, AppState>, source: String) -> Result<PreviewBytes, String> {
+    load_preview(&state, source.trim()).await
+}
+
+pub async fn load_preview(state: &AppState, source: &str) -> Result<PreviewBytes, String> {
+    if source.is_empty() {
+        return Err("Choose a file to preview.".into());
     }
+    if let Some(bytes) = read_media_file(Path::new(source)) {
+        return Ok(bytes);
+    }
+    let settings = state
+        .store
+        .lock()
+        .map_err(|_| "The app is busy.".to_string())?
+        .get_settings()
+        .map_err(|error| error.to_string())?;
+    let origin = comfy_origin(&settings);
+    let folders = comfy_folders(state).await;
+    let fallback_input = PathBuf::from(&settings.comfy_path).join("input");
+    let fallback_output = PathBuf::from(&settings.comfy_path).join("output");
+    let view = view_ref_from_source(source).or_else(|| filename_view(source));
+    let url = if source.starts_with("http://") || source.starts_with("https://") {
+        source.to_string()
+    } else if let Some(view) = &view {
+        view_url(&origin, view)
+    } else {
+        String::new()
+    };
+    if let Some(view) = &view {
+        for candidate in disk_candidates(&folders, &fallback_input, &fallback_output, view) {
+            if let Some(bytes) = read_media_file(&candidate) {
+                return Ok(bytes);
+            }
+        }
+    }
+    if !url.is_empty() {
+        return fetch_view(&state.client, &url).await;
+    }
+    Err(format!("Could not preview {source}. That file is not in the ComfyUI input or output folder."))
+}
+
+fn filename_view(source: &str) -> Option<ViewRef> {
+    let name = Path::new(source).file_name().and_then(|item| item.to_str())?;
+    if name.is_empty() || name == source {
+        return None;
+    }
+    Some(ViewRef {
+        filename: name.to_string(),
+        subfolder: String::new(),
+        folder_type: "output".into(),
+    })
+}
+
+fn disk_candidates(folders: &central_llm_core::ComfyFolders, fallback_input: &Path, fallback_output: &Path, view: &ViewRef) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for root in [&folders.input_dir, &folders.output_dir] {
+        if !root.is_empty() {
+            roots.push(PathBuf::from(root));
+            let parent = Path::new(root).parent().map(Path::to_path_buf);
+            if let Some(parent) = parent {
+                roots.push(parent.join("temp"));
+            }
+        }
+    }
+    roots.push(fallback_input.to_path_buf());
+    roots.push(fallback_output.to_path_buf());
+    if let Some(parent) = fallback_output.parent() {
+        roots.push(parent.join("temp"));
+    }
+    roots
+        .into_iter()
+        .map(|root| {
+            if view.subfolder.is_empty() {
+                root.join(&view.filename)
+            } else {
+                root.join(&view.subfolder).join(&view.filename)
+            }
+        })
+        .collect()
+}
+
+fn read_media_file(path: &Path) -> Option<PreviewBytes> {
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() > 220 * 1024 * 1024 {
+        return None;
+    }
+    Some(PreviewBytes {
+        mime: mime_for(path).into(),
+        base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
+    })
+}
+
+pub async fn fetch_view(client: &reqwest::Client, url: &str) -> Result<PreviewBytes, String> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| format!("Could not preview {url}. {error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("Could not preview {url}. ComfyUI returned HTTP {status}."));
+    }
+    let header_mime = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("Could not preview {url}. {error}"))?;
+    if bytes.len() > 220 * 1024 * 1024 {
+        return Err(format!("Could not preview {url}. The file is too large to show here."));
+    }
+    let mime = if header_mime.starts_with("image/") || header_mime.starts_with("video/") || header_mime.starts_with("audio/") {
+        header_mime
+    } else {
+        mime_for(Path::new(url)).into()
+    };
+    Ok(PreviewBytes {
+        mime,
+        base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
+    })
+}
+
+async fn comfy_folders(state: &AppState) -> central_llm_core::ComfyFolders {
+    let Some(settings) = state.store.lock().ok().and_then(|store| store.get_settings().ok()) else {
+        return central_llm_core::ComfyFolders { input_dir: String::new(), output_dir: String::new() };
+    };
+    let origin = comfy_origin(&settings);
+    let Ok(response) = state.client.get(format!("{origin}/system_stats")).send().await else {
+        return central_llm_core::ComfyFolders { input_dir: String::new(), output_dir: String::new() };
+    };
+    if !response.status().is_success() {
+        return central_llm_core::ComfyFolders { input_dir: String::new(), output_dir: String::new() };
+    }
+    let body = response.text().await.unwrap_or_default();
+    folders_from_system_stats(&body)
+}
+
+fn mime_for(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|item| item.to_str())
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "glb" => "model/gltf-binary",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        _ => "application/octet-stream",
+    }
+}
+
+#[tauri::command]
+pub async fn reveal_in_folder(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let mut file = PathBuf::from(&path);
+    if !file.exists() {
+        let settings = state
+            .store
+            .lock()
+            .map_err(|_| "The app is busy.".to_string())?
+            .get_settings()
+            .map_err(|error| error.to_string())?;
+        let folders = comfy_folders(&state).await;
+        let fallback_input = PathBuf::from(&settings.comfy_path).join("input");
+        let fallback_output = PathBuf::from(&settings.comfy_path).join("output");
+        if let Some(view) = view_ref_from_source(&path).or_else(|| filename_view(&path)) {
+            if let Some(found) = disk_candidates(&folders, &fallback_input, &fallback_output, &view)
+                .into_iter()
+                .find(|candidate| candidate.is_file())
+            {
+                file = found;
+            }
+        }
+    }
+    if !file.exists() {
+        return Err(format!("Could not reveal {path}. That file is not in the ComfyUI input or output folder."));
+    }
+    let path = file.display().to_string();
     #[cfg(windows)]
     {
         let mut command = std::process::Command::new("explorer");
@@ -501,7 +719,7 @@ pub fn reveal_in_folder(path: String) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = file;
+        let _ = (file, path);
         Err("Reveal in folder runs on Windows.".into())
     }
 }
@@ -628,14 +846,14 @@ async fn wait_for_outputs(
     prompt_id: &str,
     run_id: &str,
     ws_url: &str,
-) -> Result<Vec<(String, String, String)>, String> {
+) -> Result<Vec<central_llm_core::PickedOutput>, String> {
     let mut socket = connect_async(ws_url).await.ok().map(|(stream, _)| stream);
     let started = Instant::now();
     let mut last_progress = Instant::now();
     let mut last_node = String::new();
-    let mut files = Vec::new();
     let mut connect_failures = 0u32;
     let mut saw_success = false;
+    let mut announced_preview = String::new();
     loop {
         if started.elapsed() > Duration::from_secs(15 * 60) {
             let message = format!(
@@ -645,34 +863,7 @@ async fn wait_for_outputs(
             crate::comfy_frontend::append_create_log(app, &message);
             return Err(message);
         }
-        if saw_success && files.is_empty() && last_progress.elapsed() > Duration::from_secs(4) {
-            let message = "ComfyUI finished without an output file.".to_string();
-            crate::comfy_frontend::append_create_log(app, &message);
-            return Err(message);
-        }
-        if !files.is_empty() && (saw_success || last_progress.elapsed() > Duration::from_secs(8)) {
-            crate::comfy_frontend::append_create_log(
-                app,
-                &format!(
-                    "Create finished with {} file(s). Last node {last_node}.",
-                    files.len()
-                ),
-            );
-            emit_progress(
-                app,
-                run_id,
-                "running",
-                1,
-                1,
-                &last_node,
-                "Fetching outputs.",
-            );
-            return Ok(files);
-        }
-        if files.is_empty()
-            && !last_node.is_empty()
-            && last_progress.elapsed() > Duration::from_secs(8 * 60)
-        {
+        if !last_node.is_empty() && last_progress.elapsed() > Duration::from_secs(8 * 60) {
             let message = format!(
                 "ComfyUI is still on node {node} and has not produced a file for 8 minutes. The run was stopped.",
                 node = if last_node.is_empty() { "unknown" } else { last_node.as_str() }
@@ -690,7 +881,6 @@ async fn wait_for_outputs(
                                 run_id,
                                 prompt_id,
                                 &value,
-                                &mut files,
                                 &mut last_node,
                                 &mut last_progress,
                                 &mut saw_success,
@@ -719,13 +909,50 @@ async fn wait_for_outputs(
                         crate::comfy_frontend::append_create_log(app, &failure.detail);
                         return Err(failure.summary);
                     }
-                    files.extend(central_llm_core::output_files(
-                        entry.get("outputs").unwrap_or(entry),
-                    ));
-                    files.sort();
-                    files.dedup();
-                    if central_llm_core::history_finished(entry) {
+                    let finished = central_llm_core::history_finished(entry);
+                    if finished {
                         saw_success = true;
+                    }
+                    let pick = central_llm_core::pick_outputs(entry);
+                    if finished && !pick.finals.is_empty() {
+                        for file in &pick.finals {
+                            crate::comfy_frontend::append_create_log(
+                                app,
+                                &format!(
+                                    "output node={} class={} filename={} subfolder={} type={}",
+                                    file.node_id, file.class_type, file.filename, file.subfolder, file.folder_type
+                                ),
+                            );
+                        }
+                        emit_progress(app, run_id, "running", 1, 1, &last_node, "Fetching outputs.", "");
+                        return Ok(pick.finals);
+                    }
+                    if finished && pick.finals.is_empty() && last_progress.elapsed() > Duration::from_secs(4) {
+                        let message = "ComfyUI finished without an output file.".to_string();
+                        crate::comfy_frontend::append_create_log(app, &message);
+                        return Err(message);
+                    }
+                    if let Some(progress) = pick.progress {
+                        let label = format!("{}|{}|{}", progress.filename, progress.subfolder, progress.folder_type);
+                        if announced_preview != label {
+                            announced_preview = label;
+                            crate::comfy_frontend::append_create_log(
+                                app,
+                                &format!(
+                                    "preview node={} class={} filename={} subfolder={} type={}",
+                                    progress.node_id, progress.class_type, progress.filename, progress.subfolder, progress.folder_type
+                                ),
+                            );
+                            let url = central_llm_core::view_url(
+                                origin,
+                                &central_llm_core::ViewRef {
+                                    filename: progress.filename.clone(),
+                                    subfolder: progress.subfolder.clone(),
+                                    folder_type: progress.folder_type.clone(),
+                                },
+                            );
+                            emit_progress(app, run_id, "running", 0, 1, &progress.node_id, "Preview (in progress)", &url);
+                        }
                     }
                 }
             }
@@ -760,7 +987,6 @@ fn handle_ws(
     run_id: &str,
     prompt_id: &str,
     value: &Value,
-    files: &mut Vec<(String, String, String)>,
     last_node: &mut String,
     last_progress: &mut Instant,
     saw_success: &mut bool,
@@ -814,6 +1040,7 @@ fn handle_ws(
                 max.max(1),
                 &node,
                 "ComfyUI is working.",
+                "",
             );
         }
         "executed" => {
@@ -821,11 +1048,7 @@ fn handle_ws(
             if let Some(node) = data.get("node").and_then(|item| item.as_str()) {
                 *last_node = node.to_string();
             }
-            if let Some(output) = data.get("output") {
-                files.extend(central_llm_core::output_files(output));
-                files.sort();
-                files.dedup();
-            }
+            let _ = data.get("output");
         }
         "execution_success" => {
             *saw_success = true;
@@ -845,7 +1068,7 @@ async fn save_outputs(
     state: &AppState,
     origin: &str,
     run_id: &str,
-    files: &[(String, String, String)],
+    files: &[central_llm_core::PickedOutput],
 ) -> Result<Vec<CreateOutput>, String> {
     let settings = state
         .store
@@ -858,29 +1081,41 @@ async fn save_outputs(
         .join(run_id);
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let mut saved = Vec::new();
-    for (filename, subfolder, folder_type) in files {
+    for file in files {
+        if file.folder_type.eq_ignore_ascii_case("temp") || file.folder_type.eq_ignore_ascii_case("input") {
+            continue;
+        }
         let url = format!(
             "{origin}/view?filename={}&subfolder={}&type={}",
-            query_encode(filename),
-            query_encode(subfolder),
-            query_encode(folder_type)
+            query_encode(&file.filename),
+            query_encode(&file.subfolder),
+            query_encode(&file.folder_type)
         );
         let response = state
             .client
-            .get(url)
+            .get(&url)
             .send()
             .await
-            .map_err(|error| format!("Could not fetch {filename}. {error}"))?;
+            .map_err(|error| format!("Could not fetch {}. {error}", file.filename))?;
         if !response.status().is_success() {
+            let status = response.status();
+            if files.len() == 1 {
+                return Err(format!("Could not preview {url}. ComfyUI returned HTTP {status}."));
+            }
             continue;
         }
         let bytes = response.bytes().await.map_err(|error| error.to_string())?;
-        let path = dir.join(filename);
+        let path = dir.join(&file.filename);
         std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
         saved.push(CreateOutput {
-            filename: filename.clone(),
-            kind: kind_for_file(filename),
+            filename: file.filename.clone(),
+            kind: file.kind.clone(),
             path: path.display().to_string(),
+            subfolder: file.subfolder.clone(),
+            folder_type: file.folder_type.clone(),
+            node_id: file.node_id.clone(),
+            class_type: file.class_type.clone(),
+            preview: false,
         });
     }
     if saved.is_empty() {
@@ -938,6 +1173,7 @@ fn emit_progress(
     max: u32,
     node: &str,
     message: &str,
+    preview_url: &str,
 ) {
     let _ = app.emit(
         "create-progress",
@@ -948,6 +1184,7 @@ fn emit_progress(
             max,
             node: node.to_string(),
             message: message.to_string(),
+            preview_url: preview_url.to_string(),
         },
     );
 }
@@ -958,6 +1195,36 @@ fn new_id() -> String {
         .map(|item| item.as_nanos())
         .unwrap_or(0);
     format!("{nanos:x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fetch_view;
+
+    #[tokio::test]
+    async fn a_view_url_is_downloaded_without_cors_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = b"\x00\x00\x00\x18ftypmp42snowboarder";
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, header.as_bytes()).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, body).await;
+        });
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/view?filename=snowboarder.mp4&type=input");
+        let preview = fetch_view(&client, &url).await.unwrap();
+        assert_eq!(preview.mime, "video/mp4");
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &preview.base64).unwrap();
+        assert!(bytes.windows(4).any(|window| window == b"ftyp"));
+        assert!(!preview.base64.is_empty());
+    }
 }
 
 fn query_encode(value: &str) -> String {

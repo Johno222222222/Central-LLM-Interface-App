@@ -13,7 +13,9 @@ pub fn incomplete_model_error(raw: &str) -> bool {
     lower.contains("not within the file bounds")
         || lower.contains("corrupted or incomplete")
         || (lower.contains("llama_model_load")
-            && (lower.contains("corrupt") || lower.contains("incomplete") || lower.contains("bounds")))
+            && (lower.contains("corrupt")
+                || lower.contains("incomplete")
+                || lower.contains("bounds")))
 }
 
 /// Short sentence for the chat bubble. The original text follows a marker the bubble can hide.
@@ -49,9 +51,17 @@ use crate::{CatalogModel, CoreError, LoadedModel, ProviderId};
 const EASY_FIT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// Tags shared with the Models tab: Agent/tools, Sees images, Coding, Reasoning, Small and fast, Embedding.
-pub fn model_tags(name: &str, size_bytes: u64, capabilities: &[String], has_vision: bool) -> Vec<String> {
+pub fn model_tags(
+    name: &str,
+    size_bytes: u64,
+    capabilities: &[String],
+    has_vision: bool,
+) -> Vec<String> {
     let lower = name.to_ascii_lowercase();
-    let caps: Vec<String> = capabilities.iter().map(|item| item.to_ascii_lowercase()).collect();
+    let caps: Vec<String> = capabilities
+        .iter()
+        .map(|item| item.to_ascii_lowercase())
+        .collect();
     let has = |needle: &str| caps.iter().any(|item| item == needle);
     let mut tags = Vec::new();
     if has("tools") || lower.contains("tool") || lower.contains("agent") {
@@ -66,7 +76,11 @@ pub fn model_tags(name: &str, size_bytes: u64, capabilities: &[String], has_visi
     {
         tags.push("Coding".into());
     }
-    if has("thinking") || lower.contains("reason") || lower.contains("thinking") || lower.contains("-r1") {
+    if has("thinking")
+        || lower.contains("reason")
+        || lower.contains("thinking")
+        || lower.contains("-r1")
+    {
         tags.push("Reasoning".into());
     }
     let small_params = parameter_billions(&lower).is_some_and(|size| size <= 8.0);
@@ -75,17 +89,32 @@ pub fn model_tags(name: &str, size_bytes: u64, capabilities: &[String], has_visi
         tags.push("Small and fast".into());
     }
     let embedding_only = has("embedding") && !has("completion") && !has("tools") && !has("vision");
-    if embedding_only || (caps.is_empty() && (lower.contains("embed") || lower.contains("bge-") || lower.contains("e5-"))) {
+    if embedding_only || (caps.is_empty() && embedding_filename(&lower)) {
         tags.push("Embedding".into());
     }
     tags
 }
 
-/// Chat GGUFs can be loaded by llama-server. TTS and embedding files cannot.
-pub fn is_chat_gguf(architecture: Option<&str>, name: &str) -> bool {
+/// A filename that is an embedding model. `e5-` must be its own token, so
+/// `fable5-composer` is not an embedding.
+fn embedding_filename(name: &str) -> bool {
+    let padded = format!("-{name}-").replace(['_', '.'], "-");
+    padded.contains("-e5-")
+        || padded.contains("-bge-")
+        || padded.contains("-embed-")
+        || padded.contains("-embedding-")
+        || name.contains("nomic-embed")
+}
+
+/// Chat GGUFs can be loaded by llama-server. TTS, projectors, and embedding files cannot.
+/// Architecture and a chat template decide this. The filename is only a fallback.
+pub fn is_chat_gguf(architecture: Option<&str>, name: &str, has_chat_template: bool) -> bool {
+    if is_projector_name(name, architecture) {
+        return false;
+    }
     let arch = architecture.unwrap_or("").to_ascii_lowercase();
-    let name = name.to_ascii_lowercase();
-    const TOKENS: &[&str] = &[
+    let name_l = name.to_ascii_lowercase();
+    const NON_CHAT: &[&str] = &[
         "chatterbox",
         "whisper",
         "tts",
@@ -93,14 +122,28 @@ pub fn is_chat_gguf(architecture: Option<&str>, name: &str) -> bool {
         "parler",
         "encodec",
         "wavtokenizer",
-        "embedding",
-        "embed",
-        "bge-",
-        "e5-",
-        "nomic-embed",
         "bert",
     ];
-    !TOKENS.iter().any(|token| name.contains(token) || arch.contains(token))
+    if NON_CHAT.iter().any(|token| arch.contains(token)) {
+        return false;
+    }
+    if arch.is_empty() && NON_CHAT.iter().any(|token| name_l.contains(token)) {
+        return false;
+    }
+    const CHAT_ARCH: &[&str] = &[
+        "llama", "qwen", "gemma", "phi", "mistral", "mixtral", "deepseek", "command", "glm",
+        "intern", "olmo", "granite", "smol", "stablelm", "gpt", "exaone", "falcon", "yi",
+        "minicpm", "nemotron",
+    ];
+    if CHAT_ARCH.iter().any(|token| arch.contains(token)) || has_chat_template {
+        return true;
+    }
+    !embedding_filename(&name_l)
+}
+
+pub fn is_projector_name(name: &str, architecture: Option<&str>) -> bool {
+    let arch = architecture.unwrap_or("").to_ascii_lowercase();
+    name.to_ascii_lowercase().contains("mmproj") || arch == "clip" || arch.contains("clip")
 }
 
 fn parameter_billions(name: &str) -> Option<f32> {
@@ -331,57 +374,160 @@ fn scan_labeled(dir: &Path, label: &str, depth: u32) -> Vec<CatalogModel> {
     models
 }
 
+struct FoundGguf {
+    name: String,
+    path: std::path::PathBuf,
+    size_bytes: u64,
+}
+
 fn walk_gguf(dir: &Path, label: &str, depth: u32, models: &mut Vec<CatalogModel>) {
+    let mut found = Vec::new();
+    collect_gguf(dir, depth, &mut found);
+    let mut groups: Vec<Vec<FoundGguf>> = Vec::new();
+    for file in found {
+        let shard = shard_parts(&file.name);
+        let key = shard.as_ref().map(|(stem, _, total)| {
+            let parent = file.path.parent().map(|path| path.to_path_buf());
+            (parent, stem.clone(), *total)
+        });
+        if let Some(key) = key {
+            if let Some(group) = groups.iter_mut().find(|group| {
+                group.first().is_some_and(|first| {
+                    shard_parts(&first.name).is_some_and(|(stem, _, total)| {
+                        stem == key.1 && total == key.2 && first.path.parent() == key.0.as_deref()
+                    })
+                })
+            }) {
+                group.push(file);
+                continue;
+            }
+        }
+        groups.push(vec![file]);
+    }
+    for group in groups {
+        if let Some(model) = catalog_from_group(label, &group) {
+            models.push(model);
+        }
+    }
+}
+
+fn collect_gguf(dir: &Path, depth: u32, found: &mut Vec<FoundGguf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() && depth > 0 {
-            walk_gguf(&path, label, depth - 1, models);
+            collect_gguf(&path, depth - 1, found);
             continue;
         }
         let Some(name) = path.file_name().and_then(|item| item.to_str()) else {
             continue;
         };
-        if !name.to_lowercase().ends_with(".gguf") || name.to_lowercase().contains("mmproj") {
+        if !name.to_lowercase().ends_with(".gguf") {
             continue;
         }
-        let meta = read_gguf_meta(&path);
         let size_bytes = entry.metadata().map(|item| item.len()).unwrap_or(0);
-        let chat_capable = is_chat_gguf(meta.as_ref().and_then(|item| item.architecture.as_deref()), name);
-        let mut tags = model_tags(name, size_bytes, &[], false);
-        if !chat_capable {
-            tags.push("Not a chat model".into());
-        }
-        if gguf_file_is_truncated(&path) {
-            tags.push("Incomplete file".into());
-        }
-        models.push(CatalogModel {
-            id: name.to_string(),
+        found.push(FoundGguf {
             name: name.to_string(),
-            provider: ProviderId::Local,
-            family: family_from_filename(name),
-            context_limit: meta
-                .as_ref()
-                .and_then(|item| item.context_length)
-                .unwrap_or(8_192),
-            installed: true,
-            path: Some(path.display().to_string()),
-            loaded: false,
-            key_saved: true,
-            source_label: label.to_string(),
-            context_max: meta
-                .as_ref()
-                .and_then(|item| item.context_length)
-                .unwrap_or(8_192),
-            context_auto: 0,
-            mmproj_path: None,
+            path,
             size_bytes,
-            tags,
-            chat_capable,
         });
     }
+}
+
+/// `name-00001-of-00005.gguf` → (name, 1, 5).
+fn shard_parts(name: &str) -> Option<(String, u32, u32)> {
+    let lower = name.to_ascii_lowercase();
+    let stem_file = lower.strip_suffix(".gguf")?;
+    let of_at = stem_file.rfind("-of-")?;
+    let total: u32 = stem_file[of_at + 4..].parse().ok()?;
+    let before = &stem_file[..of_at];
+    let dash = before.rfind('-')?;
+    let index_text = &before[dash + 1..];
+    if index_text.is_empty() || !index_text.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let index: u32 = index_text.parse().ok()?;
+    if index == 0 || total == 0 || index > total {
+        return None;
+    }
+    let stem = &name[..dash];
+    if stem.is_empty() {
+        return None;
+    }
+    Some((stem.to_string(), index, total))
+}
+
+fn catalog_from_group(label: &str, group: &[FoundGguf]) -> Option<CatalogModel> {
+    let first = group.first()?;
+    let shard = shard_parts(&first.name);
+    let (display, primary) = if let Some((stem, _, _total)) = &shard {
+        let primary = group
+            .iter()
+            .min_by_key(|file| {
+                shard_parts(&file.name)
+                    .map(|(_, index, _)| index)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(first);
+        (format!("{stem}.gguf"), primary)
+    } else {
+        (first.name.clone(), first)
+    };
+    let meta = read_gguf_meta(&primary.path);
+    let arch = meta.as_ref().and_then(|item| item.architecture.as_deref());
+    let template = meta.as_ref().is_some_and(|item| item.has_chat_template);
+    let projector = is_projector_name(&display, arch)
+        || group.iter().any(|file| is_projector_name(&file.name, arch));
+    let mut chat_capable = !projector && is_chat_gguf(arch, &display, template);
+    let size_bytes = group.iter().map(|file| file.size_bytes).sum();
+    let mut tags = model_tags(&display, size_bytes, &[], false);
+    if projector {
+        chat_capable = false;
+        tags.retain(|tag| tag != "Embedding");
+        tags.push("Vision projector".into());
+        tags.push("Not a chat model".into());
+    } else if !chat_capable {
+        tags.push("Not a chat model".into());
+    }
+    let mut incomplete = group.iter().any(|file| gguf_file_is_truncated(&file.path));
+    if let Some((_, _, total)) = shard {
+        let mut seen = std::collections::HashSet::new();
+        for file in group {
+            if let Some((_, index, _)) = shard_parts(&file.name) {
+                seen.insert(index);
+            }
+        }
+        if seen.len() as u32 != total || (1..=total).any(|index| !seen.contains(&index)) {
+            incomplete = true;
+        }
+    }
+    if incomplete {
+        tags.push("Incomplete file".into());
+    }
+    let context = meta
+        .as_ref()
+        .and_then(|item| item.context_length)
+        .unwrap_or(8_192);
+    Some(CatalogModel {
+        id: display.clone(),
+        name: display.clone(),
+        provider: ProviderId::Local,
+        family: family_from_filename(&display),
+        context_limit: context,
+        installed: true,
+        path: Some(primary.path.display().to_string()),
+        loaded: false,
+        key_saved: true,
+        source_label: label.to_string(),
+        context_max: context,
+        context_auto: 0,
+        mmproj_path: None,
+        size_bytes,
+        tags,
+        chat_capable,
+    })
 }
 
 fn dedupe_model_ids(models: &mut [CatalogModel]) {
@@ -411,9 +557,10 @@ pub fn write_models_preset(
     gpu_layers: u32,
 ) -> Result<(), CoreError> {
     let mut text = format!("version = 1\n\n[*]\nn-gpu-layers = {gpu_layers}\nc = {context}\n\n");
-    for model in models.iter().filter(|model| {
-        model.provider == ProviderId::Local && model.chat_capable
-    }) {
+    for model in models
+        .iter()
+        .filter(|model| model.provider == ProviderId::Local && model.chat_capable)
+    {
         let Some(file) = &model.path else {
             continue;
         };
@@ -725,8 +872,12 @@ pub fn pair_mmproj(model_path: &str, projectors: &[String]) -> Option<String> {
     let model = Path::new(model_path);
     let model_dir = model.parent();
     let model_name = model.file_name().and_then(|name| name.to_str())?;
+    if is_projector_name(model_name, None) {
+        return None;
+    }
     let model_key = stem_key(model_name);
-    if model_key.is_empty() {
+    let model_size = size_class(model_name);
+    if model_key.len() < 4 {
         return None;
     }
     let mut best: Option<(i32, String)> = None;
@@ -736,33 +887,82 @@ pub fn pair_mmproj(model_path: &str, projectors: &[String]) -> Option<String> {
             continue;
         };
         let key = stem_key(name);
-        if key.is_empty() {
+        if key.len() < 4 {
             continue;
         }
-        let mut score = shared_prefix(&model_key, &key) as i32;
-        if key.contains(&model_key) || model_key.contains(&key) {
+        let projector_size = size_class(name);
+        if let (Some(left), Some(right)) = (&model_size, &projector_size) {
+            if left != right {
+                continue;
+            }
+        }
+        let same_family = model_key.len() >= 8
+            && key.len() >= 8
+            && (key.contains(&model_key) || model_key.contains(&key));
+        let prefix = shared_prefix(&model_key, &key);
+        let same_dir = path.parent() == model_dir;
+        if !same_family && !(prefix >= 12 && same_dir) {
+            continue;
+        }
+        let mut score = prefix as i32;
+        if same_family {
             score += 40;
         }
-        if path.parent() == model_dir {
+        if same_dir {
             score += 15;
         }
-        if score < 12 {
-            continue;
+        if model_size.is_some() && model_size == projector_size {
+            score += 20;
         }
-        if best.as_ref().map(|(current, _)| score > *current).unwrap_or(true) {
+        if best
+            .as_ref()
+            .map(|(current, _)| score > *current)
+            .unwrap_or(true)
+        {
             best = Some((score, projector.clone()));
         }
     }
     best.map(|(_, path)| path)
 }
 
+/// Parameter size token such as `9b` or `12b`. `3.5` in `Qwen3.5` is not a size.
+fn size_class(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut index = 0;
+    let mut found = None;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_digit() {
+            let start = index;
+            while index < bytes.len() && (bytes[index].is_ascii_digit() || bytes[index] == b'.') {
+                index += 1;
+            }
+            let next = bytes.get(index).copied();
+            let after = bytes.get(index + 1).copied();
+            if next == Some(b'b') && after.is_none_or(|ch| !ch.is_ascii_alphanumeric()) {
+                found = Some(lower[start..index].trim_end_matches('.').to_string());
+            }
+            continue;
+        }
+        index += 1;
+    }
+    found.filter(|value| !value.is_empty())
+}
+
 pub fn looks_like_vision(name: &str) -> bool {
     let padded = format!("-{}-", name.to_ascii_lowercase())
         .replace(['_', '.'], "-")
         .replace("--", "-");
-    ["-vl-", "-vision-", "-llava-", "-minicpm-", "-pixtral-", "-moondream-"]
-        .iter()
-        .any(|token| padded.contains(token))
+    [
+        "-vl-",
+        "-vision-",
+        "-llava-",
+        "-minicpm-",
+        "-pixtral-",
+        "-moondream-",
+    ]
+    .iter()
+    .any(|token| padded.contains(token))
 }
 
 pub fn fit_local_models(
@@ -778,9 +978,15 @@ pub fn fit_local_models(
         let Some(path) = model.path.clone() else {
             continue;
         };
+        if model.tags.iter().any(|tag| tag == "Vision projector") {
+            continue;
+        }
         model.mmproj_path = pair_mmproj(&path, projectors);
         if model.mmproj_path.is_some() && !model.tags.iter().any(|tag| tag == "Sees images") {
             model.tags.insert(0, "Sees images".into());
+        }
+        if model.mmproj_path.is_some() && !model.tags.iter().any(|tag| tag == "Vision add-on") {
+            model.tags.push("Vision add-on".into());
         }
         let bytes = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         let meta = read_gguf_meta(Path::new(&path)).unwrap_or(crate::gguf::GgufMeta {
@@ -790,6 +996,7 @@ pub fn fit_local_models(
             embedding_length: None,
             head_count: None,
             head_count_kv: None,
+            has_chat_template: false,
         });
         let ceiling = context_ceiling(meta.context_length);
         let auto = suggest_context(bytes, &meta, vram_bytes).min(ceiling);
@@ -802,6 +1009,27 @@ pub fn fit_local_models(
         model.context_max = ceiling;
         model.context_limit = chosen;
     }
+    let used: Vec<String> = models
+        .iter()
+        .filter_map(|model| model.mmproj_path.clone())
+        .collect();
+    for model in models.iter_mut().filter(|model| {
+        model.provider == ProviderId::Local
+            && model.tags.iter().any(|tag| tag == "Vision projector")
+    }) {
+        let paired = model
+            .path
+            .as_ref()
+            .is_some_and(|path| used.iter().any(|item| item == path));
+        model
+            .tags
+            .retain(|tag| tag != "Paired projector" && tag != "Unmatched projector");
+        model.tags.push(if paired {
+            "Paired projector".into()
+        } else {
+            "Unmatched projector".into()
+        });
+    }
 }
 
 fn stem_key(name: &str) -> String {
@@ -813,8 +1041,8 @@ fn stem_key(name: &str) -> String {
         text = text.replace(token, "");
     }
     for quant in [
-        "q8_0", "q6_k", "q5_k_m", "q5_k_s", "q5_0", "q4_k_m", "q4_k_s", "q4_0", "q3_k_m",
-        "iq4_xs", "f16", "f32", "bf16",
+        "q8_0", "q6_k", "q5_k_m", "q5_k_s", "q5_0", "q4_k_m", "q4_k_s", "q4_0", "q3_k_m", "iq4_xs",
+        "f16", "f32", "bf16",
     ] {
         text = text.replace(quant, "");
     }
@@ -854,9 +1082,22 @@ mod tests {
         assert!(tags.contains(&"Coding".into()));
         assert!(tags.contains(&"Reasoning".into()));
         assert!(tags.contains(&"Small and fast".into()));
-        let embed = model_tags("nomic-embed-text", 200_000_000, &["embedding".into()], false);
-        assert_eq!(embed, vec!["Small and fast".to_string(), "Embedding".to_string()]);
-        let vision = model_tags("llava:7b", 5_000_000_000, &["vision".into(), "completion".into()], false);
+        let embed = model_tags(
+            "nomic-embed-text",
+            200_000_000,
+            &["embedding".into()],
+            false,
+        );
+        assert_eq!(
+            embed,
+            vec!["Small and fast".to_string(), "Embedding".to_string()]
+        );
+        let vision = model_tags(
+            "llava:7b",
+            5_000_000_000,
+            &["vision".into(), "completion".into()],
+            false,
+        );
         assert!(vision.contains(&"Sees images".into()));
     }
 
@@ -871,9 +1112,13 @@ mod tests {
         fs::write(dir.join("notes.txt"), b"nope").unwrap();
         let models = scan_gguf_dir(&dir);
         let _ = fs::remove_dir_all(&dir);
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].family, "Qwen");
-        assert_eq!(models[0].provider, ProviderId::Local);
+        let chat: Vec<_> = models.iter().filter(|model| model.chat_capable).collect();
+        assert_eq!(chat.len(), 1);
+        assert_eq!(chat[0].family, "Qwen");
+        assert_eq!(chat[0].provider, ProviderId::Local);
+        assert!(models.iter().any(|model| {
+            model.tags.iter().any(|tag| tag == "Vision projector") && !model.chat_capable
+        }));
     }
 
     #[test]
@@ -958,6 +1203,7 @@ mod tests {
             embedding_length: Some(4096),
             head_count: Some(32),
             head_count_kv: Some(8),
+            has_chat_template: true,
         };
         assert_eq!(
             suggest_context(5_500_000_000, &meta, 12 * 1024 * 1024 * 1024),
@@ -976,19 +1222,64 @@ mod tests {
         );
         assert!(looks_like_vision(model));
         assert!(!looks_like_vision("Qwen2.5-7B-Instruct-Q4_K_M.gguf"));
+        let nine = r"D:\models\Qwen3.5-9B.Q4_K_M.gguf";
+        let twenty_seven = r"D:\models\mmproj-Qwen3.5-27B-Q8_0.gguf";
+        assert!(pair_mmproj(nine, &[twenty_seven.into()]).is_none());
+        let gemma = "gemma-4-12B-agentic-fable5-composer2.5-v2-3.5x-tau2.Q4_K_M.gguf";
+        let gemma_path = format!(r"D:\models\{gemma}");
+        let gemma_mm =
+            r"D:\models\gemma-4-12B-agentic-fable5-composer2.5-v2-3.5x-tau2.BF16-mmproj.gguf";
+        assert_eq!(
+            pair_mmproj(&gemma_path, &[twenty_seven.into(), gemma_mm.into()]).as_deref(),
+            Some(gemma_mm)
+        );
+        assert!(is_chat_gguf(Some("gemma4"), gemma, true));
+        assert!(is_chat_gguf(None, gemma, false));
+        let tags = model_tags(gemma, 6_870_000_000, &[], false);
+        assert!(!tags.iter().any(|tag| tag == "Embedding"));
+        assert!(!is_chat_gguf(
+            Some("clip"),
+            "mmproj-Qwen3.5-27B-Q8_0.gguf",
+            false
+        ));
+    }
+
+    #[test]
+    fn split_gguf_is_one_model_and_incomplete_when_a_part_is_missing() {
+        let dir = std::env::temp_dir().join(format!("cllm-shards-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Q8-MTP-00001-of-00005.gguf"), b"gguf").unwrap();
+        fs::write(dir.join("Q8-MTP-00002-of-00005.gguf"), b"gguf").unwrap();
+        let models = scan_gguf_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "Q8-MTP.gguf");
+        assert!(models[0].tags.iter().any(|tag| tag == "Incomplete file"));
+        assert_eq!(models[0].size_bytes, 8);
     }
 
     #[test]
     fn chatterbox_is_not_a_chat_model_and_stays_out_of_the_llama_preset() {
-        assert!(is_chat_gguf(Some("qwen35"), "Qwen3.5-9B.Q4_K_M.gguf"));
-        assert!(!is_chat_gguf(Some("chatterbox"), "chatterbox-q8_0.gguf"));
-        assert!(!is_chat_gguf(None, "chatterbox-q8_0.gguf"));
+        assert!(is_chat_gguf(
+            Some("qwen35"),
+            "Qwen3.5-9B.Q4_K_M.gguf",
+            false
+        ));
+        assert!(!is_chat_gguf(
+            Some("chatterbox"),
+            "chatterbox-q8_0.gguf",
+            false
+        ));
+        assert!(!is_chat_gguf(None, "chatterbox-q8_0.gguf", false));
         let root = std::env::temp_dir().join(format!("cllm-chat-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("Qwen3.5-9B.Q4_K_M.gguf"), b"gguf").unwrap();
         std::fs::write(root.join("chatterbox-q8_0.gguf"), b"gguf").unwrap();
         let models = scan_gguf_dir(&root);
-        let chatter = models.iter().find(|model| model.name.contains("chatterbox")).unwrap();
+        let chatter = models
+            .iter()
+            .find(|model| model.name.contains("chatterbox"))
+            .unwrap();
         assert!(!chatter.chat_capable);
         assert!(chatter.tags.iter().any(|tag| tag == "Not a chat model"));
         let raw = "llama_model_load: error loading model: tensor blk.7.ffn_gate.weight data is not within the file bounds, model is corrupted or incomplete\ntensor([[1, 2]])";
@@ -997,7 +1288,10 @@ mod tests {
         assert!(shown.starts_with(INCOMPLETE_MODEL));
         assert!(shown.contains("<details-log>"));
         assert!(!model_error_summary(raw).contains("tensor"));
-        let qwen = models.iter().find(|model| model.name.contains("Qwen")).unwrap();
+        let qwen = models
+            .iter()
+            .find(|model| model.name.contains("Qwen"))
+            .unwrap();
         assert!(qwen.chat_capable);
         let preset = root.join("preset.ini");
         write_models_preset(&preset, &models, 8192, 99).unwrap();

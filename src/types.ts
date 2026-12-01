@@ -237,6 +237,11 @@ export interface CreateOutput {
   filename: string;
   kind: string;
   path: string;
+  subfolder?: string;
+  folderType?: string;
+  nodeId?: string;
+  classType?: string;
+  preview?: boolean;
 }
 
 export interface LibraryItem {
@@ -268,6 +273,7 @@ export interface CreateProgress {
   max: number;
   node: string;
   message: string;
+  previewUrl?: string;
 }
 
 export interface ProviderStatus {

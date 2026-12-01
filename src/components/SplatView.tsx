@@ -24,9 +24,17 @@ export function SplatView({ url }: { url: string }) {
     parent.appendChild(renderer.domElement);
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
-    const spark = new SparkRenderer({ renderer });
-    scene.add(spark);
-    const splat = new SplatMesh({ url });
+    let splat: SplatMesh;
+    try {
+      const spark = new SparkRenderer({ renderer });
+      scene.add(spark);
+      splat = new SplatMesh({ url });
+    } catch (error) {
+      setProblem(error instanceof Error ? error.message : "This splat could not be opened. Use the rendered video if this workflow made one.");
+      renderer.dispose();
+      if (renderer.domElement.parentElement === parent) parent.removeChild(renderer.domElement);
+      return;
+    }
     splat.quaternion.set(1, 0, 0, 0);
     scene.add(splat);
     let frame = 0;

@@ -65,14 +65,57 @@ pub fn propose_edit(app: &AppHandle, chat_id: &str, root: &Path, relative: &str,
     )
 }
 
-pub fn list_tree(root: &Path) -> String {
-    let mut lines = Vec::new();
-    walk(root, root, 0, &mut lines);
-    if lines.is_empty() {
-        "The workspace folder is empty.".into()
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeEntry {
+    pub name: String,
+    pub path: String,
+    pub dir: bool,
+}
+
+/// One folder only. A UE5 tree is too large to walk up front.
+pub fn list_dir(root: &Path, relative: &str) -> Result<Vec<TreeEntry>, String> {
+    let dir = if relative.trim().trim_matches(['/', '\\']).is_empty() {
+        root.to_path_buf()
     } else {
-        lines.join("\n")
+        workspace_file(root, relative)?
+    };
+    if !dir.is_dir() {
+        return Err("That path is not a folder.".into());
     }
+    let mut entries = Vec::new();
+    let read = fs::read_dir(&dir).map_err(|error| error.to_string())?;
+    for entry in read.flatten() {
+        if entries.len() >= 400 {
+            break;
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|item| item.to_str()) else {
+            continue;
+        };
+        if name.is_empty() || skip_name(name) {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let is_dir = path.is_dir();
+        entries.push(TreeEntry {
+            name: name.to_string(),
+            path: if is_dir { format!("{relative}/") } else { relative },
+            dir: is_dir,
+        });
+    }
+    entries.sort_by(|left, right| {
+        right
+            .dir
+            .cmp(&left.dir)
+            .then(left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+    });
+    Ok(entries)
 }
 
 pub fn read_workspace_file(root: &Path, relative: &str) -> String {
@@ -80,16 +123,129 @@ pub fn read_workspace_file(root: &Path, relative: &str) -> String {
         Ok(path) => path,
         Err(error) => return error,
     };
+    if !path.is_file() {
+        return missing_file(root, relative);
+    }
     match fs::read(&path) {
         Ok(bytes) => {
+            if bytes.len() > 1_500_000 {
+                return "This file is too large to show here. Open it in VS Code. Do not read it again.".into();
+            }
+            if bytes.iter().take(8_000).any(|byte| *byte == 0) {
+                return "This file is binary. It is not shown as text. Do not read it again.".into();
+            }
             let text = String::from_utf8_lossy(&bytes);
             let mut text = text.chars().take(12_000).collect::<String>();
             if bytes.len() > text.len() {
-                text.push_str("\n…file truncated");
+                text.push_str("\n…file truncated. Do not read this file again. Answer from this excerpt.");
             }
             text
         }
-        Err(error) => format!("Could not read that file. {error}"),
+        Err(_) => missing_file(root, relative),
+    }
+}
+
+fn missing_file(root: &Path, relative: &str) -> String {
+    let display = relative.trim().trim_start_matches(['/', '\\']).replace('\\', "/");
+    let parent = Path::new(&display).parent().map(|path| path.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    let nearby = list_dir(root, &parent).unwrap_or_default();
+    let names = if nearby.is_empty() {
+        "That folder has no readable files.".to_string()
+    } else {
+        nearby.into_iter().map(|entry| entry.path).collect::<Vec<_>>().join("\n")
+    };
+    format!(
+        "Could not read \"{display}\". That file is not in the workspace.\nNearby files:\n{names}\nDo not invent a path. Read one of these or answer now."
+    )
+}
+
+/// Files the model should see before it answers a question about the project.
+/// Headers come first. Binary Content assets are listed, not read.
+pub fn project_brief(root: &Path, budget_chars: usize) -> String {
+    if !root.is_dir() {
+        return String::new();
+    }
+    let mut files = Vec::new();
+    collect_project_files(root, root, 0, &mut files);
+    files.sort_by_key(|path| project_rank(root, path));
+    let mut text = format!(
+        "Real files from {}.\nCite these paths. Do not say a listed file likely exists. Do not invent a class that is not in this text.\n\n",
+        root.display()
+    );
+    let mut tree = Vec::new();
+    for path in &files {
+        if let Ok(relative) = path.strip_prefix(root) {
+            tree.push(relative.display().to_string().replace('\\', "/"));
+        }
+    }
+    text.push_str("Tree:\n");
+    text.push_str(&tree.join("\n"));
+    text.push_str("\n");
+    for path in files {
+        if text.len() >= budget_chars {
+            text.push_str("\n…more files were left out so this fits the context.\n");
+            break;
+        }
+        let Ok(relative) = path.strip_prefix(root) else { continue };
+        let display = relative.display().to_string().replace('\\', "/");
+        let Ok(bytes) = fs::read(&path) else { continue };
+        if bytes.iter().take(8_000).any(|byte| *byte == 0) {
+            continue;
+        }
+        let body = String::from_utf8_lossy(&bytes);
+        let room = budget_chars.saturating_sub(text.len());
+        if room < 200 {
+            break;
+        }
+        let excerpt: String = body.chars().take(room.saturating_sub(display.len() + 16)).collect();
+        text.push_str(&format!("\n--- {display} ---\n{excerpt}\n"));
+    }
+    text
+}
+
+fn project_rank(root: &Path, path: &Path) -> (u8, String) {
+    let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let rank = if relative.ends_with(".uproject") {
+        0
+    } else if relative.ends_with(".build.cs") || relative.ends_with(".target.cs") {
+        1
+    } else if relative.ends_with(".h") || relative.ends_with(".hpp") {
+        2
+    } else {
+        3
+    };
+    (rank, relative)
+}
+
+fn collect_project_files(root: &Path, dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    if depth > 8 || out.len() >= 80 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|item| item.to_str()) else { continue };
+        if skip_name(name) {
+            continue;
+        }
+        if path.is_dir() {
+            if name.eq_ignore_ascii_case("content") {
+                continue;
+            }
+            collect_project_files(root, &path, depth + 1, out);
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let wanted = lower.ends_with(".uproject")
+            || lower.ends_with(".build.cs")
+            || lower.ends_with(".target.cs")
+            || lower.ends_with(".h")
+            || lower.ends_with(".hpp")
+            || lower.ends_with(".cpp")
+            || lower.ends_with(".cs");
+        if wanted {
+            out.push(path);
+        }
     }
 }
 
@@ -99,7 +255,7 @@ pub fn search_workspace(root: &Path, query: &str) -> String {
         return "Say what to search for.".into();
     }
     let mut hits = Vec::new();
-    search_dir(root, root, query, &mut hits);
+    search_dir(root, root, query, 0, &mut hits);
     if hits.is_empty() {
         "No matches.".into()
     } else {
@@ -108,9 +264,16 @@ pub fn search_workspace(root: &Path, query: &str) -> String {
 }
 
 #[tauri::command]
-pub fn list_code_tree(state: State<AppState>, chat_id: String) -> Result<String, String> {
+pub async fn list_code_tree(
+    state: State<'_, AppState>,
+    chat_id: String,
+    path: Option<String>,
+) -> Result<Vec<TreeEntry>, String> {
     let root = workspace_root(&state, &chat_id)?;
-    Ok(list_tree(&root))
+    let relative = path.unwrap_or_default();
+    tokio::task::spawn_blocking(move || list_dir(&root, &relative))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -233,35 +396,8 @@ fn load_hunk(hunk: &StoredHunk) -> DiffHunk {
     }
 }
 
-fn walk(root: &Path, dir: &Path, depth: u32, lines: &mut Vec<String>) {
-    if lines.len() >= 300 || depth > 4 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
-    paths.sort();
-    for path in paths {
-        if lines.len() >= 300 {
-            return;
-        }
-        let name = path.file_name().and_then(|item| item.to_str()).unwrap_or("");
-        if skip_name(name) {
-            continue;
-        }
-        let relative = path.strip_prefix(root).unwrap_or(&path).display().to_string().replace('\\', "/");
-        if path.is_dir() {
-            lines.push(format!("{relative}/"));
-            walk(root, &path, depth + 1, lines);
-        } else {
-            lines.push(relative);
-        }
-    }
-}
-
-fn search_dir(root: &Path, dir: &Path, query: &str, hits: &mut Vec<String>) {
-    if hits.len() >= 40 {
+fn search_dir(root: &Path, dir: &Path, query: &str, depth: u32, hits: &mut Vec<String>) {
+    if hits.len() >= 40 || depth > 6 {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -277,7 +413,7 @@ fn search_dir(root: &Path, dir: &Path, query: &str, hits: &mut Vec<String>) {
             continue;
         }
         if path.is_dir() {
-            search_dir(root, &path, query, hits);
+            search_dir(root, &path, query, depth + 1, hits);
             continue;
         }
         if !is_text_name(name) {
@@ -305,7 +441,118 @@ fn search_dir(root: &Path, dir: &Path, query: &str, hits: &mut Vec<String>) {
 }
 
 fn skip_name(name: &str) -> bool {
-    matches!(name, "node_modules" | ".git" | "target" | "dist" | ".venv" | "venv")
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "node_modules"
+            | ".git"
+            | "target"
+            | "dist"
+            | ".venv"
+            | "venv"
+            | "binaries"
+            | "intermediate"
+            | "saved"
+            | "deriveddatacache"
+            | ".vs"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ue5_root_lists_source_and_skips_build_folders() {
+        let dir = std::env::temp_dir().join(format!("cllm-ue-{}", std::process::id()));
+        fs::create_dir_all(dir.join("Source")).unwrap();
+        fs::create_dir_all(dir.join("Binaries").join("Win64")).unwrap();
+        fs::create_dir_all(dir.join("Intermediate")).unwrap();
+        fs::create_dir_all(dir.join("Saved")).unwrap();
+        fs::create_dir_all(dir.join("DerivedDataCache")).unwrap();
+        fs::create_dir_all(dir.join(".vs")).unwrap();
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join("node_modules")).unwrap();
+        fs::write(dir.join("Source").join("Game.cpp"), "int main(){return 0;}\n").unwrap();
+        fs::write(dir.join("README.md"), "hello\n").unwrap();
+        let root = list_dir(&dir, "").unwrap();
+        let names: Vec<_> = root.iter().map(|entry| entry.name.as_str()).collect();
+        assert!(names.contains(&"Source"));
+        assert!(names.contains(&"README.md"));
+        assert!(!names.iter().any(|name| {
+            matches!(
+                *name,
+                "Binaries" | "Intermediate" | "Saved" | "DerivedDataCache" | ".vs" | ".git" | "node_modules"
+            )
+        }));
+        let source = list_dir(&dir, "Source").unwrap();
+        assert_eq!(source.len(), 1);
+        assert_eq!(source[0].name, "Game.cpp");
+        assert!(!source[0].dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fifty_thousand_build_files_stay_out_of_the_root_listing() {
+        let dir = std::env::temp_dir().join(format!("cllm-ue-50k-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Intermediate")).unwrap();
+        fs::create_dir_all(dir.join("Source")).unwrap();
+        fs::write(dir.join("Source").join("Game.cpp"), "int main(){return 0;}\n").unwrap();
+        for index in 0..50_000 {
+            fs::write(dir.join("Intermediate").join(format!("part-{index}.obj")), b"x").unwrap();
+        }
+        let started = std::time::Instant::now();
+        let root = list_dir(&dir, "").unwrap();
+        let elapsed = started.elapsed();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(elapsed.as_secs() < 5, "listing the root took {elapsed:?}");
+        assert!(root.iter().any(|entry| entry.name == "Source"));
+        assert!(!root.iter().any(|entry| entry.name.eq_ignore_ascii_case("Intermediate")));
+        assert!(root.len() < 10);
+    }
+
+    #[test]
+    fn a_missing_file_names_the_real_neighbors() {
+        let dir = std::env::temp_dir().join(format!("cllm-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("GameModes")).unwrap();
+        fs::write(dir.join("GameModes").join("WorldSettings.h"), "class World {}\n").unwrap();
+        fs::write(dir.join("GameModes").join("WorldSettings.cpp"), "void tick() {}\n").unwrap();
+        let text = read_workspace_file(&dir, "GameModes/GameModeBase.cpp");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(text.contains("not in the workspace"));
+        assert!(text.contains("GameModes/WorldSettings.h"));
+        assert!(text.contains("GameModes/WorldSettings.cpp"));
+        assert!(!text.contains("GameModeBase.cpp\n"));
+    }
+
+    #[test]
+    fn a_fake_ue_project_brief_cites_the_real_class() {
+        let dir = std::env::temp_dir().join(format!("cllm-ue-brief-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Source").join("TestingApp").join("Characters")).unwrap();
+        fs::create_dir_all(dir.join("Content")).unwrap();
+        fs::create_dir_all(dir.join("Saved")).unwrap();
+        fs::write(dir.join("TestingApp.uproject"), "{\n  \"Modules\": [{\"Name\": \"TestingApp\"}]\n}\n").unwrap();
+        fs::write(
+            dir.join("Source").join("TestingApp").join("TestingApp.Build.cs"),
+            "public class TestingApp : ModuleRules { }\n",
+        ).unwrap();
+        fs::write(
+            dir.join("Source").join("TestingApp").join("Characters").join("ACharacterBase.h"),
+            "class ACharacterBase : public ACharacter { public: void MoveForward(); };\n",
+        ).unwrap();
+        fs::write(dir.join("Content").join("Hero.uasset"), [0u8, 1, 2, 3]).unwrap();
+        fs::write(dir.join("Saved").join("Logs.txt"), "should be skipped\n").unwrap();
+        let brief = project_brief(&dir, 20_000);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(brief.contains("ACharacterBase"));
+        assert!(brief.contains("MoveForward"));
+        assert!(brief.contains("TestingApp.Build.cs"));
+        assert!(brief.contains("TestingApp.uproject"));
+        assert!(!brief.contains("should be skipped"));
+        assert!(!brief.contains("Hero.uasset"));
+    }
 }
 
 fn is_text_name(name: &str) -> bool {

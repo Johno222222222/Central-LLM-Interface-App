@@ -8,12 +8,25 @@ import { BenchmarkScreen } from "./screens/BenchmarkScreen";
 import { SettingsScreen } from "./screens/SettingsScreen";
 import { NAV, type ScreenId } from "./types";
 
+function screenFromHash(): ScreenId {
+  const name = window.location.hash.replace("#", "");
+  if (name === "chat" || name === "create" || name === "benchmark" || name === "models" || name === "settings") {
+    return name;
+  }
+  return "chat";
+}
+
 export function App() {
-  const [screen, setScreen] = useState<ScreenId>("chat");
+  const [screen, setScreen] = useState<ScreenId>(screenFromHash);
   const [focus, setFocus] = useState("");
   useEffect(() => {
     void api.setUiState(screen, focus);
   }, [screen, focus]);
+  useEffect(() => {
+    const onHash = () => setScreen(screenFromHash());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
   useEffect(() => {
     let stop = () => {};
     void onAppNavigate((tab, nextFocus) => {
@@ -53,11 +66,21 @@ export function App() {
         ))}
       </header>
       <div className="screen">
-        {screen === "chat" ? <ChatScreen /> : null}
-        {screen === "create" ? <CreateScreen /> : null}
-        {screen === "benchmark" ? <BenchmarkScreen /> : null}
-        {screen === "models" ? <ModelsScreen /> : null}
-        {screen === "settings" ? <SettingsScreen focus={focus} /> : null}
+        <div hidden={screen !== "chat"}>
+          <ChatScreen />
+        </div>
+        <div hidden={screen !== "create"}>
+          <CreateScreen />
+        </div>
+        <div hidden={screen !== "benchmark"}>
+          <BenchmarkScreen />
+        </div>
+        <div hidden={screen !== "models"}>
+          <ModelsScreen />
+        </div>
+        <div hidden={screen !== "settings"}>
+          <SettingsScreen focus={focus} />
+        </div>
       </div>
     </div>
   );

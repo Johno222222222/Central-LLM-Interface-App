@@ -315,6 +315,33 @@ pub fn winners(rows: &[BenchResult]) -> Vec<BenchWinner> {
     picked
 }
 
+/// One line for a benchmark row when llama-server never became healthy.
+pub fn load_failure_line(detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("out of memory") || lower.contains("cuda_error_out_of_memory") {
+        return "failed to load: out of memory".into();
+    }
+    for line in detail.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("command:") {
+            continue;
+        }
+        let lowered = trimmed.to_ascii_lowercase();
+        if lowered.contains("error") || lowered.contains("failed") || lowered.contains("unable") {
+            let one: String = trimmed.chars().take(160).collect();
+            return format!("failed to load: {one}");
+        }
+    }
+    let fallback = detail
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("command:"))
+        .unwrap_or("the model did not become ready");
+    let one: String = fallback.chars().take(160).collect();
+    format!("failed to load: {one}")
+}
+
 pub fn bench_summaries(picked: &[BenchWinner]) -> Vec<String> {
     let mut lines = Vec::new();
     for task in BENCH_TASKS {
@@ -454,6 +481,17 @@ mod tests {
         let lines = bench_summaries(&picked);
         assert!(lines.iter().any(|line| line.starts_with("Fastest for coding: Qwen.gguf")));
         assert!(lines.iter().any(|line| line.starts_with("Fastest for tool calling: Qwen.gguf")));
+        let mut failed = row("llama.gguf", "coding", 200.0, "2026-12-01T02:00:00Z", None);
+        failed.status = "failed".into();
+        let mut rows = rows;
+        rows.push(failed);
+        let picked = winners(&rows);
+        let coding = picked.iter().find(|item| item.task == "coding").unwrap();
+        assert_eq!(coding.model_name, "Qwen.gguf");
+        assert_eq!(
+            load_failure_line("cuda_error_out_of_memory: out of memory"),
+            "failed to load: out of memory"
+        );
     }
 
     #[test]

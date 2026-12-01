@@ -28,7 +28,7 @@ pub use app_awareness::{
     settings_report, SettingProposal, SettingSnapshot, SettingValue,
 };
 pub use benchmark::{
-    bench_summaries, fill_missing_rates, new_bench_id, observe_ollama_payload,
+    bench_summaries, fill_missing_rates, load_failure_line, new_bench_id, observe_ollama_payload,
     observe_openai_payload, tasks_for_model, timings_from_llama, timings_from_ollama,
     tool_call_is_valid, winners, BenchResult, BenchTask, BenchWinner, ProbeSignal, ProviderTimings,
     BENCH_TASKS,
@@ -48,8 +48,9 @@ pub use comfy_models::{
 };
 pub use code_edit::{apply_hunks, unified_diff, workspace_file, DiffHunk, DiffLine};
 pub use comfy_run::{
-    failure_from_history, friendly_execution_error, history_failed, history_finished, output_files,
-    speech_sentences, RunFailure,
+    failure_from_history, folders_from_argv, folders_from_system_stats, friendly_execution_error,
+    history_failed, history_finished, media_kind, pick_outputs, speech_sentences, view_ref_from_source,
+    view_url, ComfyFolders, OutputPick, PickedOutput, RunFailure, ViewRef,
 };
 pub use db::{new_message, now_stamp, Store};
 pub use gguf::{gguf_file_is_truncated, gguf_is_truncated, read_gguf_meta, GgufMeta};
@@ -64,23 +65,25 @@ pub use models::{
 };
 pub use providers::{
     build_body, build_headers, completion_url, default_origin, friendly_http_error,
-    parse_model_ids, redact, stream_completion, test_provider, test_url, CompletionRequest,
-    ImagePart, OutgoingMessage, StreamOutcome,
+    health_body_ready, is_model_loading_error, is_repetition_loop, parse_model_ids, redact, stream_completion,
+    test_provider, test_url, CompletionRequest, ImagePart, OutgoingMessage, StreamOutcome, ToolCall,
 };
 pub use reply::classify_reply;
 pub use secrets::{require_account, require_hosted, MemorySecretStore, SecretStore};
 pub use sse::{parse_sse_block, SseBuffer, StreamPiece};
 pub use studio::{
-    download_destination, fit_for_12gb, hf_resolve_url, media_dir, ollama_model_count,
-    ollama_models, parse_hf_repos, prefer_quant, scan_weight_dir, HfFile, HfRepo, WeightFile,
+    chip_search_terms, download_destination, fit_for_12gb, hf_resolve_url, media_dir,
+    ollama_model_count, ollama_models, parse_hf_repos, prefer_quant, scan_weight_dir, HfFile,
+    HfRepo, WeightFile,
 };
 pub use tokens::{estimate_thread_tokens, estimate_tokens, format_context, title_from_message};
 pub use tools::{
     anthropic_tools, brave_search_url, builtin_tools, code_tools, enabled_builtin, encode_mcp_message,
     gemini_tools, html_to_text, mcp_initialize, mcp_initialized_notification, mcp_tool_name,
     mcp_tools_call, mcp_tools_list, needs_command_approval, openai_tools, parse_mcp_tool_list,
-    path_is_inside, paths_contain, public_http_url, tool_enabled, tool_guidance, McpBuffer,
-    ToolSpec, BRAVE_SEARCH_ACCOUNT, MAX_TOOL_ROUNDS,
+    path_is_inside, paths_contain, public_http_url, tool_enabled, tool_guidance, extract_text_tool_calls,
+    McpBuffer, ParsedToolCall, RepeatDecision, RepeatGuard, TextTools, ToolSpec, ALREADY_READ,
+    BRAVE_SEARCH_ACCOUNT, MAX_TOOL_ROUNDS, MAX_TOOL_STEPS, STEP_LIMIT_REACHED,
 };
 pub use types::*;
 

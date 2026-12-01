@@ -9,12 +9,15 @@ use std::collections::HashMap;
 
 use central_llm_core::{
     catalog_from_ids, clamp_context_step, classify_reply, default_context_limit, default_origin,
-    estimate_thread_tokens, friendly_http_error, hosted_catalog, huggingface_cache_dir, is_chat_gguf,
-    loaded_ids, looks_like_vision, new_message, parse_model_ids, parse_router_models, path_is_inside,
-    read_hf_cache, redact, resolve_comfy_models_root, scan_weight_dir, stream_completion, test_provider,
-    test_url, title_from_message, tool_guidance, AppSettings, Attachment, CatalogModel, Chat,
-    ChatMessage, ChatSettings, ChatSummary, CompletionRequest, HfCacheView, ImagePart, OutgoingMessage,
-    ProviderId, ProviderStatus, StreamPiece, ToolStep, WeightFile, BRAVE_SEARCH_ACCOUNT, MAX_TOOL_ROUNDS,
+    estimate_thread_tokens, friendly_http_error, hosted_catalog, huggingface_cache_dir,
+    is_chat_gguf, is_model_loading_error, loaded_ids, looks_like_vision, new_message, parse_model_ids,
+    parse_router_models,
+    path_is_inside, read_hf_cache, redact, resolve_comfy_models_root, scan_weight_dir,
+    stream_completion, test_provider, test_url, title_from_message, tool_guidance, AppSettings,
+    Attachment, CatalogModel, Chat, ChatMessage, ChatSettings, ChatSummary, CompletionRequest,
+    HfCacheView, ImagePart, OutgoingMessage, ProviderId, ProviderStatus, RepeatDecision, RepeatGuard,
+    StreamPiece, ToolCall, ToolStep, WeightFile, ALREADY_READ, BRAVE_SEARCH_ACCOUNT, MAX_TOOL_STEPS,
+    STEP_LIMIT_REACHED,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -100,7 +103,11 @@ fn comfy_models_root(settings: &AppSettings) -> String {
         settings.video_models_dir.clone(),
         settings.lora_models_dir.clone(),
     ];
-    resolve_comfy_models_root(Path::new(&settings.comfy_path), &settings.comfy_models_dir, &legacy)
+    resolve_comfy_models_root(
+        Path::new(&settings.comfy_path),
+        &settings.comfy_models_dir,
+        &legacy,
+    )
 }
 
 #[tauri::command]
@@ -192,7 +199,7 @@ pub async fn restart_runtime(
         let overrides = guard(&state.store)?
             .model_context_overrides()
             .unwrap_or_default();
-        sync_runtime(&app, &mut process, &settings, &overrides)?;
+        sync_runtime(&app, &mut process, &settings, &overrides, None)?;
     }
     let snapshot = {
         let process = guard(&state.llama)?;
@@ -229,7 +236,7 @@ pub async fn set_models_dir(
         let overrides = guard(&state.store)?
             .model_context_overrides()
             .unwrap_or_default();
-        sync_runtime(&app, &mut process, &settings, &overrides)?;
+        sync_runtime(&app, &mut process, &settings, &overrides, None)?;
     }
     Ok(settings)
 }
@@ -289,7 +296,11 @@ pub async fn list_models(state: State<'_, AppState>) -> Result<Vec<CatalogModel>
 }
 
 #[tauri::command]
-pub async fn delete_local_model(app: AppHandle, state: State<'_, AppState>, name: String) -> Result<u64, String> {
+pub async fn delete_local_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<u64, String> {
     let name = name.trim();
     if name.is_empty() || name.contains("..") {
         return Err("Choose a GGUF file to delete.".into());
@@ -309,18 +320,21 @@ pub async fn delete_local_model(app: AppHandle, state: State<'_, AppState>, name
         .path
         .clone()
         .ok_or_else(|| "That model has no file to delete.".to_string())?;
-    let mut allowed = std::iter::once(settings.models_dir.as_str()).chain(settings.extra_model_dirs.iter().map(String::as_str));
+    let mut allowed = std::iter::once(settings.models_dir.as_str())
+        .chain(settings.extra_model_dirs.iter().map(String::as_str));
     if !allowed.any(|dir| path_is_inside(Path::new(dir), Path::new(&path))) {
         return Err("That file is outside the models folder.".into());
     }
-    let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(model.size_bytes);
+    let bytes = std::fs::metadata(&path)
+        .map(|meta| meta.len())
+        .unwrap_or(model.size_bytes);
     std::fs::remove_file(&path).map_err(|error| format!("Could not delete {path}. {error}"))?;
     if let Ok(mut process) = state.llama.lock() {
         let overrides = guard(&state.store)?
             .model_context_overrides()
             .unwrap_or_default();
         runtime::force_restart(&mut process);
-        let _ = sync_runtime(&app, &mut process, &settings, &overrides);
+        let _ = sync_runtime(&app, &mut process, &settings, &overrides, None);
     }
     Ok(bytes)
 }
@@ -374,7 +388,9 @@ async fn list_ollama_local(state: &AppState) -> Result<Vec<CatalogModel>, String
         get_text(state, &format!("{origin}/api/tags"), ""),
     )
     .await
-    .map_err(|_| format!("Ollama at {origin} did not answer. Start the Ollama app, then try again."))?
+    .map_err(|_| {
+        format!("Ollama at {origin} did not answer. Start the Ollama app, then try again.")
+    })?
     .map_err(|error| format!("Could not read Ollama models at {origin}. {error}"))?;
     let mut models = central_llm_core::ollama_models(ProviderId::Ollama, &text);
     for model in &mut models {
@@ -384,7 +400,8 @@ async fn list_ollama_local(state: &AppState) -> Result<Vec<CatalogModel>, String
         )
         .await;
         if let Ok(Some(capabilities)) = capabilities {
-            model.tags = central_llm_core::model_tags(&model.name, model.size_bytes, &capabilities, false);
+            model.tags =
+                central_llm_core::model_tags(&model.name, model.size_bytes, &capabilities, false);
         }
     }
     Ok(models)
@@ -438,7 +455,11 @@ pub async fn refresh_hosted_models(
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(friendly_http_error(provider, status.as_u16(), &redact(&key, &body)));
+        return Err(friendly_http_error(
+            provider,
+            status.as_u16(),
+            &redact(&key, &body),
+        ));
     }
     if provider == ProviderId::OllamaCloud {
         let mut models = central_llm_core::ollama_models(provider, &body);
@@ -678,9 +699,15 @@ pub async fn send_message(
         &chat.model_id,
         has_images,
     )?;
-    if chat.provider == ProviderId::Local && has_images {
+    if chat.provider == ProviderId::Local {
         let mut process = guard(&state.llama)?;
-        sync_runtime(&app, &mut process, &settings, &overrides)?;
+        sync_runtime(
+            &app,
+            &mut process,
+            &settings,
+            &overrides,
+            Some(&chat.model_id),
+        )?;
     }
     let limit = context_limit(chat.provider, &chat.model_id, &settings, &overrides);
     let prior_parts: Vec<String> = chat
@@ -754,6 +781,31 @@ fn title_from_message_if_needed(chat: &Chat, content: &str) -> String {
     }
 }
 
+async fn stream_until_loaded<F>(
+    client: &reqwest::Client,
+    request: &central_llm_core::CompletionRequest,
+    key: &str,
+    flag: &AtomicBool,
+    halt: &AtomicBool,
+    mut on_piece: F,
+) -> Result<central_llm_core::StreamOutcome, central_llm_core::CoreError>
+where
+    F: FnMut(&StreamPiece),
+{
+    let mut delay = 400u64;
+    let mut attempt = 0u32;
+    loop {
+        match stream_completion(client, request, key, flag, halt, &mut on_piece).await {
+            Err(error) if attempt < 7 && is_model_loading_error(&error.to_string()) => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                delay = (delay * 2).min(4_000);
+            }
+            other => return other,
+        }
+    }
+}
+
 async fn run_stream(
     app: AppHandle,
     client: reqwest::Client,
@@ -784,7 +836,9 @@ async fn run_stream(
             .and_then(|store| store.model_context_overrides().ok())
             .unwrap_or_default();
         let models = runtime::prepared_models(&settings, &overrides);
-        let known = models.iter().find(|model| model.id == request.model || model.name == request.model);
+        let known = models
+            .iter()
+            .find(|model| model.id == request.model || model.name == request.model);
         if let Some(model) = known {
             if model.tags.iter().any(|tag| tag == "Incomplete file") {
                 error_before_stream(
@@ -800,7 +854,7 @@ async fn run_stream(
         }
         let refuse = match known {
             Some(model) => !model.chat_capable,
-            None => !is_chat_gguf(None, &request.model),
+            None => !is_chat_gguf(None, &request.model, false),
         };
         if refuse {
             error_before_stream(
@@ -823,11 +877,15 @@ async fn run_stream(
         let note = if folder.is_empty() {
             "Code mode is on, but no workspace folder is chosen yet.".to_string()
         } else {
+            let budget = (limit as usize).saturating_mul(4).saturating_mul(60) / 100;
+            let brief = crate::code_workspace::project_brief(std::path::Path::new(folder), budget.max(8_000));
             format!(
-                "Code mode workspace: {folder}. Use code_list, code_read, and code_search with paths relative to that folder. code_edit proposes a diff and does not write until the user accepts it. shell runs in that folder only after the user approves the command."
+                "Workspace: {folder}. Cite paths from the project files below. Do not say a listed file likely exists. Use a tool only for a file that is not included. code_edit only when the user asked for a change.\n\n{brief}"
             )
         };
-        request.messages.insert(0, OutgoingMessage::text("system", note));
+        request
+            .messages
+            .insert(0, OutgoingMessage::text("system", note));
     }
     if !request.tools.is_empty() {
         request.messages.insert(
@@ -836,7 +894,10 @@ async fn run_stream(
                 "system",
                 tool_guidance(
                     &settings.approved_folders,
-                    request.tools.iter().any(|tool| tool.name == "get_app_state"),
+                    request
+                        .tools
+                        .iter()
+                        .any(|tool| tool.name == "get_app_state"),
                 ),
             ),
         );
@@ -853,11 +914,59 @@ async fn run_stream(
     let mut thinking_started_at = String::new();
     let mut thinking_finished_at = String::new();
     let mut thinking_open = false;
+    let mut still_loading = false;
 
-    for _ in 0..MAX_TOOL_ROUNDS {
+    if request.provider == ProviderId::Local {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut ready = false;
+        let mut stopped = String::new();
+        while Instant::now() < deadline {
+            if runtime::health_ready(&client, &request.origin).await {
+                ready = true;
+                break;
+            }
+            if let Ok(mut process) = app.state::<AppState>().llama.lock() {
+                if process.bundled_exited() {
+                    stopped = explain_model_error(
+                        &app,
+                        request.provider,
+                        "llama-server stopped while loading the model.".into(),
+                    );
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        if !ready {
+            still_loading = true;
+            error = Some(if stopped.is_empty() {
+                explain_model_error(
+                    &app,
+                    request.provider,
+                    "The model is still loading. llama-server did not report healthy in time.".into(),
+                )
+            } else {
+                stopped
+            });
+        }
+    }
+
+    if !still_loading {
+    let mut repeats = RepeatGuard::default();
+    let mut steps_used = 0usize;
+    let mut force_answer = false;
+    let halt = Arc::new(AtomicBool::new(false));
+    for _ in 0..MAX_TOOL_STEPS {
         if flag.load(Ordering::Relaxed) {
             cancelled = true;
             break;
+        }
+        if force_answer {
+            request.tools.clear();
+            request.messages.push(OutgoingMessage::text(
+                "user",
+                "Stop calling tools. Answer the user now from the files you already read.",
+            ));
         }
         let mut text = String::new();
         let mut thinking = String::new();
@@ -866,10 +975,13 @@ async fn run_stream(
         let save_id = assistant_id.clone();
         let chat_for_delta = chat_id.clone();
         let message_for_delta = assistant_id.clone();
-        let result = stream_completion(&client, &request, &key, &flag, |piece| {
+        let result = stream_until_loaded(&client, &request, &key, &flag, &halt, |piece| {
             match piece {
                 StreamPiece::Text(chunk) => {
                     text.push_str(chunk);
+                    if central_llm_core::is_repetition_loop(&text) {
+                        halt.store(true, Ordering::Relaxed);
+                    }
                     let _ = app.emit(
                         "chat-delta",
                         ChatDelta {
@@ -911,7 +1023,11 @@ async fn run_stream(
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(failure) => {
-                error = Some(explain_model_error(&app, request.provider, failure.to_string()));
+                error = Some(explain_model_error(
+                    &app,
+                    request.provider,
+                    failure.to_string(),
+                ));
                 break;
             }
         };
@@ -926,6 +1042,11 @@ async fn run_stream(
             break;
         }
         final_text = outcome.text;
+        if halt.load(Ordering::Relaxed) && !final_text.contains("Stopped because the reply started repeating") {
+            final_text.push_str("\n\nStopped because the reply started repeating.");
+            final_thinking = outcome.thinking;
+            break;
+        }
         final_thinking = outcome.thinking;
         cancelled = outcome.cancelled;
         if let Some(reason) = outcome.finish_reason.clone() {
@@ -942,13 +1063,20 @@ async fn run_stream(
             thinking_finished_at = central_llm_core::now_stamp();
             thinking_open = false;
         }
-        if outcome.tool_calls.is_empty() || cancelled {
+        if cancelled || force_answer {
             break;
         }
+        let (calls, cleaned) = calls_from_outcome(&outcome.tool_calls, &final_text);
+        if calls.is_empty() {
+            break;
+        }
+        final_text = cleaned;
+        let from_text = outcome.tool_calls.is_empty();
         let mut assistant_turn = OutgoingMessage::text("assistant", final_text.clone());
-        assistant_turn.tool_calls = outcome.tool_calls.clone();
+        assistant_turn.tool_calls = calls.clone();
         request.messages.push(assistant_turn);
-        for call in outcome.tool_calls {
+        let mut recap = String::from("Tool results. Use these and do not read the same path again.\n");
+        for call in calls {
             let mut step = ToolStep {
                 id: call.id.clone(),
                 name: call.name.clone(),
@@ -993,16 +1121,43 @@ async fn run_stream(
                     continue;
                 }
             }
-            let result_text = run_tool(&app, &call.name, &call.arguments, &settings, &chat_id).await;
+            steps_used += 1;
+            let decision = if steps_used > MAX_TOOL_STEPS {
+                RepeatDecision::StopTools
+            } else {
+                repeats.decide(&call.name, &call.arguments)
+            };
+            if matches!(decision, RepeatDecision::StopTools) || steps_used >= MAX_TOOL_STEPS {
+                force_answer = true;
+            }
+            let result_text = match decision {
+                RepeatDecision::Run => run_tool(&app, &call.name, &call.arguments, &settings, &chat_id).await,
+                RepeatDecision::AlreadySeen => ALREADY_READ.to_string(),
+                RepeatDecision::StopTools => {
+                    if steps_used > MAX_TOOL_STEPS {
+                        STEP_LIMIT_REACHED.to_string()
+                    } else {
+                        ALREADY_READ.to_string()
+                    }
+                }
+            };
             step.finished_at = Some(central_llm_core::now_stamp());
             step.status = "done".into();
             step.result = Some(result_text.clone());
             steps.push(step.clone());
             emit_step(&app, &chat_id, &assistant_id, &step);
+            let excerpt: String = result_text.chars().take(6_000).collect();
             let mut tool_message = OutgoingMessage::text("tool", result_text);
-            tool_message.tool_call_id = Some(call.id);
+            tool_message.tool_call_id = Some(call.id.clone());
             tool_message.tool_name = Some(call.name.clone());
             request.messages.push(tool_message);
+            recap.push_str(&format!("\n{} {}\n{excerpt}\n", call.name, call.arguments));
+            if force_answer {
+                break;
+            }
+        }
+        if from_text {
+            request.messages.push(OutgoingMessage::text("user", recap));
         }
         if let Ok(store) = app.state::<AppState>().store.lock() {
             let _ = store.save_tool_steps(
@@ -1016,6 +1171,7 @@ async fn run_stream(
                 &steps,
             );
         }
+    }
     }
 
     if thinking_open && thinking_finished_at.is_empty() {
@@ -1034,7 +1190,9 @@ async fn run_stream(
     {
         let message = if request.provider == ProviderId::Local {
             "llama-server returned an empty reply.".to_string()
-        } else if request.provider == ProviderId::Ollama || request.provider == ProviderId::OllamaCloud {
+        } else if request.provider == ProviderId::Ollama
+            || request.provider == ProviderId::OllamaCloud
+        {
             "Ollama returned an empty reply.".to_string()
         } else {
             String::new()
@@ -1098,6 +1256,28 @@ async fn run_stream(
     );
 }
 
+fn calls_from_outcome(native: &[ToolCall], text: &str) -> (Vec<ToolCall>, String) {
+    if !native.is_empty() {
+        return (native.to_vec(), text.to_string());
+    }
+    let extracted = central_llm_core::extract_text_tool_calls(text);
+    if extracted.calls.is_empty() {
+        return (Vec::new(), text.to_string());
+    }
+    let calls = extracted
+        .calls
+        .into_iter()
+        .enumerate()
+        .map(|(index, call)| ToolCall {
+            index: index as u32,
+            id: format!("text-{index}-{}", call.name),
+            name: call.name,
+            arguments: call.arguments,
+        })
+        .collect();
+    (calls, extracted.cleaned)
+}
+
 fn explain_model_error(app: &AppHandle, provider: ProviderId, message: String) -> String {
     let summary = central_llm_core::model_error_summary(&message);
     if provider != ProviderId::Local {
@@ -1117,7 +1297,12 @@ fn explain_model_error(app: &AppHandle, provider: ProviderId, message: String) -
 }
 
 fn llama_log_excerpt(app: &AppHandle) -> String {
-    let Some(path) = app.path().app_data_dir().ok().map(|dir| dir.join("llama-server.log")) else {
+    let Some(path) = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join("llama-server.log"))
+    else {
         return String::new();
     };
     let Ok(text) = std::fs::read_to_string(path) else {
@@ -1125,17 +1310,15 @@ fn llama_log_excerpt(app: &AppHandle) -> String {
     };
     let mut lines: Vec<&str> = text
         .lines()
-        .rev()
-        .filter(|line| {
-            let lower = line.to_ascii_lowercase();
-            lower.contains("error")
-                || lower.contains("fail")
-                || lower.contains("unknown")
-                || lower.contains("architecture")
-        })
-        .take(6)
+        .filter(|line| line.starts_with("command:"))
+        .take(1)
         .collect();
-    lines.reverse();
+    let tail: Vec<&str> = text.lines().rev().take(12).collect();
+    for line in tail.into_iter().rev() {
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
     lines.join("\n")
 }
 
@@ -1214,7 +1397,10 @@ fn persist_partial(app: &AppHandle, message_id: &str, text: &str, thinking: &str
 
 #[tauri::command]
 pub fn set_ui_state(state: State<AppState>, screen: String, focus: String) -> Result<(), String> {
-    let mut ui = state.ui.lock().map_err(|_| "The app is busy.".to_string())?;
+    let mut ui = state
+        .ui
+        .lock()
+        .map_err(|_| "The app is busy.".to_string())?;
     ui.screen = screen;
     ui.focus = focus;
     Ok(())
@@ -1278,9 +1464,14 @@ pub async fn test_web_search(app: AppHandle) -> Result<String, String> {
     let settings = guard(&app.state::<AppState>().store)?
         .get_settings()
         .map_err(|error| error.to_string())?;
-    let answer =
-        crate::tool_runtime::run_tool(&app, "web_search", r#"{"query":"llama.cpp"}"#, &settings, "")
-            .await;
+    let answer = crate::tool_runtime::run_tool(
+        &app,
+        "web_search",
+        r#"{"query":"llama.cpp"}"#,
+        &settings,
+        "",
+    )
+    .await;
     if answer.starts_with("Add a Brave")
         || answer.starts_with("Web search returned HTTP")
         || answer.starts_with("Web search could not")
@@ -1390,28 +1581,138 @@ fn weight_kind(folder: &str) -> String {
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewBytes {
+    pub mime: String,
+    pub base64: String,
+}
+
 #[tauri::command]
-pub async fn search_hub(state: State<'_, AppState>, query: String) -> Result<Vec<central_llm_core::HfRepo>, String> {
-    let query = query.trim();
-    let search = if query.is_empty() { "gguf".to_string() } else { query.to_string() };
-    let url = format!(
-        "https://huggingface.co/api/models?search={}&filter=gguf&limit=12&sort=downloads&direction=-1",
-        urlencoding(&search)
-    );
-    let text = get_text(&state, &url, "").await.map_err(|error| format!("Hugging Face search failed. {error}"))?;
-    let mut repos = central_llm_core::parse_hf_repos(&text);
+pub fn preview_file(path: String) -> Result<PreviewBytes, String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("Choose a file to preview.".into());
+    }
+    let file = std::path::Path::new(path);
+    let meta = std::fs::metadata(file).map_err(|_| "That file could not be read.".to_string())?;
+    if meta.len() > 24 * 1024 * 1024 {
+        return Err("That file is too large to preview here.".into());
+    }
+    let bytes = std::fs::read(file).map_err(|_| "That file could not be read.".to_string())?;
+    let mime = match file
+        .extension()
+        .and_then(|item| item.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        _ => "application/octet-stream",
+    };
+    Ok(PreviewBytes {
+        mime: mime.into(),
+        base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
+    })
+}
+
+#[tauri::command]
+pub fn open_in_editor(path: String) -> Result<(), String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("Choose a file first.".into());
+    }
+    let mut command = std::process::Command::new("cmd");
+    command.args(["/C", "code", "--", path]);
+    crate::runtime::spawn_hidden(command).map_err(|_| {
+        "VS Code did not open. Install the `code` command, or open the file from its folder.".to_string()
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn search_hub(
+    state: State<'_, AppState>,
+    query: String,
+    categories: Option<Vec<String>>,
+    limit: Option<u32>,
+) -> Result<Vec<central_llm_core::HfRepo>, String> {
+    let query = query.trim().to_string();
+    let page = limit.unwrap_or(50).clamp(1, 100);
+    let mut terms = Vec::new();
+    for category in categories.unwrap_or_default() {
+        for term in central_llm_core::chip_search_terms(&category) {
+            let combined = if query.is_empty() {
+                term
+            } else {
+                format!("{query} {term}")
+            };
+            if !terms.iter().any(|item: &String| item.eq_ignore_ascii_case(&combined)) {
+                terms.push(combined);
+            }
+        }
+    }
+    if terms.is_empty() {
+        terms.push(if query.is_empty() { "gguf".into() } else { query });
+    }
+    let urls: Vec<String> = terms
+        .into_iter()
+        .map(|term| {
+            format!(
+                "https://huggingface.co/api/models?search={}&filter=gguf&limit={page}&sort=downloads&direction=-1",
+                urlencoding(&term)
+            )
+        })
+        .collect();
+    let pages = futures_util::future::join_all(urls.iter().map(|url| get_text(&state, url, ""))).await;
+    let mut repos = Vec::new();
+    let mut any_ok = false;
+    let mut last_error = String::new();
+    for page in pages {
+        match page {
+            Ok(text) => {
+                any_ok = true;
+                for repo in central_llm_core::parse_hf_repos(&text) {
+                    if !repos.iter().any(|item: &central_llm_core::HfRepo| item.id == repo.id) {
+                        repos.push(repo);
+                    }
+                }
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    if !any_ok {
+        return Err(format!("Hugging Face search failed. {last_error}"));
+    }
+    repos.sort_by(|left, right| right.downloads.cmp(&left.downloads));
+    let mut repos = repos;
     for repo in repos.iter_mut().take(8) {
         if repo.files.iter().any(|file| file.size_bytes > 0) {
             continue;
         }
         let tree = format!(
             "https://huggingface.co/api/models/{}/tree/main?recursive=1",
-            repo.id.split('/').map(urlencoding).collect::<Vec<_>>().join("/")
+            repo.id
+                .split('/')
+                .map(urlencoding)
+                .collect::<Vec<_>>()
+                .join("/")
         );
         if let Ok(body) = get_text(&state, &tree, "").await {
             if let Ok(rows) = serde_json::from_str::<Vec<Value>>(&body) {
                 for file in &mut repo.files {
-                    if let Some(size) = rows.iter().find(|row| row.get("path").and_then(|item| item.as_str()) == Some(file.name.as_str()))
+                    if let Some(size) = rows
+                        .iter()
+                        .find(|row| {
+                            row.get("path").and_then(|item| item.as_str())
+                                == Some(file.name.as_str())
+                        })
                         .and_then(|row| row.get("size"))
                         .and_then(|item| item.as_u64())
                     {
@@ -1428,7 +1729,10 @@ pub async fn search_hub(state: State<'_, AppState>, query: String) -> Result<Vec
                             }
                             Some(central_llm_core::HfFile {
                                 name: path.to_string(),
-                                size_bytes: row.get("size").and_then(|item| item.as_u64()).unwrap_or(0),
+                                size_bytes: row
+                                    .get("size")
+                                    .and_then(|item| item.as_u64())
+                                    .unwrap_or(0),
                                 quant: central_llm_core::quant_label(path),
                                 vision: path.to_ascii_lowercase().contains("mmproj"),
                             })
@@ -1445,12 +1749,21 @@ pub async fn search_hub(state: State<'_, AppState>, query: String) -> Result<Vec
 }
 
 #[tauri::command]
-pub async fn hub_model(state: State<'_, AppState>, repo: String) -> Result<central_llm_core::HfRepo, String> {
+pub async fn hub_model(
+    state: State<'_, AppState>,
+    repo: String,
+) -> Result<central_llm_core::HfRepo, String> {
     let repo = repo.trim().trim_matches('/');
     if !repo.contains('/') || repo.contains("..") {
         return Err("Choose a Hugging Face model.".into());
     }
-    let url = format!("https://huggingface.co/api/models/{}", repo.split('/').map(urlencoding).collect::<Vec<_>>().join("/"));
+    let url = format!(
+        "https://huggingface.co/api/models/{}",
+        repo.split('/')
+            .map(urlencoding)
+            .collect::<Vec<_>>()
+            .join("/")
+    );
     let text = get_text(&state, &url, "").await?;
     central_llm_core::parse_hf_repos(&text)
         .into_iter()
@@ -1586,7 +1899,9 @@ pub fn branch_chat(
     message_id: String,
 ) -> Result<Chat, String> {
     let store = guard(&state.store)?;
-    let source = store.get_chat(&chat_id).map_err(|error| error.to_string())?;
+    let source = store
+        .get_chat(&chat_id)
+        .map_err(|error| error.to_string())?;
     let end = source
         .messages
         .iter()
@@ -1614,7 +1929,12 @@ pub fn branch_chat(
     }
     let title = format!("{} (branch)", source.title);
     store
-        .touch_chat(&branched.id, Some(&title), source.context_used, source.context_limit)
+        .touch_chat(
+            &branched.id,
+            Some(&title),
+            source.context_used,
+            source.context_limit,
+        )
         .map_err(|error| error.to_string())?;
     store
         .get_chat(&branched.id)
@@ -1630,7 +1950,9 @@ pub fn save_feedback(
     note: String,
 ) -> Result<(), String> {
     let store = guard(&state.store)?;
-    let chat = store.get_chat(&chat_id).map_err(|error| error.to_string())?;
+    let chat = store
+        .get_chat(&chat_id)
+        .map_err(|error| error.to_string())?;
     store
         .save_feedback(&chat_id, &message_id, &rating, note.trim(), &chat.model_id)
         .map_err(|error| error.to_string())
@@ -1673,7 +1995,7 @@ pub async fn set_model_context(
     {
         let mut process = guard(&state.llama)?;
         runtime::force_restart(&mut process);
-        sync_runtime(&app, &mut process, &settings, &overrides)?;
+        sync_runtime(&app, &mut process, &settings, &overrides, Some(&model_id))?;
     }
     runtime::prepared_models(&settings, &overrides)
         .into_iter()
@@ -1710,6 +2032,16 @@ fn spawn_reply(app: AppHandle, state: &AppState, chat_id: &str) -> Result<SendSt
         &chat.model_id,
         chat_has_images(&chat),
     )?;
+    if chat.provider == ProviderId::Local {
+        let mut process = guard(&state.llama)?;
+        sync_runtime(
+            &app,
+            &mut process,
+            &settings,
+            &overrides,
+            Some(&chat.model_id),
+        )?;
+    }
     let origin = provider_origin(state, chat.provider)?;
     let key = if chat.provider.needs_key() {
         KeychainStore
@@ -1739,7 +2071,11 @@ fn spawn_reply(app: AppHandle, state: &AppState, chat_id: &str) -> Result<SendSt
         Some(chat.model_id.clone()),
     );
     let limit = context_limit(chat.provider, &chat.model_id, &settings, &overrides);
-    let prior_parts: Vec<String> = chat.messages.iter().map(|message| message.content.clone()).collect();
+    let prior_parts: Vec<String> = chat
+        .messages
+        .iter()
+        .map(|message| message.content.clone())
+        .collect();
     let prior_tokens = estimate_thread_tokens(&prior_parts);
     guard(&state.store)?
         .insert_message(&chat.id, &assistant)
@@ -1807,7 +2143,9 @@ fn context_limit(
 }
 
 fn chat_has_images(chat: &Chat) -> bool {
-    chat.messages.iter().any(|message| !message.attachments.is_empty())
+    chat.messages
+        .iter()
+        .any(|message| !message.attachments.is_empty())
 }
 
 fn vision_gate(

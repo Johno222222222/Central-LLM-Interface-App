@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { useEffect, useState, type ReactNode } from "react";
 import { api, isTauri, onCreateProgress } from "../api";
 import { MeshView } from "../components/MeshView";
 import { SplatView } from "../components/SplatView";
+import { PillSelect } from "../components/PillSelect";
 import { askConfirm, deleteAfterYes } from "../lib/confirm";
+import { isSourceField, resolveSource, type SourceKind } from "../lib/mediaSource";
 import type { ComfyStatus, CreateKind, CreateOutput, CreateRun, LibraryItem, StoredWorkflow, WorkflowInput } from "../types";
 
 const HEADERS: { id: CreateKind; label: string }[] = [
@@ -14,7 +15,11 @@ const HEADERS: { id: CreateKind; label: string }[] = [
 ];
 
 export function CreateScreen() {
-  const [kind, setKind] = useState<CreateKind>("3d");
+  const [kind, setKind] = useState<CreateKind>(() => {
+    const saved = localStorage.getItem("create-kind");
+    if (saved === "image" || saved === "video" || saved === "music" || saved === "3d") return saved;
+    return "3d";
+  });
   const [status, setStatus] = useState<ComfyStatus | null>(null);
   const [workflows, setWorkflows] = useState<StoredWorkflow[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -29,12 +34,19 @@ export function CreateScreen() {
   const [confirmInstall, setConfirmInstall] = useState(false);
   const [libraryKind, setLibraryKind] = useState<"image" | "video" | "audio" | "3d">("image");
   const [library, setLibrary] = useState<LibraryItem[]>([]);
-  const [viewport, setViewport] = useState<CreateOutput | null>(null);
+  const [outputs, setOutputs] = useState<CreateOutput[]>([]);
+  const [shown, setShown] = useState(0);
+  const [livePreview, setLivePreview] = useState("");
   const [inputDir, setInputDir] = useState("");
+  const [comfyOrigin, setComfyOrigin] = useState("http://127.0.0.1:8188");
   const [compare, setCompare] = useState(false);
   const selected = workflows.find((item) => item.id === selectedId) ?? null;
   const header = HEADERS.find((item) => item.id === kind) ?? HEADERS[0];
   const visible = workflows.filter((item) => item.kind === kind);
+
+  useEffect(() => {
+    localStorage.setItem("create-kind", kind);
+  }, [kind]);
 
   useEffect(() => {
     void refresh();
@@ -42,6 +54,8 @@ export function CreateScreen() {
     void onCreateProgress((event) => {
       const max = event.max || 1;
       setProgress(`${event.message} ${event.value}/${max}${event.node ? ` · node ${event.node}` : ""}`);
+      if (event.previewUrl) setLivePreview(event.previewUrl);
+      if (event.status === "done") setLivePreview("");
     }).then((unlisten) => {
       stop = unlisten;
     });
@@ -58,10 +72,15 @@ export function CreateScreen() {
     setWorkflows(nextWorkflows);
     const root = settings.comfyPath.replace(/[\\/]+$/, "");
     setInputDir(root ? `${root}\\input` : "");
+    const host = settings.comfyHost.trim() || "127.0.0.1";
+    setComfyOrigin(`http://${host}:${settings.comfyPort || 8188}`);
   }
 
   function choose(workflow: StoredWorkflow) {
     setCompare(false);
+    setOutputs([]);
+    setShown(0);
+    setLivePreview("");
     setSelectedId(workflow.id);
     setTags(workflow.tags.join(", "));
     const next: Record<string, string> = {};
@@ -74,13 +93,21 @@ export function CreateScreen() {
     void api.listCreateRuns(workflow.id).then((nextRuns) => {
       setRuns(nextRuns);
       const latest = nextRuns.find((run) => run.status === "done" && run.outputs.length > 0);
-      setViewport(latest?.outputs[0] ?? null);
+      setOutputs(latest?.outputs ?? []);
+      setShown(0);
     });
   }
 
   useEffect(() => {
     void api.listLibrary(libraryKind).then(setLibrary).catch(() => setLibrary([]));
   }, [libraryKind, runs]);
+
+  useEffect(() => {
+    if (workflows.length === 0) return;
+    if (workflows.some((item) => item.id === selectedId && item.kind === kind)) return;
+    const first = workflows.find((item) => item.kind === kind);
+    if (first) choose(first);
+  }, [workflows, kind, selectedId]);
 
   async function importFile() {
     if (!isTauri()) {
@@ -120,7 +147,9 @@ export function CreateScreen() {
       });
       const result = await api.runWorkflow(selected.id, payload);
       setRuns((list) => [result, ...list]);
-      if (result.outputs[0]) setViewport(result.outputs[0]);
+      setOutputs(result.outputs);
+      setShown(0);
+      setLivePreview("");
       setProgress("Create finished.");
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : String(reason);
@@ -191,7 +220,9 @@ export function CreateScreen() {
     }
   }
 
-  const source = sourceMedia(selected, values, inputDir);
+  const source = sourceMedia(selected, values, inputDir, comfyOrigin);
+  const viewport = outputs[shown] ?? outputs[0] ?? null;
+  const live = busy && livePreview && outputs.length === 0;
 
   return (
     <main className="page create-page">
@@ -216,20 +247,52 @@ export function CreateScreen() {
         />
       </div>
       <section className="viewport" aria-label="Latest output">
-        <p className="hint">{busy ? progress : viewport ? viewport.filename : "No output yet"}</p>
-        <div className={compare && source?.path ? "viewport-compare" : undefined}>
+        <div className={compare && source?.path && viewport ? "viewport-compare" : "viewport-stage"}>
           {compare && source?.path ? (
             <figure>
-              <MediaThumb path={source.path} kind={source.kind} />
+              <SafeMedia path={source.path} fallbackPath={source.localPath} kind={source.kind} busy={false} alt={source.name} compact />
               <figcaption>Source · {source.name}</figcaption>
             </figure>
           ) : null}
           {viewport ? (
-            <OutputView kind={viewport.kind} path={viewport.path} filename={viewport.filename} />
+            <SafeMedia path={viewport.path} kind={viewport.kind === "video" ? "video" : viewport.kind === "3d" ? "image" : "image"} busy={busy} alt={viewport.filename} mesh={viewport.kind === "3d"} filename={viewport.filename} />
+          ) : live ? (
+            <div>
+              <p className="hint">Preview (in progress)</p>
+              <SafeMedia path={livePreview} kind={livePreview.includes(".mp4") || livePreview.includes(".webm") ? "video" : "image"} busy alt="Preview" filename={livePreview} />
+            </div>
+          ) : busy ? (
+            <div className="media-placeholder">{progress}</div>
           ) : (
             <p className="muted">The latest image, video, audio, or 3D file for this workflow shows up here.</p>
           )}
         </div>
+        {viewport ? (
+          <div className="output-row">
+            <span>{viewport.filename}</span>
+            <button type="button" className="secondary row-btn" onClick={() => void api.revealInFolder(viewport.path)}>
+              Reveal in folder
+            </button>
+            {source?.path ? (
+              <button type="button" className="secondary row-btn" onClick={() => setCompare((value) => !value)}>
+                {compare ? "Single view" : "Compare"}
+              </button>
+            ) : null}
+          </div>
+        ) : live ? (
+          <p className="hint">Preview (in progress)</p>
+        ) : (
+          <p className="hint">{busy ? progress : "No output yet"}</p>
+        )}
+        {outputs.length > 1 ? (
+          <div className="choice-row">
+            {outputs.map((item, index) => (
+              <button key={`${item.path}-${index}`} type="button" className={index === shown ? "choice on" : "choice"} onClick={() => setShown(index)}>
+                {item.filename}
+              </button>
+            ))}
+          </div>
+        ) : null}
       </section>
       <div className="create-layout">
         <section className="card">
@@ -248,20 +311,23 @@ export function CreateScreen() {
           {visible.length === 0 ? <p className="muted">No {header.label.toLowerCase()} workflows yet.</p> : null}
           <div className="workflow-list">
             {visible.map((workflow, index) => (
-              <div key={workflow.id} className="workflow-item">
-                <button
-                  type="button"
-                  className={workflow.id === selectedId ? "chat-open on" : "chat-open"}
-                  onClick={() => choose(workflow)}
-                >
-                  <strong>{workflow.name}</strong>
-                </button>
-                <div className="workflow-actions">
-                  <button type="button" className="secondary micro-btn" disabled={index === 0} onClick={() => void shift(workflow.id, -1)} aria-label="Move up">↑</button>
-                  <button type="button" className="secondary micro-btn" disabled={index === visible.length - 1} onClick={() => void shift(workflow.id, 1)} aria-label="Move down">↓</button>
-                  <button type="button" className="secondary micro-btn" onClick={() => void remove(workflow.id)}>Remove</button>
-                </div>
-              </div>
+              <ItemRow
+                key={workflow.id}
+                name={workflow.name}
+                selected={workflow.id === selectedId}
+                onOpen={() => choose(workflow)}
+                actions={
+                  <>
+                    <button type="button" className="secondary row-btn arrow" disabled={index === 0} onClick={() => void shift(workflow.id, -1)} aria-label="Move up">
+                      <ArrowIcon up />
+                    </button>
+                    <button type="button" className="secondary row-btn arrow" disabled={index === visible.length - 1} onClick={() => void shift(workflow.id, 1)} aria-label="Move down">
+                      <ArrowIcon />
+                    </button>
+                    <button type="button" className="secondary row-btn" onClick={() => void remove(workflow.id)}>Remove</button>
+                  </>
+                }
+              />
             ))}
           </div>
         </section>
@@ -359,7 +425,11 @@ export function CreateScreen() {
           kind={libraryKind}
           items={library}
           onKind={setLibraryKind}
-          onOpen={(item) => setViewport({ filename: item.filename, kind: item.kind, path: item.path })}
+          onOpen={(item) => {
+            setOutputs([{ filename: item.filename, kind: item.kind, path: item.path }]);
+            setShown(0);
+            setLivePreview("");
+          }}
           onDeleted={() => {
             void api.listLibrary(libraryKind).then(setLibrary);
           }}
@@ -414,11 +484,12 @@ function InputField({ input, value, onChange }: { input: WorkflowInput; value: s
     return (
       <label className="field">
         {input.label}
-        <select value={value} onChange={(event) => onChange(event.target.value)}>
-          {input.options.map((option) => (
-            <option key={option} value={option}>{option}</option>
-          ))}
-        </select>
+        <PillSelect
+          label={input.label}
+          value={value}
+          options={input.options.map((option) => ({ id: option, label: option }))}
+          onChange={onChange}
+        />
       </label>
     );
   }
@@ -447,23 +518,31 @@ function sourceMedia(
   workflow: StoredWorkflow | null,
   form: Record<string, string>,
   inputDir: string,
-): { path: string; kind: "image" | "video"; name: string } | null {
+  comfyOrigin: string,
+): { path: string; kind: SourceKind; name: string; localPath: string } | null {
   if (!workflow) return null;
-  const media = workflow.inputs.filter((input) => input.kind === "image" || input.kind === "video");
+  const media = workflow.inputs.filter((input) => isSourceField(input, form[fieldKey(input)] || stringify(input.defaultValue)));
   if (media.length === 0) return null;
   const filled = media.find((input) => form[fieldKey(input)]?.trim()) ?? media[0];
   const raw = (form[fieldKey(filled)] ?? "").trim();
+  const hint = isSourceField(filled, raw || stringify(filled.defaultValue)) || "image";
+  const resolved = resolveSource(raw, comfyOrigin, hint);
+  if (resolved.mode === "empty") {
+    return { path: "", kind: hint, name: filled.label, localPath: "" };
+  }
+  const localPath = resolved.mode === "file" ? resolved.path : joinInput(inputDir, raw);
+  const path = resolved.mode === "url" ? resolved.url : resolved.path;
   return {
-    path: resolveMediaPath(raw, inputDir),
-    kind: filled.kind === "video" ? "video" : "image",
+    path,
+    kind: resolved.kind,
     name: raw ? fileName(raw) : filled.label,
+    localPath,
   };
 }
 
-function resolveMediaPath(raw: string, inputDir: string): string {
-  if (!raw) return "";
-  if (/^[a-zA-Z]:[\\/]/.test(raw) || raw.startsWith("/") || raw.startsWith("\\\\")) return raw;
-  if (!inputDir) return "";
+function joinInput(inputDir: string, raw: string): string {
+  if (!raw || !inputDir) return "";
+  if (/^[a-zA-Z]:[\\/]/.test(raw) || raw.startsWith("/") || raw.startsWith("\\\\") || raw.startsWith("http")) return "";
   return `${inputDir}\\${raw.replace(/^.*[\\/]/, "")}`;
 }
 
@@ -477,7 +556,7 @@ function SourcePreview({
   compare,
   onCompare,
 }: {
-  source: { path: string; kind: "image" | "video"; name: string } | null;
+  source: { path: string; kind: SourceKind; name: string; localPath: string } | null;
   compare: boolean;
   onCompare: () => void;
 }) {
@@ -492,36 +571,120 @@ function SourcePreview({
       title={ready ? "Show this source beside the output" : undefined}
     >
       <span>Source</span>
-      {ready && source ? <MediaThumb path={source.path} kind={source.kind} /> : <em>{source ? "Choose a file" : "No source file"}</em>}
+      {ready && source ? (
+        <SafeMedia path={source.path} fallbackPath={source.localPath} kind={source.kind} busy={false} alt={source.name} compact />
+      ) : (
+        <em>{source ? "Choose a file" : "No source file"}</em>
+      )}
     </button>
   );
 }
 
-function MediaThumb({ path, kind }: { path: string; kind: "image" | "video" }) {
-  const url = isTauri() ? convertFileSrc(path) : path;
-  if (kind === "video") return <video src={url} muted />;
-  return <img src={url} alt="" />;
+function ArrowIcon({ up = false }: { up?: boolean }) {
+  return (
+    <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
+      <path d={up ? "M7 3.2 11.2 9.2H2.8Z" : "M7 10.8 2.8 4.8h8.4Z"} fill="currentColor" />
+    </svg>
+  );
 }
 
-function OutputView({ kind, path, filename }: { kind: string; path: string; filename: string }) {
-  const url = isTauri() ? convertFileSrc(path) : path;
-  const lower = filename.toLowerCase();
-  const mesh = lower.endsWith(".glb") || lower.endsWith(".gltf");
-  const splat = lower.endsWith(".spz") || lower.endsWith(".ply");
+function ItemRow({
+  name,
+  selected,
+  onOpen,
+  actions,
+}: {
+  name: string;
+  selected?: boolean;
+  onOpen: () => void;
+  actions: ReactNode;
+}) {
   return (
-    <figure>
-      {kind === "3d" && mesh ? <MeshView url={url} /> : null}
-      {kind === "3d" && splat ? <SplatView url={url} /> : null}
-      {kind === "3d" && !mesh && !splat ? <p className="hint">This 3D file cannot be previewed here. Use Reveal in folder.</p> : null}
-      {kind === "video" ? <VideoView url={url} /> : null}
-      {kind === "audio" ? <audio src={url} controls /> : null}
-      {kind === "image" ? <img src={url} alt={filename} /> : null}
-      <figcaption>
-        {filename}
-        <button type="button" className="secondary" onClick={() => void api.revealInFolder(path)}>Reveal in folder</button>
-      </figcaption>
-    </figure>
+    <div className="item-row">
+      <button type="button" className={selected ? "item-name on" : "item-name"} onClick={onOpen}>
+        {name}
+      </button>
+      <div className="item-actions">{actions}</div>
+    </div>
   );
+}
+
+function useMediaUrl(path: string, fallbackPath = "") {
+  const [url, setUrl] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let cancel = false;
+    setError("");
+    setUrl("");
+    if (!path) return;
+    if (path.startsWith("data:") || path.startsWith("blob:")) {
+      setUrl(path);
+      return;
+    }
+    if (!isTauri()) {
+      if (path.startsWith("http")) setUrl(path);
+      else setError(`Could not preview ${path}. Preview runs in the Windows app.`);
+      return;
+    }
+    const source = path;
+    void api
+      .previewMedia(source)
+      .catch(async (reason: unknown) => {
+        if (fallbackPath && fallbackPath !== source) return api.previewMedia(fallbackPath);
+        throw reason;
+      })
+      .then((file) => {
+        if (cancel || !file) return;
+        const bytes = Uint8Array.from(atob(file.base64), (char) => char.charCodeAt(0));
+        setUrl(URL.createObjectURL(new Blob([bytes], { type: file.mime })));
+      })
+      .catch((reason: unknown) => {
+        if (cancel) return;
+        const message = reason instanceof Error ? reason.message : String(reason);
+        setError(message || `Could not preview ${source}.`);
+      });
+    return () => {
+      cancel = true;
+    };
+  }, [path, fallbackPath]);
+  return { url, error };
+}
+
+function SafeMedia({
+  path,
+  fallbackPath = "",
+  kind,
+  busy,
+  alt,
+  mesh,
+  filename,
+  compact = false,
+}: {
+  path: string;
+  fallbackPath?: string;
+  kind: "image" | "video";
+  busy: boolean;
+  alt: string;
+  mesh?: boolean;
+  filename?: string;
+  compact?: boolean;
+}) {
+  const media = useMediaUrl(path, fallbackPath);
+  const lower = (filename || path).toLowerCase();
+  if (media.error) return <div className="media-placeholder">{media.error}</div>;
+  if (!media.url) return <div className="media-placeholder">{busy ? "Working…" : path ? "Loading preview…" : "No source file"}</div>;
+  if (lower.endsWith(".glb") || lower.endsWith(".gltf")) return <MeshView url={media.url} />;
+  if (lower.endsWith(".spz") || lower.endsWith(".ply") || lower.endsWith(".splat")) return <SplatView url={media.url} />;
+  if (mesh && (lower.endsWith(".obj") || lower.endsWith(".fbx"))) {
+    return <p className="hint">This mesh is saved. Use Reveal in folder, or open the rendered video if this workflow made one.</p>;
+  }
+  if (kind === "video" && compact) {
+    return <video src={media.url} muted loop autoPlay playsInline />;
+  }
+  if (kind === "video" || lower.endsWith(".mp4") || lower.endsWith(".webm") || lower.endsWith(".mov")) {
+    return <video src={media.url} controls />;
+  }
+  return <img src={media.url} alt={alt} />;
 }
 
 function LibraryPanel({
@@ -547,48 +710,39 @@ function LibraryPanel({
   return (
     <section className="card library">
       <h2>Library</h2>
-      <label className="field">
-        Show
-        <select value={kind} onChange={(event) => onKind(event.target.value as "image" | "video" | "audio" | "3d")}>
-          <option value="image">Image</option>
-          <option value="video">Video</option>
-          <option value="audio">Audio</option>
-          <option value="3d">3D</option>
-        </select>
-      </label>
+      <PillSelect
+        label="Show"
+        value={kind}
+        options={[
+          { id: "image", label: "Image" },
+          { id: "video", label: "Video" },
+          { id: "audio", label: "Audio" },
+          { id: "3d", label: "3D" },
+        ]}
+        onChange={(id) => onKind(id as "image" | "video" | "audio" | "3d")}
+      />
       {items.length === 0 ? <p className="muted">Nothing in this library yet.</p> : null}
       <div className="library-list">
         {items.map((item) => (
           <article key={item.path}>
-            <button type="button" className="linkish" onClick={() => onOpen(item)}>
-              <strong>{item.filename}</strong>
-            </button>
-            <div className="choice-row">
-              <button type="button" className="secondary micro-btn" onClick={() => void api.revealInFolder(item.path)}>
-                Reveal
-              </button>
-              <button type="button" className="secondary micro-btn" onClick={() => void remove(item)}>
-                Delete
-              </button>
-            </div>
+            <ItemRow
+              name={item.filename}
+              onOpen={() => onOpen(item)}
+              actions={
+                <>
+                  <button type="button" className="secondary row-btn" onClick={() => void api.revealInFolder(item.path)}>
+                    Reveal
+                  </button>
+                  <button type="button" className="secondary row-btn" onClick={() => void remove(item)}>
+                    Delete
+                  </button>
+                </>
+              }
+            />
           </article>
         ))}
       </div>
     </section>
-  );
-}
-
-function VideoView({ url }: { url: string }) {
-  const [problem, setProblem] = useState<string | null>(null);
-  if (problem) return <p className="hint">{problem}</p>;
-  return (
-    <video
-      src={url}
-      controls
-      onError={() =>
-        setProblem("This video did not play. The file may use a codec this view cannot decode. Use Reveal in folder to open it.")
-      }
-    />
   );
 }
 

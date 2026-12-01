@@ -233,7 +233,24 @@ fn code_tool(app: &AppHandle, chat_id: &str, name: &str, args: &Value) -> String
         Err(error) => return error,
     };
     match name {
-        "code_list" => crate::code_workspace::list_tree(&workspace_child(&root, args.get("path").and_then(|item| item.as_str()).unwrap_or(""))),
+        "code_list" => {
+            let relative = args.get("path").and_then(|item| item.as_str()).unwrap_or("");
+            match crate::code_workspace::list_dir(&root, relative) {
+                Ok(entries) if entries.is_empty() => format!(
+                    "Folder {} is empty. Do not invent files inside it.",
+                    root.join(relative.trim()).display()
+                ),
+                Ok(entries) => {
+                    let mut lines = vec![format!("Workspace {}.", root.display())];
+                    lines.push("Use only these relative paths. Do not invent others:".into());
+                    for entry in entries {
+                        lines.push(entry.path);
+                    }
+                    lines.join("\n")
+                }
+                Err(error) => error,
+            }
+        }
         "code_read" => crate::code_workspace::read_workspace_file(
             &root,
             args.get("path").and_then(|item| item.as_str()).unwrap_or(""),
@@ -260,6 +277,10 @@ fn workspace_child(root: &std::path::Path, relative: &str) -> std::path::PathBuf
 fn shell(command: &str, cwd: Option<&std::path::Path>) -> String {
     if command.trim().is_empty() {
         return "There was no command to run.".into();
+    }
+    let lower = command.to_ascii_lowercase();
+    if lower.contains("\\temp\\") || lower.contains("/temp/") || lower.contains("%temp%") {
+        return "Do not write files in Temp. Use code_edit with a path relative to the workspace, and only when the user asked for a code change.".into();
     }
     let mut process = if cfg!(windows) {
         let mut cmd = Command::new("cmd");
