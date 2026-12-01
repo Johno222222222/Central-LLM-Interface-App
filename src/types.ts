@@ -185,6 +185,13 @@ export interface CreateOutput {
   path: string;
 }
 
+export interface LibraryItem {
+  path: string;
+  filename: string;
+  kind: string;
+  modified: string;
+}
+
 export interface CreateRun {
   id: string;
   workflowId: string;

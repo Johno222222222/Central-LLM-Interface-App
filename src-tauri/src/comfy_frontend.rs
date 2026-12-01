@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use central_llm_core::strip_ui_nodes;
+use central_llm_core::{inline_primitives, strip_ui_nodes};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
@@ -43,12 +43,13 @@ pub async fn convert_with_frontend(
         .inner_size(960.0, 640.0)
         .build()
         .map_err(|error| format!("Could not open ComfyUI's page. {error}"))?;
-    let outcome = convert_in_window(&window, &graph, overrides).await;
+    let outcome = convert_in_window(app, &window, &graph, overrides).await;
     let _ = window.close();
     outcome
 }
 
 async fn convert_in_window(
+    app: &AppHandle,
     window: &tauri::WebviewWindow,
     graph: &Value,
     overrides: &[central_llm_core::InputValue],
@@ -94,8 +95,19 @@ async fn convert_in_window(
                 return Err(NOT_READY.into());
             }
             strip_ui_nodes(&mut prompt);
-            if prompt_has_primitive(&prompt) {
-                return Err("ComfyUI did not inline a primitive widget. Start ComfyUI Desktop, then try Create again.".into());
+            match inline_primitives(&mut prompt) {
+                Ok(notes) => {
+                    if notes.is_empty() {
+                        append_create_log(app, "graphToPrompt finished. No primitive nodes needed inlining.");
+                    }
+                    for note in &notes {
+                        append_create_log(app, note);
+                    }
+                }
+                Err(error) => {
+                    append_create_log(app, &error);
+                    return Err(error);
+                }
             }
             if !looks_like_api_prompt(&prompt) {
                 return Err(NOT_READY.into());
@@ -192,6 +204,16 @@ fn conversion_script(workflow_b64: &str, overrides_b64: &str) -> String {
                             }}
                         }}
                     }}
+                    const ordered = root.computeExecutionOrder ? root.computeExecutionOrder(false) : (root._nodes || root.nodes || []);
+                    for (let n = 0; n < ordered.length; n++) {{
+                        const node = ordered[n];
+                        const inner = node && node.getInnerNodes ? node.getInnerNodes(new Map()) : [node];
+                        for (let k = 0; k < inner.length; k++) {{
+                            if (inner[k] && inner[k].isVirtualNode && typeof inner[k].applyToGraph === "function") {{
+                                try {{ inner[k].applyToGraph(); }} catch (e) {{}}
+                            }}
+                        }}
+                    }}
                     const converted = await window.app.graphToPrompt(root);
                     if (!converted || !converted.output) throw new Error("ComfyUI did not return an API prompt.");
                     window.__wfResult = JSON.stringify({{ ok: true, source: "graphToPrompt", prompt: converted.output }});
@@ -204,14 +226,30 @@ fn conversion_script(workflow_b64: &str, overrides_b64: &str) -> String {
     )
 }
 
-fn prompt_has_primitive(prompt: &Value) -> bool {
-    prompt.as_object().is_some_and(|nodes| {
-        nodes.values().any(|node| {
-            node.get("class_type")
-                .and_then(|item| item.as_str())
-                .is_some_and(|name| name.to_ascii_lowercase().starts_with("primitive"))
-        })
-    })
+fn append_create_log(app: &AppHandle, line: &str) {
+    let Some(path) = app.path().app_data_dir().ok().map(|dir| dir.join("create-debug.log")) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let stamp = central_llm_core::now_stamp();
+    let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(file) => file,
+        Err(_) => return,
+    };
+    use std::io::Write;
+    let _ = writeln!(file, "{stamp} {line}");
+}
+
+pub fn create_debug_log_path(app: &AppHandle) -> Result<String, String> {
+    let dir = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let path = dir.join("create-debug.log");
+    if !path.exists() {
+        std::fs::write(&path, "").map_err(|error| error.to_string())?;
+    }
+    Ok(path.display().to_string())
 }
 
 fn workflow_document(graph: &Value) -> Value {

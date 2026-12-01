@@ -221,6 +221,10 @@ try {
     const workflow = JSON.parse(readFileSync(template.file, "utf8"));
     const prompt = await page.convert(workflow);
     const classTypes = Object.values(prompt).map((node) => node.class_type);
+    const primitives = Object.entries(prompt)
+      .filter(([, node]) => String(node.class_type || "").toLowerCase().startsWith("primitive"))
+      .map(([id, node]) => `${node.class_type} ${id}`);
+    if (primitives.length) console.log(`  primitives kept for inlining: ${primitives.join(", ")}`);
     if (classTypes.includes("PrimitiveNode") || classTypes.includes("Reroute") || classTypes.includes("Note")) {
       failures.push(`${template.name}: frontend node leaked into the prompt (${classTypes.filter((item) => ["PrimitiveNode", "Reroute", "Note"].includes(item)).join(", ")})`);
       continue;

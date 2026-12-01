@@ -886,6 +886,149 @@ fn is_ui_only(name: &str) -> bool {
 /// Preview and widget-only nodes. ComfyUI's own graphToPrompt omits these once
 /// the page is ready. They are also removed here so a half-loaded page cannot
 /// queue PrimitiveNode or ImageCompare.
+/// Copy a primitive widget's value onto every input that links to it, then drop the node.
+/// ComfyUI Desktop 0.47 keeps PrimitiveInt and PrimitiveString in the API prompt.
+/// Aborting on those names blocked Create even while Desktop was running.
+pub fn inline_primitives(prompt: &mut Value) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    for _ in 0..64 {
+        let ids = primitive_node_ids(prompt);
+        if ids.is_empty() {
+            return Ok(notes);
+        }
+        let mut progressed = false;
+        for id in ids {
+            match primitive_resolution(prompt, &id) {
+                Some(resolution) => {
+                    let class_type = node_class(prompt, &id);
+                    let title = node_title(prompt, &id);
+                    rewrite_links_to(prompt, &id, &resolution);
+                    if let Some(object) = prompt.as_object_mut() {
+                        object.remove(&id);
+                    }
+                    notes.push(format!("Inlined {class_type} node {id} ({title})."));
+                    progressed = true;
+                    break;
+                }
+                None => {}
+            }
+        }
+        if !progressed {
+            let id = primitive_node_ids(prompt)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "?".into());
+            return Err(format!(
+                "Could not read a value for {} node {id} ({}). The widget was empty after ComfyUI converted the workflow.",
+                node_class(prompt, &id),
+                node_title(prompt, &id)
+            ));
+        }
+    }
+    Err("Could not finish inlining primitive widgets.".into())
+}
+
+fn primitive_node_ids(prompt: &Value) -> Vec<String> {
+    prompt
+        .as_object()
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter_map(|(id, node)| {
+                    let class_type = node.get("class_type").and_then(|item| item.as_str()).unwrap_or("");
+                    if is_primitive_class(class_type) {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_primitive_class(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "primitivenode" || name.starts_with("primitive")
+}
+
+fn node_class(prompt: &Value, id: &str) -> String {
+    prompt
+        .get(id)
+        .and_then(|node| node.get("class_type"))
+        .and_then(|item| item.as_str())
+        .unwrap_or("Primitive")
+        .to_string()
+}
+
+fn node_title(prompt: &Value, id: &str) -> String {
+    prompt
+        .get(id)
+        .and_then(|node| node.get("_meta"))
+        .and_then(|item| item.get("title"))
+        .and_then(|item| item.as_str())
+        .filter(|item| !item.is_empty())
+        .unwrap_or("untitled")
+        .to_string()
+}
+
+fn primitive_resolution(prompt: &Value, id: &str) -> Option<Value> {
+    let inputs = prompt.get(id)?.get("inputs")?.as_object()?;
+    let chosen = inputs
+        .get("value")
+        .or_else(|| {
+            inputs.iter().find_map(|(name, value)| {
+                let key = name.to_ascii_lowercase();
+                if key.contains("control_after_generate") {
+                    None
+                } else {
+                    Some(value)
+                }
+            })
+        })?;
+    if let Some(link) = link_target(chosen) {
+        let (target, _) = link;
+        if is_primitive_class(&node_class(prompt, &target)) {
+            return None;
+        }
+        return Some(chosen.clone());
+    }
+    Some(chosen.clone())
+}
+
+fn link_target(value: &Value) -> Option<(String, i64)> {
+    let row = value.as_array()?;
+    if row.len() != 2 {
+        return None;
+    }
+    let id = match row.first()? {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    let slot = row.get(1)?.as_i64().or_else(|| row.get(1)?.as_u64().map(|item| item as i64))?;
+    Some((id, slot))
+}
+
+fn rewrite_links_to(prompt: &mut Value, source: &str, replacement: &Value) {
+    let Some(nodes) = prompt.as_object_mut() else {
+        return;
+    };
+    for (id, node) in nodes.iter_mut() {
+        if id == source {
+            continue;
+        }
+        let Some(inputs) = node.get_mut("inputs").and_then(|item| item.as_object_mut()) else {
+            continue;
+        };
+        for value in inputs.values_mut() {
+            if link_target(value).is_some_and(|(target, _)| target == source) {
+                *value = replacement.clone();
+            }
+        }
+    }
+}
+
 pub fn strip_ui_nodes(prompt: &mut Value) {
     let Some(object) = prompt.as_object_mut() else {
         return;
@@ -1108,6 +1251,37 @@ mod tests {
         assert!(prompt.get("4").is_none());
         assert_eq!(prompt["3"]["inputs"]["seed"], json!(["1", 0]));
         assert_eq!(prompt["3"]["inputs"]["resize_type.longer_size"], 1024);
+    }
+
+    #[test]
+    fn primitive_int_and_string_values_are_copied_onto_the_linked_inputs() {
+        let mut prompt = json!({
+            "4": {"class_type": "PrimitiveInt", "_meta": {"title": "Seed"}, "inputs": {"value": 17, "control_after_generate": "fixed"}},
+            "5": {"class_type": "PrimitiveString", "_meta": {"title": "Prompt"}, "inputs": {"value": "a red boat"}},
+            "2": {"class_type": "ComfyMathExpression", "inputs": {"values.a": 1}},
+            "6": {"class_type": "PrimitiveNode", "_meta": {"title": "Switch"}, "inputs": {"value": ["2", 0]}},
+            "8": {"class_type": "KSampler", "_meta": {"title": "Sampler"}, "inputs": {"seed": ["4", 0], "steps": 20}},
+            "9": {"class_type": "ComfySwitchNode", "inputs": {"switch": ["6", 0], "prompt": ["5", 0], "on_true": "keep"}}
+        });
+        let notes = inline_primitives(&mut prompt).unwrap();
+        assert!(notes.iter().any(|line| line.contains("PrimitiveInt node 4")));
+        assert!(prompt.get("4").is_none());
+        assert!(prompt.get("5").is_none());
+        assert!(prompt.get("6").is_none());
+        assert_eq!(prompt["8"]["inputs"]["seed"], 17);
+        assert_eq!(prompt["9"]["inputs"]["prompt"], "a red boat");
+        assert_eq!(prompt["9"]["inputs"]["switch"], json!(["2", 0]));
+    }
+
+    #[test]
+    fn a_primitive_with_no_widget_value_names_the_node() {
+        let mut prompt = json!({
+            "12:3": {"class_type": "PrimitiveInt", "_meta": {"title": "Width"}, "inputs": {}}
+        });
+        let error = inline_primitives(&mut prompt).unwrap_err();
+        assert!(error.contains("12:3"));
+        assert!(error.contains("PrimitiveInt"));
+        assert!(error.contains("Width"));
     }
 
     #[test]

@@ -287,7 +287,17 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   padding: 4px 6px;
 }
 .thumb-row { display: flex; gap: 6px; }
-.create-layout { display: grid; grid-template-columns: 280px 1fr; gap: 16px; align-items: start; }
+.viewport {
+  min-height: 280px;
+  margin: 0 0 16px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--bg-sunken);
+}
+.viewport .mesh-view, .viewport img, .viewport video { width: 100%; max-height: 420px; object-fit: contain; }
+.create-layout { display: grid; grid-template-columns: 240px minmax(0, 1fr) 260px; gap: 16px; align-items: start; }
+.library-list { display: flex; flex-direction: column; gap: 10px; max-height: 640px; overflow: auto; font-size: 12px; }
 .create-page .gallery img, .create-page .gallery video { max-width: 100%; border-radius: 10px; }
 .create-page figure { margin: 12px 0; }
 .mesh-view { width: 100%; min-height: 360px; border-radius: 12px; overflow: hidden; background: var(--bg-sunken); }

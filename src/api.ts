@@ -18,6 +18,7 @@ import {
   type ComfyStatus,
   type CreateProgress,
   type CreateRun,
+  type LibraryItem,
   type RuntimeStatus,
   type SendStarted,
   type StoredWorkflow,
@@ -109,6 +110,9 @@ export const api = {
   runWorkflow,
   installNodePack,
   revealInFolder,
+  createDebugLog,
+  listLibrary,
+  deleteLibraryFile,
   importWorkflowFolder,
   moveWorkflow,
   listWeightFiles,
@@ -372,6 +376,21 @@ async function runWorkflow(workflowId: string, values: { nodeId: string; name: s
 async function installNodePack(gitUrl: string): Promise<string> {
   if (!isTauri()) throw new Error("Node packs install from the Windows app.");
   return invoke("install_node_pack", { gitUrl });
+}
+
+async function createDebugLog(): Promise<string> {
+  if (!isTauri()) return "create-debug.log";
+  return invoke("create_debug_log");
+}
+
+async function listLibrary(kind: string): Promise<LibraryItem[]> {
+  if (!isTauri()) return [];
+  return invoke("list_library", { kind });
+}
+
+async function deleteLibraryFile(path: string): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("delete_library_file", { path });
 }
 
 async function revealInFolder(path: string): Promise<void> {
