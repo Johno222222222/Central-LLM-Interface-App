@@ -289,9 +289,10 @@ interface AppSettings {
   comfyHost: string;
   comfyPort: number;
   comfyPath?: string;
-  imageModelsDir?: string; // blank uses the ComfyUI checkpoints folder
+  imageModelsDir?: string; // older per-folder setting, migrated into comfyModelsDir
   videoModelsDir?: string;
   loraModelsDir?: string;
+  comfyModelsDir?: string; // one ComfyUI models root; blank detects ComfyUI-Shared\models
   ollamaUrl?: string; // default http://127.0.0.1:11434
   ollamaEnabled?: boolean;
   modelsDir: string; // app-managed chat GGUFs, not the ComfyUI folder
@@ -414,7 +415,7 @@ Import skips frontend-only nodes (`MarkdownNote`, `Note`, `PrimitiveNode`, `Rero
 
 ### v0.3 Models
 
-**0.3.1 Installed list.** List installed chat GGUFs and, when folders are configured, Image, Video, and LoRA files, with size, quant, and source path. Chat GGUFs get a fit badge for 12 GB. Local Ollama models are listed read-only. The model-file lists recurse ComfyUI's `models` subfolders (checkpoints, diffusion_models, vae, text_encoders, clip, unet, loras, upscale_models) and, when Desktop is connected, also read `/models/<folder>`. These lists are model files, not workflows. Done when an installed local chat model shows up here and in the chat picker.
+**0.3.1 Installed list.** One ComfyUI models folder, not a path per category. Detect `ComfyUI-Shared\models` first, then `extra_model_paths.yaml` or the Desktop config, then the install `models` folder. Show the root, a Change button, and per-category counts and sizes. Real file sizes only; empty `put_*_here` placeholders are skipped. Chat GGUFs in the app models folder are listed with size, a 12 GB fit badge, the same tags as Ollama, and Delete. TTS and embedding GGUFs such as chatterbox get a "Not a chat model" tag and stay out of the chat picker. Hugging Face downloads save in the app models folder, with an Open folder button. The Hugging Face hub cache can be shown read-only. Done when a GGUF in the app folder shows up here, a chat GGUF is in the picker, and ComfyUI's shared models folder is the one being summarized.
 
 **0.3.2 Get new, from Hugging Face.** Search GGUF chat models, with size buckets, the category filters listed above, a quant picker, and an optional vision mmproj add-on. Show Runs on your PC or Tight fit for 12 GB. Do not default to IQ2. Done when Johno can search, see a fit badge, download a small GGUF into the app's models folder (`%APPDATA%\app.central-llm-interface\models`, not the ComfyUI folder), and pick it in chat.
 

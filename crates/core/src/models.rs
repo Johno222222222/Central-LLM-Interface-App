@@ -41,6 +41,28 @@ pub fn model_tags(name: &str, size_bytes: u64, capabilities: &[String], has_visi
     tags
 }
 
+/// Chat GGUFs can be loaded by llama-server. TTS and embedding files cannot.
+pub fn is_chat_gguf(architecture: Option<&str>, name: &str) -> bool {
+    let arch = architecture.unwrap_or("").to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
+    const TOKENS: &[&str] = &[
+        "chatterbox",
+        "whisper",
+        "tts",
+        "bark",
+        "parler",
+        "encodec",
+        "wavtokenizer",
+        "embedding",
+        "embed",
+        "bge-",
+        "e5-",
+        "nomic-embed",
+        "bert",
+    ];
+    !TOKENS.iter().any(|token| name.contains(token) || arch.contains(token))
+}
+
 fn parameter_billions(name: &str) -> Option<f32> {
     let bytes = name.as_bytes();
     let mut index = 0;
@@ -234,6 +256,7 @@ pub fn hosted_catalog() -> Vec<CatalogModel> {
             mmproj_path: None,
             size_bytes: 0,
             tags: model_tags(id, 0, &[], false),
+            chat_capable: true,
         })
         .collect()
 }
@@ -285,6 +308,12 @@ fn walk_gguf(dir: &Path, label: &str, depth: u32, models: &mut Vec<CatalogModel>
             continue;
         }
         let meta = read_gguf_meta(&path);
+        let size_bytes = entry.metadata().map(|item| item.len()).unwrap_or(0);
+        let chat_capable = is_chat_gguf(meta.as_ref().and_then(|item| item.architecture.as_deref()), name);
+        let mut tags = model_tags(name, size_bytes, &[], false);
+        if !chat_capable {
+            tags.push("Not a chat model".into());
+        }
         models.push(CatalogModel {
             id: name.to_string(),
             name: name.to_string(),
@@ -305,8 +334,9 @@ fn walk_gguf(dir: &Path, label: &str, depth: u32, models: &mut Vec<CatalogModel>
                 .unwrap_or(8_192),
             context_auto: 0,
             mmproj_path: None,
-            size_bytes: entry.metadata().map(|meta| meta.len()).unwrap_or(0),
-            tags: model_tags(name, entry.metadata().map(|meta| meta.len()).unwrap_or(0), &[], false),
+            size_bytes,
+            tags,
+            chat_capable,
         });
     }
 }
@@ -338,10 +368,9 @@ pub fn write_models_preset(
     gpu_layers: u32,
 ) -> Result<(), CoreError> {
     let mut text = format!("version = 1\n\n[*]\nn-gpu-layers = {gpu_layers}\nc = {context}\n\n");
-    for model in models
-        .iter()
-        .filter(|model| model.provider == ProviderId::Local)
-    {
+    for model in models.iter().filter(|model| {
+        model.provider == ProviderId::Local && model.chat_capable
+    }) {
         let Some(file) = &model.path else {
             continue;
         };
@@ -506,6 +535,7 @@ pub fn catalog_from_ids(provider: ProviderId, ids: &[String]) -> Vec<CatalogMode
             mmproj_path: None,
             size_bytes: 0,
             tags: model_tags(id, 0, &[], false),
+            chat_capable: true,
             id: id.clone(),
         })
         .collect()
@@ -903,5 +933,28 @@ mod tests {
         );
         assert!(looks_like_vision(model));
         assert!(!looks_like_vision("Qwen2.5-7B-Instruct-Q4_K_M.gguf"));
+    }
+
+    #[test]
+    fn chatterbox_is_not_a_chat_model_and_stays_out_of_the_llama_preset() {
+        assert!(is_chat_gguf(Some("qwen35"), "Qwen3.5-9B.Q4_K_M.gguf"));
+        assert!(!is_chat_gguf(Some("chatterbox"), "chatterbox-q8_0.gguf"));
+        assert!(!is_chat_gguf(None, "chatterbox-q8_0.gguf"));
+        let root = std::env::temp_dir().join(format!("cllm-chat-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Qwen3.5-9B.Q4_K_M.gguf"), b"gguf").unwrap();
+        std::fs::write(root.join("chatterbox-q8_0.gguf"), b"gguf").unwrap();
+        let models = scan_gguf_dir(&root);
+        let chatter = models.iter().find(|model| model.name.contains("chatterbox")).unwrap();
+        assert!(!chatter.chat_capable);
+        assert!(chatter.tags.iter().any(|tag| tag == "Not a chat model"));
+        let qwen = models.iter().find(|model| model.name.contains("Qwen")).unwrap();
+        assert!(qwen.chat_capable);
+        let preset = root.join("preset.ini");
+        write_models_preset(&preset, &models, 8192, 99).unwrap();
+        let text = std::fs::read_to_string(&preset).unwrap();
+        assert!(text.contains("Qwen3.5-9B.Q4_K_M.gguf"));
+        assert!(!text.contains("chatterbox"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

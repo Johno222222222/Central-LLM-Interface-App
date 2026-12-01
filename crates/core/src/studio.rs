@@ -93,6 +93,7 @@ pub fn ollama_models(provider: ProviderId, body: &str) -> Vec<CatalogModel> {
                 mmproj_path: None,
                 size_bytes: size,
                 tags: crate::model_tags(name, size, &[], false),
+                chat_capable: crate::is_chat_gguf(None, name),
             })
         })
         .collect()
@@ -142,11 +143,15 @@ fn walk_weights(kind: &str, dir: &Path, depth: u32, files: &mut Vec<WeightFile>)
         {
             continue;
         }
+        let size_bytes = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+        if crate::is_placeholder_weight(name, size_bytes) {
+            continue;
+        }
         files.push(WeightFile {
             kind: kind.to_string(),
             name: name.to_string(),
             path: path.display().to_string(),
-            size_bytes: entry.metadata().map(|meta| meta.len()).unwrap_or(0),
+            size_bytes,
         });
     }
 }

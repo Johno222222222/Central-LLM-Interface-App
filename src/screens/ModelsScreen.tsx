@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { api } from "../api";
-import type { AppSettings, CatalogModel, HfFile, HfRepo, WeightFile } from "../types";
+import { api, isTauri } from "../api";
+import type { AppSettings, CatalogModel, HfCacheView, HfFile, HfRepo, WeightFile } from "../types";
 
 const CATEGORIES = ["Agent/tools", "Sees images", "Coding", "Reasoning", "Small and fast"];
 const BUCKETS = [
@@ -52,26 +52,34 @@ export function ModelsScreen() {
   const [bucket, setBucket] = useState("any");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<CatalogModel | null>(null);
+  const [cache, setCache] = useState<HfCacheView | null>(null);
 
   async function reload() {
-    const [nextSettings, nextModels, nextWeights] = await Promise.all([
-      api.getSettings(),
-      api.listModels(),
-      api.listWeightFiles(),
-    ]);
-    setSettings(nextSettings);
-    setModels(nextModels);
-    setWeights(nextWeights);
+    try {
+      const [nextSettings, nextModels, nextWeights] = await Promise.all([
+        api.getSettings(),
+        api.listModels(),
+        api.listWeightFiles(),
+      ]);
+      setSettings(nextSettings);
+      setModels(nextModels);
+      setWeights(nextWeights);
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : "Could not read the models folder.");
+    } finally {
+      setLoaded(true);
+    }
   }
 
   useEffect(() => {
     void reload();
   }, []);
 
-  const chat = models.filter((model) => model.provider === "local" && model.installed);
+  const local = models.filter((model) => model.provider === "local" && model.installed);
   const ollama = models.filter((model) => model.provider === "ollama");
-  const weightsBy = (kind: string) => weights.filter((item) => item.kind === kind);
+  const weightGroups = useMemo(() => summarizeWeights(weights), [weights]);
 
   const visible = useMemo(() => {
     return repos.filter((repo) => {
@@ -136,17 +144,53 @@ export function ModelsScreen() {
     try {
       await api.deleteOllamaModel(model.name);
       await reload();
-      setNotice(`Deleted ${model.name} from Ollama.`);
+      const freed = formatBytes(model.sizeBytes ?? 0);
+      setNotice(model.sizeBytes ? `Freed ${freed}.` : `Removed ${model.name}.`);
     } catch (reason) {
       setNotice(reason instanceof Error ? reason.message : "Ollama could not delete that model.");
     }
   }
 
-  async function saveFolder(key: "imageModelsDir" | "videoModelsDir" | "loraModelsDir", value: string) {
+  async function removeLocal(model: CatalogModel) {
+    setPendingDelete(null);
+    try {
+      const freed = await api.deleteLocalModel(model.id);
+      await reload();
+      setNotice(freed ? `Freed ${formatBytes(freed)}.` : `Removed ${model.name}.`);
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : "Could not delete that file.");
+    }
+  }
+
+  async function changeComfyRoot() {
     if (!settings) return;
-    const next = await api.saveSettings({ ...settings, [key]: value });
+    if (!isTauri()) {
+      setNotice(settings.comfyModelsDir || "Choose the ComfyUI models folder from the installed app.");
+      return;
+    }
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({ directory: true, multiple: false });
+    if (typeof picked !== "string") return;
+    const next = await api.saveSettings({ ...settings, comfyModelsDir: picked });
     setSettings(next);
     setWeights(await api.listWeightFiles());
+  }
+
+  async function openPath(path: string) {
+    if (!isTauri()) {
+      setNotice(path);
+      return;
+    }
+    const { openPath: openFolder } = await import("@tauri-apps/plugin-opener");
+    await openFolder(path);
+  }
+
+  async function showCache() {
+    try {
+      setCache(await api.listHfCache());
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : "Could not read the Hugging Face cache.");
+    }
   }
 
   const chosenFile: HfFile | undefined = selected?.files.find((item) => item.name === file);
@@ -156,12 +200,44 @@ export function ModelsScreen() {
     <main className="page models-page">
       <h1>Models</h1>
       <section className="card">
-        <h2>Installed</h2>
+        <h2>Hugging Face / local GGUF</h2>
         <p className="hint">
-          Chat GGUFs live in this app's models folder. The lists below are model files ComfyUI already has on disk.
-          They are not workflows. Subfolders are included, and a connected ComfyUI also reports the files it can load.
+          Downloads save in the app models folder
+          {settings ? ` (${settings.modelsDir})` : ""}, not in ComfyUI.
         </p>
-        <ModelGroup title="Chat" models={chat} />
+        {settings ? (
+          <button type="button" className="secondary" onClick={() => void openPath(settings.modelsDir)}>
+            Open folder
+          </button>
+        ) : null}
+        {!loaded ? (
+          <p className="muted">Checking the models folder…</p>
+        ) : local.length === 0 ? (
+          <p className="muted">No GGUF files in {settings?.modelsDir || "the app models folder"}.</p>
+        ) : (
+          <ul className="model-list">
+            {local.map((model) => (
+              <li key={model.id}>
+                <strong>{model.name}</strong>
+                <TagList tags={model.tags} />
+                <span>{formatBytes(model.sizeBytes ?? 0)}</span>
+                {fitLabel(model.sizeBytes ?? 0) ? <span className="fit">{fitLabel(model.sizeBytes ?? 0)}</span> : null}
+                <button type="button" className="secondary" onClick={() => setPendingDelete(model)}>
+                  Delete
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <button type="button" className="secondary" onClick={() => void showCache()}>
+          {cache ? "Refresh Hugging Face cache" : "Show Hugging Face cache"}
+        </button>
+        {cache ? (
+          <p className="hint">
+            Read only. {cache.path} holds {formatBytes(cache.bytes)} from other tools. This app does not delete that cache.
+            {cache.repos.slice(0, 8).map((repo) => ` ${repo.name} ${formatBytes(repo.bytes)}.`)}
+          </p>
+        ) : null}
         <h3>Ollama</h3>
         {ollama.length === 0 ? (
           <p className="muted">No local Ollama models. Start Ollama, pull a model, and turn it on in Settings.</p>
@@ -184,11 +260,15 @@ export function ModelsScreen() {
           <div className="approval-card">
             <strong>Delete {pendingDelete.name}?</strong>
             <p>
-              This removes {pendingDelete.name} ({formatBytes(pendingDelete.sizeBytes ?? 0)}) from the local Ollama app.
-              Chat will no longer be able to use it.
+              This removes {pendingDelete.name} ({formatBytes(pendingDelete.sizeBytes ?? 0)})
+              {pendingDelete.provider === "ollama" ? " from the local Ollama app." : " from the app models folder."}
             </p>
             <div className="choice-row">
-              <button type="button" className="primary" onClick={() => void removeOllama(pendingDelete)}>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => void (pendingDelete.provider === "ollama" ? removeOllama(pendingDelete) : removeLocal(pendingDelete))}
+              >
                 Delete
               </button>
               <button type="button" className="secondary" onClick={() => setPendingDelete(null)}>
@@ -197,14 +277,37 @@ export function ModelsScreen() {
             </div>
           </div>
         ) : null}
-        <FolderList title="Checkpoints" files={weightsBy("checkpoints")} value={settings?.imageModelsDir ?? ""} placeholder="models\\checkpoints" onSave={(value) => void saveFolder("imageModelsDir", value)} />
-        <FolderList title="Diffusion models" files={weightsBy("diffusion")} value={settings?.videoModelsDir ?? ""} placeholder="models\\diffusion_models" onSave={(value) => void saveFolder("videoModelsDir", value)} />
-        <FolderList title="VAE" files={weightsBy("vae")} value="" placeholder="models\\vae" onSave={() => undefined} />
-        <FolderList title="Text encoders" files={weightsBy("text_encoders")} value="" placeholder="models\\text_encoders" onSave={() => undefined} />
-        <FolderList title="CLIP" files={weightsBy("clip")} value="" placeholder="models\\clip" onSave={() => undefined} />
-        <FolderList title="UNET" files={weightsBy("unet")} value="" placeholder="models\\unet" onSave={() => undefined} />
-        <FolderList title="LoRA" files={weightsBy("lora")} value={settings?.loraModelsDir ?? ""} placeholder="models\\loras" onSave={(value) => void saveFolder("loraModelsDir", value)} />
-        <FolderList title="Upscale models" files={weightsBy("upscale")} value="" placeholder="models\\upscale_models" onSave={() => undefined} />
+        <h3>ComfyUI models</h3>
+        <p className="hint">{settings?.comfyModelsDir || "Looking for ComfyUI-Shared\\models"}</p>
+        <div className="choice-row">
+          <button type="button" className="secondary" onClick={() => void changeComfyRoot()}>
+            Change
+          </button>
+          {settings?.comfyModelsDir ? (
+            <button type="button" className="secondary" onClick={() => void openPath(settings.comfyModelsDir)}>
+              Open folder
+            </button>
+          ) : null}
+        </div>
+        {weightGroups.length === 0 ? (
+          <p className="muted">No model files in that folder.</p>
+        ) : (
+          weightGroups.map((category) => (
+            <details key={category.kind}>
+              <summary>
+                {category.kind} · {category.count} {category.count === 1 ? "file" : "files"} · {formatBytes(category.bytes)}
+              </summary>
+              <ul className="model-list">
+                {category.files.map((file) => (
+                  <li key={file.path}>
+                    <strong>{file.name}</strong>
+                    <span>{formatBytes(file.sizeBytes)}</span>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ))
+        )}
       </section>
 
       <section className="card">
@@ -285,6 +388,18 @@ export function ModelsScreen() {
   );
 }
 
+function summarizeWeights(files: WeightFile[]) {
+  const groups = new Map<string, { kind: string; count: number; bytes: number; files: WeightFile[] }>();
+  for (const file of files) {
+    const current = groups.get(file.kind) ?? { kind: file.kind, count: 0, bytes: 0, files: [] };
+    current.count += 1;
+    current.bytes += file.sizeBytes;
+    current.files.push(file);
+    groups.set(file.kind, current);
+  }
+  return [...groups.values()].sort((a, b) => a.kind.localeCompare(b.kind));
+}
+
 function TagList({ tags }: { tags?: string[] }) {
   if (!tags || tags.length === 0) return null;
   return (
@@ -298,71 +413,3 @@ function TagList({ tags }: { tags?: string[] }) {
   );
 }
 
-function ModelGroup({ title, models }: { title: string; models: CatalogModel[] }) {
-  return (
-    <>
-      <h3>{title}</h3>
-      {models.length === 0 ? (
-        <p className="muted">No chat GGUFs yet. Download one below, or put a file in the models folder.</p>
-      ) : (
-        <ul className="model-list">
-          {models.map((model) => (
-            <li key={model.id}>
-              <strong>{model.name}</strong>
-              <TagList tags={model.tags} />
-              <span>{quantOf(model.name) || "quant unknown"}</span>
-              <span>{formatBytes(model.sizeBytes ?? 0)}</span>
-              <span>{model.sourceLabel || "App folder"}</span>
-              <span>{model.path}</span>
-              {fitLabel(model.sizeBytes ?? 0) ? <span className="fit">{fitLabel(model.sizeBytes ?? 0)}</span> : null}
-            </li>
-          ))}
-        </ul>
-      )}
-    </>
-  );
-}
-
-function FolderList({
-  title,
-  files,
-  value,
-  placeholder,
-  onSave,
-}: {
-  title: string;
-  files: WeightFile[];
-  value: string;
-  placeholder: string;
-  onSave: (value: string) => void;
-}) {
-  const [draft, setDraft] = useState(value);
-  useEffect(() => setDraft(value), [value]);
-  return (
-    <>
-      <h3>{title}</h3>
-      <label className="field">
-        Folder, blank uses the ComfyUI install
-        <input
-          value={draft}
-          placeholder={placeholder}
-          onChange={(event) => setDraft(event.target.value)}
-          onBlur={() => draft !== value && onSave(draft)}
-        />
-      </label>
-      {files.length === 0 ? (
-        <p className="muted">Nothing in this folder yet.</p>
-      ) : (
-        <ul className="model-list">
-          {files.map((file) => (
-            <li key={file.path}>
-              <strong>{file.name}</strong>
-              <span>{formatBytes(file.sizeBytes)}</span>
-              <span>{file.path}</span>
-            </li>
-          ))}
-        </ul>
-      )}
-    </>
-  );
-}

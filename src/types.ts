@@ -63,6 +63,7 @@ export interface AppSettings {
   imageModelsDir: string;
   videoModelsDir: string;
   loraModelsDir: string;
+  comfyModelsDir: string;
   ollamaUrl: string;
   ollamaEnabled: boolean;
   modelsDir: string;
@@ -130,6 +131,18 @@ export interface CatalogModel {
   mmprojPath?: string | null;
   sizeBytes?: number;
   tags?: string[];
+  chatCapable?: boolean;
+}
+
+export interface HfCacheRepo {
+  name: string;
+  bytes: number;
+}
+
+export interface HfCacheView {
+  path: string;
+  bytes: number;
+  repos: HfCacheRepo[];
 }
 
 export type CreateKind = "image" | "video" | "music" | "3d";

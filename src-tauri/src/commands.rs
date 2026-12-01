@@ -9,11 +9,12 @@ use std::collections::HashMap;
 
 use central_llm_core::{
     catalog_from_ids, clamp_context_step, classify_reply, default_context_limit, default_origin,
-    estimate_thread_tokens, friendly_http_error, hosted_catalog, loaded_ids, looks_like_vision,
-    new_message, parse_model_ids, parse_router_models, redact, stream_completion, test_provider,
+    estimate_thread_tokens, friendly_http_error, hosted_catalog, huggingface_cache_dir, is_chat_gguf,
+    loaded_ids, looks_like_vision, new_message, parse_model_ids, parse_router_models, path_is_inside,
+    read_hf_cache, redact, resolve_comfy_models_root, scan_weight_dir, stream_completion, test_provider,
     test_url, title_from_message, tool_guidance, AppSettings, Attachment, CatalogModel, Chat,
-    ChatMessage, ChatSettings, ChatSummary, CompletionRequest, ImagePart, OutgoingMessage,
-    ProviderId, ProviderStatus, StreamPiece, ToolStep, BRAVE_SEARCH_ACCOUNT, MAX_TOOL_ROUNDS,
+    ChatMessage, ChatSettings, ChatSummary, CompletionRequest, HfCacheView, ImagePart, OutgoingMessage,
+    ProviderId, ProviderStatus, StreamPiece, ToolStep, WeightFile, BRAVE_SEARCH_ACCOUNT, MAX_TOOL_ROUNDS,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -82,9 +83,24 @@ fn guard<T>(mutex: &std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>,
 
 #[tauri::command]
 pub fn get_settings(state: State<AppState>) -> Result<AppSettings, String> {
-    guard(&state.store)?
-        .get_settings()
-        .map_err(|error| error.to_string())
+    let store = guard(&state.store)?;
+    let mut settings = store.get_settings().map_err(|error| error.to_string())?;
+    if settings.comfy_models_dir.trim().is_empty() {
+        settings.comfy_models_dir = comfy_models_root(&settings);
+        if !settings.comfy_models_dir.trim().is_empty() {
+            let _ = store.save_settings(&settings);
+        }
+    }
+    Ok(settings)
+}
+
+fn comfy_models_root(settings: &AppSettings) -> String {
+    let legacy = [
+        settings.image_models_dir.clone(),
+        settings.video_models_dir.clone(),
+        settings.lora_models_dir.clone(),
+    ];
+    resolve_comfy_models_root(Path::new(&settings.comfy_path), &settings.comfy_models_dir, &legacy)
 }
 
 #[tauri::command]
@@ -255,10 +271,16 @@ pub async fn list_models(state: State<'_, AppState>) -> Result<Vec<CatalogModel>
     }
     if settings.ollama_enabled {
         let origin = settings.ollama_url.trim().trim_end_matches('/').to_string();
-        if let Ok(text) = get_text(&state, &format!("{origin}/api/tags"), "").await {
+        let listed = tokio::time::timeout(Duration::from_secs(4), get_text(&state, &format!("{origin}/api/tags"), "")).await;
+        if let Ok(Ok(text)) = listed {
             let mut ollama = central_llm_core::ollama_models(ProviderId::Ollama, &text);
             for model in &mut ollama {
-                if let Some(capabilities) = ollama_capabilities(&state, &origin, &model.name).await {
+                let capabilities = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    ollama_capabilities(&state, &origin, &model.name),
+                )
+                .await;
+                if let Ok(Some(capabilities)) = capabilities {
                     model.tags = central_llm_core::model_tags(&model.name, model.size_bytes, &capabilities, false);
                 }
             }
@@ -279,6 +301,48 @@ pub async fn list_models(state: State<'_, AppState>) -> Result<Vec<CatalogModel>
     }
     local.extend(hosted);
     Ok(local)
+}
+
+#[tauri::command]
+pub async fn delete_local_model(app: AppHandle, state: State<'_, AppState>, name: String) -> Result<u64, String> {
+    let name = name.trim();
+    if name.is_empty() || name.contains("..") {
+        return Err("Choose a GGUF file to delete.".into());
+    }
+    let settings = guard(&state.store)?
+        .get_settings()
+        .map_err(|error| error.to_string())?;
+    let overrides = guard(&state.store)?
+        .model_context_overrides()
+        .unwrap_or_default();
+    let models = runtime::prepared_models(&settings, &overrides);
+    let model = models
+        .iter()
+        .find(|item| item.provider == ProviderId::Local && (item.id == name || item.name == name))
+        .ok_or_else(|| "That file is not in the app models folder.".to_string())?;
+    let path = model
+        .path
+        .clone()
+        .ok_or_else(|| "That model has no file to delete.".to_string())?;
+    let mut allowed = std::iter::once(settings.models_dir.as_str()).chain(settings.extra_model_dirs.iter().map(String::as_str));
+    if !allowed.any(|dir| path_is_inside(Path::new(dir), Path::new(&path))) {
+        return Err("That file is outside the models folder.".into());
+    }
+    let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(model.size_bytes);
+    std::fs::remove_file(&path).map_err(|error| format!("Could not delete {path}. {error}"))?;
+    if let Ok(mut process) = state.llama.lock() {
+        let overrides = guard(&state.store)?
+            .model_context_overrides()
+            .unwrap_or_default();
+        runtime::force_restart(&mut process);
+        let _ = sync_runtime(&app, &mut process, &settings, &overrides);
+    }
+    Ok(bytes)
+}
+
+#[tauri::command]
+pub fn list_hf_cache() -> HfCacheView {
+    read_hf_cache(&huggingface_cache_dir())
 }
 
 #[tauri::command]
@@ -694,6 +758,35 @@ async fn run_stream(
     let Some(settings) = settings else {
         return;
     };
+    if request.provider == ProviderId::Local {
+        let overrides = app
+            .state::<AppState>()
+            .store
+            .lock()
+            .ok()
+            .and_then(|store| store.model_context_overrides().ok())
+            .unwrap_or_default();
+        let models = runtime::prepared_models(&settings, &overrides);
+        let known = models.iter().find(|model| model.id == request.model || model.name == request.model);
+        let refuse = match known {
+            Some(model) => !model.chat_capable,
+            None => !is_chat_gguf(None, &request.model),
+        };
+        if refuse {
+            error_before_stream(
+                &app,
+                &chat_id,
+                &assistant_id,
+                &title,
+                limit,
+                &format!(
+                    "{} is not a chat model. TTS and embedding GGUFs stay in the models folder and are left out of the chat picker.",
+                    request.model
+                ),
+            );
+            return;
+        }
+    }
     request.tools = collect_tools(&request.settings.tools, &settings);
     if !request.tools.is_empty() {
         request.messages.insert(
@@ -777,10 +870,20 @@ async fn run_stream(
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(failure) => {
-                error = Some(failure.to_string());
+                error = Some(explain_model_error(&app, request.provider, failure.to_string()));
                 break;
             }
         };
+        if outcome.error.is_some() && outcome.tool_calls.is_empty() {
+            error = Some(explain_model_error(
+                &app,
+                request.provider,
+                outcome.error.clone().unwrap_or_default(),
+            ));
+            final_text = outcome.text;
+            final_thinking = outcome.thinking;
+            break;
+        }
         final_text = outcome.text;
         final_thinking = outcome.thinking;
         cancelled = outcome.cancelled;
@@ -877,6 +980,23 @@ async fn run_stream(
     if thinking_open && thinking_finished_at.is_empty() {
         thinking_finished_at = central_llm_core::now_stamp();
     }
+    if error.is_none()
+        && !cancelled
+        && final_text.trim().is_empty()
+        && final_thinking.trim().is_empty()
+        && steps.is_empty()
+    {
+        let message = if request.provider == ProviderId::Local {
+            "llama-server returned an empty reply.".to_string()
+        } else if request.provider == ProviderId::Ollama || request.provider == ProviderId::OllamaCloud {
+            "Ollama returned an empty reply.".to_string()
+        } else {
+            String::new()
+        };
+        if !message.is_empty() {
+            error = Some(explain_model_error(&app, request.provider, message));
+        }
+    }
     let reply_end = classify_reply(
         cancelled,
         error.as_deref(),
@@ -928,6 +1048,75 @@ async fn run_stream(
             finished_at,
             thinking_started_at,
             thinking_finished_at,
+        },
+    );
+}
+
+fn explain_model_error(app: &AppHandle, provider: ProviderId, message: String) -> String {
+    if provider != ProviderId::Local {
+        return message;
+    }
+    let excerpt = llama_log_excerpt(app);
+    if excerpt.is_empty() || message.contains(excerpt.trim()) {
+        message
+    } else {
+        format!("{message}\n{excerpt}")
+    }
+}
+
+fn llama_log_excerpt(app: &AppHandle) -> String {
+    let Some(path) = app.path().app_data_dir().ok().map(|dir| dir.join("llama-server.log")) else {
+        return String::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let mut lines: Vec<&str> = text
+        .lines()
+        .rev()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("error")
+                || lower.contains("fail")
+                || lower.contains("unknown")
+                || lower.contains("architecture")
+        })
+        .take(6)
+        .collect();
+    lines.reverse();
+    lines.join("\n")
+}
+
+fn error_before_stream(
+    app: &AppHandle,
+    chat_id: &str,
+    assistant_id: &str,
+    title: &str,
+    limit: u32,
+    message: &str,
+) {
+    let finished_at = central_llm_core::now_stamp();
+    if let Ok(store) = app.state::<AppState>().store.lock() {
+        let _ = store.save_reply_meta(assistant_id, "error", message, &finished_at, "", "");
+        let _ = store.update_message(assistant_id, message, None);
+    }
+    let _ = app.emit(
+        "chat-done",
+        ChatDone {
+            chat_id: chat_id.to_string(),
+            message_id: assistant_id.to_string(),
+            text: String::new(),
+            thinking: String::new(),
+            context_used: 0,
+            context_limit: limit,
+            error: Some(message.to_string()),
+            cancelled: false,
+            title: title.to_string(),
+            status: "error".into(),
+            stop_reason: message.to_string(),
+            finished_at,
+            thinking_started_at: String::new(),
+            thinking_finished_at: String::new(),
         },
     );
 }
@@ -1104,52 +1293,49 @@ async fn get_text(state: &AppState, url: &str, api_key: &str) -> Result<String, 
 }
 
 #[tauri::command]
-pub async fn list_weight_files(state: State<'_, AppState>) -> Result<Vec<central_llm_core::WeightFile>, String> {
+pub async fn list_weight_files(state: State<'_, AppState>) -> Result<Vec<WeightFile>, String> {
     let settings = guard(&state.store)?
         .get_settings()
         .map_err(|error| error.to_string())?;
+    let root = comfy_models_root(&settings);
     let mut files = Vec::new();
-    let rows = [
-        ("checkpoints", "checkpoints", settings.image_models_dir.as_str()),
-        ("diffusion", "diffusion_models", settings.video_models_dir.as_str()),
-        ("vae", "vae", ""),
-        ("text_encoders", "text_encoders", ""),
-        ("clip", "clip", ""),
-        ("unet", "unet", ""),
-        ("lora", "loras", settings.lora_models_dir.as_str()),
-        ("upscale", "upscale_models", ""),
-    ];
-    for (kind, folder, configured) in rows {
-        let dir = central_llm_core::media_dir(&settings.comfy_path, configured, folder);
-        if !dir.is_empty() {
-            files.extend(central_llm_core::scan_weight_dir(kind, Path::new(&dir)));
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Ok(files);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
         }
-        let origin = format!("http://{}:{}", settings.comfy_host.trim(), settings.comfy_port);
-        if let Ok(names) = comfy_model_names(&state, &origin, folder).await {
-            for name in names {
-                if files.iter().any(|file| file.kind == kind && file.name == name) {
-                    continue;
-                }
-                files.push(central_llm_core::WeightFile {
-                    kind: kind.to_string(),
-                    name: name.clone(),
-                    path: format!("{dir}\\{name}"),
-                    size_bytes: 0,
-                });
-            }
+        let Some(folder) = path.file_name().and_then(|item| item.to_str()) else {
+            continue;
+        };
+        if folder.starts_with('.') {
+            continue;
         }
+        files.extend(scan_weight_dir(&weight_kind(folder), &path));
     }
+    files.sort_by(|a, b| {
+        a.kind
+            .to_lowercase()
+            .cmp(&b.kind.to_lowercase())
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
     Ok(files)
 }
 
-async fn comfy_model_names(state: &AppState, origin: &str, folder: &str) -> Result<Vec<String>, String> {
-    let text = get_text(state, &format!("{origin}/models/{folder}"), "").await?;
-    let value: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
-    let items = value.as_array().cloned().unwrap_or_default();
-    Ok(items
-        .into_iter()
-        .filter_map(|item| item.as_str().map(str::to_string))
-        .collect())
+fn weight_kind(folder: &str) -> String {
+    match folder.to_ascii_lowercase().as_str() {
+        "checkpoints" | "checkpoint" => "checkpoints".into(),
+        "diffusion_models" | "diffusion" | "video" => "diffusion".into(),
+        "loras" | "lora" => "lora".into(),
+        "upscale_models" | "upscale" => "upscale".into(),
+        "text_encoders" | "text_encoder" => "text_encoders".into(),
+        "vae" => "vae".into(),
+        "clip" => "clip".into(),
+        "unet" => "unet".into(),
+        other => other.to_string(),
+    }
 }
 
 #[tauri::command]

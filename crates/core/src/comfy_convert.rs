@@ -851,8 +851,66 @@ fn skip_node(node: &Value) -> bool {
 }
 
 fn is_ui_only(name: &str) -> bool {
+    is_stripped_class(name)
+}
+
+/// Preview and widget-only nodes. ComfyUI's own graphToPrompt omits these once
+/// the page is ready. They are also removed here so a half-loaded page cannot
+/// queue PrimitiveNode or ImageCompare.
+pub fn strip_ui_nodes(prompt: &mut Value) {
+    let Some(object) = prompt.as_object_mut() else {
+        return;
+    };
+    let drop_ids: Vec<String> = object
+        .iter()
+        .filter_map(|(id, node)| {
+            let class_type = node.get("class_type").and_then(|item| item.as_str()).unwrap_or("");
+            if is_stripped_class(class_type) {
+                Some(id.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    if drop_ids.is_empty() {
+        return;
+    }
+    for id in &drop_ids {
+        object.remove(id);
+    }
+    for node in object.values_mut() {
+        let Some(inputs) = node.get_mut("inputs").and_then(|item| item.as_object_mut()) else {
+            continue;
+        };
+        let stale: Vec<String> = inputs
+            .iter()
+            .filter_map(|(key, value)| {
+                let link = value.as_array()?;
+                let id = match link.first()? {
+                    Value::String(text) => text.clone(),
+                    Value::Number(number) => number.to_string(),
+                    _ => return None,
+                };
+                if drop_ids.iter().any(|dropped| dropped == &id) {
+                    Some(key.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for key in stale {
+            inputs.remove(&key);
+        }
+    }
+}
+
+fn is_stripped_class(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    matches!(name.as_str(), "markdownnote" | "note" | "group") || name.ends_with("note")
+    name.starts_with("primitive")
+        || name.contains("reroute")
+        || name == "imagecompare"
+        || matches!(name.as_str(), "markdownnote" | "note" | "group")
+        || name.ends_with("note")
 }
 
 fn is_reroute(name: &str) -> bool {
@@ -1005,5 +1063,22 @@ mod tests {
         assert!(text.contains("VAELoader"));
         assert!(text.contains("vae_name"));
         assert!(text.contains("qwen_image_2.1_vae_bf16.safetensors"));
+    }
+
+    #[test]
+    fn strip_ui_nodes_drops_primitive_and_image_compare() {
+        let mut prompt = json!({
+            "1": {"class_type": "PrimitiveNode", "inputs": {"value": "hello"}},
+            "2": {"class_type": "ImageCompare", "inputs": {"image": ["3", 0]}},
+            "3": {"class_type": "KSampler", "inputs": {"seed": ["1", 0], "steps": 20}},
+            "4": {"class_type": "Note", "inputs": {}}
+        });
+        strip_ui_nodes(&mut prompt);
+        assert!(prompt.get("1").is_none());
+        assert!(prompt.get("2").is_none());
+        assert!(prompt.get("4").is_none());
+        assert_eq!(prompt["3"]["class_type"], "KSampler");
+        assert!(prompt["3"]["inputs"].get("seed").is_none());
+        assert_eq!(prompt["3"]["inputs"]["steps"], 20);
     }
 }

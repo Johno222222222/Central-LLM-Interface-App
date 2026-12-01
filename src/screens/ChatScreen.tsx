@@ -5,7 +5,7 @@ import { ToolsMenu } from "../components/ToolsMenu";
 import { ModelPicker } from "../components/ModelPicker";
 import { SamplingPopover } from "../components/SamplingPopover";
 import { askDelete, deleteAfterYes } from "../lib/confirm";
-import { cycleEffort, effortLabel, estimateTokens, formatContext } from "../lib/chatText";
+import { assistantErrorText, chatPickerModels, cycleEffort, effortLabel, estimateTokens, formatContext } from "../lib/chatText";
 import type { Attachment, CatalogModel, Chat, ChatMessage, ChatSummary } from "../types";
 
 export function ChatScreen() {
@@ -79,7 +79,7 @@ export function ChatScreen() {
               message.id === event.messageId
                 ? {
                     ...message,
-                    content: event.status === "error" && event.error && !message.content ? event.error : message.content,
+                    content: assistantErrorText(message.content, event.status || "", event.error),
                     status: event.status || (event.cancelled ? "stopped" : "done"),
                     stopReason: event.stopReason || "",
                     finishedAt: event.finishedAt || new Date().toISOString(),
@@ -137,7 +137,7 @@ export function ChatScreen() {
 
   async function newChat() {
     const provider = chat?.provider ?? "local";
-    const modelId = chat?.modelId || models.find((model) => model.provider === "local")?.id || "";
+    const modelId = chat?.modelId || chatPickerModels(models).find((model) => model.provider === "local")?.id || "";
     const created = await api.createChat(provider, modelId);
     setChats((list) => [created, ...list.filter((item) => item.id !== created.id)]);
     setChat(created);

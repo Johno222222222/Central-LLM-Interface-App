@@ -64,6 +64,18 @@ const PROVIDER_ORDER: ProviderId[] = [
   "openrouter",
 ];
 
+export function chatPickerModels(models: CatalogModel[]): CatalogModel[] {
+  return models.filter((model) => model.chatCapable !== false);
+}
+
+export function assistantErrorText(content: string, status: string, error?: string | null): string {
+  const problem = error?.trim() ?? "";
+  if (status !== "error" || !problem) return content;
+  if (!content.trim() || content === problem) return problem;
+  if (content.includes(problem)) return content;
+  return `${content}\n\n${problem}`;
+}
+
 export function groupModels(models: CatalogModel[]): ModelGroup[] {
   const groups = new Map<string, ModelGroup>();
   const ordered = [...models].sort((a, b) => {

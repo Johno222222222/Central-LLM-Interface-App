@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { NAV } from "../types";
-import { cycleEffort, formatContext, formatElapsed, groupModels } from "./chatText";
+import { assistantErrorText, chatPickerModels, cycleEffort, formatContext, formatElapsed, groupModels } from "./chatText";
 import type { CatalogModel } from "../types";
 
 describe("context meter", () => {
@@ -23,6 +23,26 @@ describe("reasoning effort", () => {
     expect(cycleEffort("low")).toBe("medium");
     expect(cycleEffort("medium")).toBe("high");
     expect(cycleEffort("high")).toBe("default");
+  });
+});
+
+describe("chat errors", () => {
+  it("puts the server error in an empty bubble and keeps a partial reply", () => {
+    expect(assistantErrorText("", "error", "unknown model architecture: 'qwen35'")).toBe(
+      "unknown model architecture: 'qwen35'",
+    );
+    expect(assistantErrorText("partial", "error", "llama-server returned an empty reply.")).toBe(
+      "partial\n\nllama-server returned an empty reply.",
+    );
+    expect(assistantErrorText("done", "done", "ignored")).toBe("done");
+  });
+
+  it("hides GGUFs that are not chat models", () => {
+    const models = [
+      model("local", "Qwen", "Qwen3.5-9B.Q4_K_M.gguf"),
+      { ...model("local", "TTS", "chatterbox-q8_0.gguf"), chatCapable: false },
+    ];
+    expect(chatPickerModels(models).map((item) => item.id)).toEqual(["Qwen3.5-9B.Q4_K_M.gguf"]);
   });
 });
 

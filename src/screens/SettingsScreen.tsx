@@ -378,7 +378,9 @@ function OllamaCard({
 function ModelContext({ onNotice }: { onNotice: (text: string) => void }) {
   const [models, setModels] = useState<CatalogModel[]>([]);
   useEffect(() => {
-    void api.listModels().then((catalog) => setModels(catalog.filter((model) => model.provider === "local")));
+    void api.listModels().then((catalog) =>
+      setModels(catalog.filter((model) => model.provider === "local" && model.chatCapable !== false)),
+    );
   }, []);
   if (models.length === 0) return null;
   return (

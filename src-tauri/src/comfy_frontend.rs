@@ -6,15 +6,23 @@
 
 use std::time::Duration;
 
+use central_llm_core::strip_ui_nodes;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
-const READY: &str = "Boolean(window.app && window.app.loadGraphData && window.app.graphToPrompt)";
+const NOT_READY: &str = "Start ComfyUI first. Create builds the prompt on ComfyUI's own page, and that page is not ready.";
+const READY: &str = r#"(function(){ try { var types = window.LiteGraph && window.LiteGraph.registered_node_types; var count = types ? Object.keys(types).length : 0; return Boolean(window.app && window.app.loadGraphData && window.app.graphToPrompt && count > 20); } catch (e) { return false; } })()"#;
 const RESULT: &str = "window.__wfResult || ''";
 
 pub async fn convert_with_frontend(app: &AppHandle, origin: &str, graph: &Value) -> Result<Value, String> {
+    let graph = workflow_document(graph);
     if graph.get("nodes").is_none() {
-        return Ok(graph.clone());
+        if looks_like_api_prompt(&graph) {
+            let mut prompt = graph;
+            strip_ui_nodes(&mut prompt);
+            return Ok(prompt);
+        }
+        return Err(NOT_READY.into());
     }
     let label = format!("comfy-convert-{}", std::process::id());
     if let Some(existing) = app.get_webview_window(&label) {
@@ -30,7 +38,7 @@ pub async fn convert_with_frontend(app: &AppHandle, origin: &str, graph: &Value)
         .inner_size(960.0, 640.0)
         .build()
         .map_err(|error| format!("Could not open ComfyUI's page. {error}"))?;
-    let outcome = convert_in_window(&window, graph).await;
+    let outcome = convert_in_window(&window, &graph).await;
     let _ = window.close();
     outcome
 }
@@ -39,13 +47,14 @@ async fn convert_in_window(window: &tauri::WebviewWindow, graph: &Value) -> Resu
     let deadline = std::time::Instant::now() + Duration::from_secs(45);
     loop {
         if std::time::Instant::now() > deadline {
-            return Err("ComfyUI's page did not finish loading. Start ComfyUI Desktop, then try again.".into());
+            return Err(NOT_READY.into());
         }
         match eval_raw(window, READY).await {
-            Ok(value) if value == "true" || value == "True" => break,
+            Ok(value) if matches!(unwrap_eval_string(&value).as_str(), "true" | "True") => break,
             _ => tokio::time::sleep(Duration::from_millis(400)).await,
         }
     }
+    tokio::time::sleep(Duration::from_millis(800)).await;
     let bytes = serde_json::to_vec(graph).map_err(|error| error.to_string())?;
     let encoded = base64_encode(&bytes);
     let start = format!(
@@ -61,7 +70,7 @@ async fn convert_in_window(window: &tauri::WebviewWindow, graph: &Value) -> Resu
                     if (!converted || !converted.output) {{
                         throw new Error("ComfyUI did not return an API prompt.");
                     }}
-                    window.__wfResult = JSON.stringify({{ ok: true, prompt: converted.output }});
+                    window.__wfResult = JSON.stringify({{ ok: true, source: "graphToPrompt", prompt: converted.output }});
                 }} catch (error) {{
                     window.__wfResult = JSON.stringify({{ ok: false, error: String(error && error.message || error) }});
                 }}
@@ -83,7 +92,21 @@ async fn convert_in_window(window: &tauri::WebviewWindow, graph: &Value) -> Resu
         }
         let parsed: Value = serde_json::from_str(&text).unwrap_or(json!({ "ok": false, "error": text }));
         if parsed.get("ok").and_then(|item| item.as_bool()) == Some(true) {
-            return parsed.get("prompt").cloned().ok_or_else(|| "ComfyUI did not return an API prompt.".into());
+            if parsed.get("source").and_then(|item| item.as_str()) != Some("graphToPrompt") {
+                return Err(NOT_READY.into());
+            }
+            let mut prompt = parsed
+                .get("prompt")
+                .cloned()
+                .ok_or_else(|| "ComfyUI did not return an API prompt.".to_string())?;
+            if prompt.get("nodes").is_some() && !looks_like_api_prompt(&prompt) {
+                return Err(NOT_READY.into());
+            }
+            strip_ui_nodes(&mut prompt);
+            if !looks_like_api_prompt(&prompt) {
+                return Err(NOT_READY.into());
+            }
+            return Ok(prompt);
         }
         let message = parsed
             .get("error")
@@ -105,6 +128,24 @@ async fn eval_raw(window: &tauri::WebviewWindow, script: &str) -> Result<String,
         .await
         .map_err(|_| format!("ComfyUI's page stopped responding while running {script_owned}."))?
         .map_err(|_| "ComfyUI's page stopped responding.".to_string())
+}
+
+fn workflow_document(graph: &Value) -> Value {
+    if graph.get("nodes").is_some() {
+        return graph.clone();
+    }
+    if let Some(inner) = graph.get("workflow") {
+        if inner.get("nodes").is_some() {
+            return inner.clone();
+        }
+    }
+    graph.clone()
+}
+
+fn looks_like_api_prompt(value: &Value) -> bool {
+    value.as_object().is_some_and(|object| {
+        object.values().any(|node| node.get("class_type").and_then(|item| item.as_str()).is_some())
+    })
 }
 
 fn unwrap_eval_string(raw: &str) -> String {

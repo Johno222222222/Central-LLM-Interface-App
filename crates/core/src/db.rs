@@ -145,6 +145,11 @@ impl Store {
             "lora_models_dir",
             "lora_models_dir TEXT NOT NULL DEFAULT ''",
         )?;
+        self.ensure_column(
+            "settings",
+            "comfy_models_dir",
+            "comfy_models_dir TEXT NOT NULL DEFAULT ''",
+        )?;
         self.conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS model_prefs (
@@ -207,7 +212,7 @@ impl Store {
 
     pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
         self.conn.query_row(
-            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir FROM settings WHERE id = 1",
+            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir FROM settings WHERE id = 1",
             [],
             |row| {
                 let appearance: String = row.get(6)?;
@@ -223,6 +228,7 @@ impl Store {
                     image_models_dir: row.get(14)?,
                     video_models_dir: row.get(15)?,
                     lora_models_dir: row.get(16)?,
+                    comfy_models_dir: row.get(17)?,
                     ollama_url: row.get(12)?,
                     ollama_enabled: enabled != 0,
                     models_dir: row.get(4)?,
@@ -240,8 +246,8 @@ impl Store {
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
         self.conn.execute(
-            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                 llama_server_url = excluded.llama_server_url,
                 comfy_host = excluded.comfy_host,
@@ -259,7 +265,8 @@ impl Store {
                 ollama_enabled = excluded.ollama_enabled,
                 image_models_dir = excluded.image_models_dir,
                 video_models_dir = excluded.video_models_dir,
-                lora_models_dir = excluded.lora_models_dir",
+                lora_models_dir = excluded.lora_models_dir,
+                comfy_models_dir = excluded.comfy_models_dir",
             params![
                 settings.llama_server_url,
                 settings.comfy_host,
@@ -278,6 +285,7 @@ impl Store {
                 settings.image_models_dir,
                 settings.video_models_dir,
                 settings.lora_models_dir,
+                settings.comfy_models_dir,
             ],
         )?;
         Ok(())

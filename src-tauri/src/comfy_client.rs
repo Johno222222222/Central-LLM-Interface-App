@@ -243,7 +243,7 @@ pub async fn run_workflow(
         let _ = warning;
     }
     let origin = comfy_origin(&settings);
-    let info = fetch_object_info(&state.client, &origin)
+    let _info = fetch_object_info(&state.client, &origin)
         .await
         .ok_or_else(|| format!("ComfyUI Desktop is not running at {origin}. Start it, then try Create again."))?;
     let graph: Value = serde_json::from_slice(

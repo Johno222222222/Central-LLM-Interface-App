@@ -2,7 +2,7 @@
 # folder. CUDA 13.5 is the Windows build that can run on an RTX 5070.
 # CUDA 12.4 builds in the same release do not support that GPU.
 $ErrorActionPreference = "Stop"
-$Tag = if ($env:LLAMA_CPP_TAG) { $env:LLAMA_CPP_TAG } else { "b12651" }
+$Tag = if ($env:LLAMA_CPP_TAG) { $env:LLAMA_CPP_TAG } else { "b12887" }
 $Root = Split-Path -Parent $PSScriptRoot
 $Dest = Join-Path $Root "src-tauri\resources\llama"
 New-Item -ItemType Directory -Force -Path $Dest | Out-Null

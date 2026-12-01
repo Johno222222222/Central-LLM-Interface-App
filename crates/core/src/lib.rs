@@ -6,6 +6,7 @@
 mod app_awareness;
 mod comfy;
 mod comfy_convert;
+mod comfy_models;
 mod db;
 mod gguf;
 mod llama;
@@ -25,6 +26,10 @@ pub use comfy::{
 };
 pub use comfy_convert::{
     apply_prompt_overrides, class_types_of_prompt, explain_queue_error, form_from_api_prompt, missing_model_files,
+    strip_ui_nodes,
+};
+pub use comfy_models::{
+    huggingface_cache_dir, is_placeholder_weight, read_hf_cache, resolve_comfy_models_root, HfCacheRepo, HfCacheView,
 };
 pub use app_awareness::{
     open_tab_name, propose_setting, provider_key_line, quant_label, setting_is_forbidden,
@@ -36,7 +41,8 @@ pub use llama::{bundled_origin, llama_command_args, LlamaLaunch, DEFAULT_PORT, V
 pub use models::{
     catalog_from_ids, clamp_context_step, collect_projectors, context_ceiling, default_context_limit,
     detect_lu_model_folder, family_for_model_id, family_from_filename, fit_local_models,
-    hosted_catalog, loaded_ids, looks_like_vision, model_tags, pair_mmproj, parse_model_list, parse_router_models,
+    hosted_catalog, is_chat_gguf, loaded_ids, looks_like_vision, model_tags, pair_mmproj, parse_model_list,
+    parse_router_models,
     scan_all_model_dirs, scan_gguf_dir, select_model_ids, suggest_context, write_models_preset,
     CONTEXT_STEPS, DEFAULT_VRAM_BYTES,
 };

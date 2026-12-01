@@ -618,8 +618,9 @@ fn is_ui_only(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     matches!(
         name.as_str(),
-        "markdownnote" | "note" | "primitivenode" | "primitive" | "group" | "reroute"
+        "markdownnote" | "note" | "primitivenode" | "primitive" | "group" | "reroute" | "imagecompare"
     ) || name.contains("reroute")
+        || name.starts_with("primitive")
 }
 
 fn is_uuid(value: &str) -> bool {

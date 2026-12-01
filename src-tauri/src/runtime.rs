@@ -171,6 +171,14 @@ pub fn sync_runtime(
 
     stop_child(&mut process.child);
     std::fs::create_dir_all(&settings.models_dir).map_err(|error| error.to_string())?;
+    let index_dir = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join("llama-index"));
+    if let Some(dir) = &index_dir {
+        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
     let preset = app
         .path()
         .app_data_dir()
@@ -187,7 +195,7 @@ pub fn sync_runtime(
     }
     let launch = LlamaLaunch {
         binary: binary.clone(),
-        models_dir: PathBuf::from(&settings.models_dir),
+        models_dir: index_dir.unwrap_or_else(|| PathBuf::from(&settings.models_dir)),
         preset,
         port: DEFAULT_PORT,
         context: settings.context_length.max(512),

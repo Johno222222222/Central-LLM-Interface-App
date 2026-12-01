@@ -116,6 +116,8 @@ export const api = {
   hubModel,
   downloadModel,
   deleteOllamaModel,
+  deleteLocalModel,
+  listHfCache,
 };
 
 async function getSettings(): Promise<AppSettings> {
@@ -393,7 +395,7 @@ async function listWeightFiles(): Promise<WeightFile[]> {
       {
         kind: "checkpoints",
         name: "qwen_image_2.1_bf16.safetensors",
-        path: "C:\\Users\\borna\\AppData\\Local\\Comfy-Desktop\\ComfyUI-Installs\\ComfyUI\\ComfyUI\\models\\checkpoints\\qwen_image_2.1_bf16.safetensors",
+        path: "C:\\Users\\borna\\AppData\\Local\\Comfy-Desktop\\ComfyUI-Shared\\models\\diffusion_models\\qwen_image_2.1_bf16.safetensors",
         sizeBytes: 6_400_000_000,
       },
     ];
@@ -428,6 +430,22 @@ async function hubModel(repo: string): Promise<HfRepo> {
     return found;
   }
   return invoke("hub_model", { repo });
+}
+
+async function deleteLocalModel(name: string): Promise<number> {
+  if (!isTauri()) {
+    const found = preview.models.find((model) => model.provider === "local" && model.id === name);
+    preview.models = preview.models.filter((model) => !(model.provider === "local" && model.id === name));
+    return found?.sizeBytes ?? 0;
+  }
+  return invoke("delete_local_model", { name });
+}
+
+async function listHfCache(): Promise<import("./types").HfCacheView> {
+  if (!isTauri()) {
+    return { path: "C:\\Users\\borna\\.cache\\huggingface\\hub", bytes: 0, repos: [] };
+  }
+  return invoke("list_hf_cache");
 }
 
 async function deleteOllamaModel(name: string): Promise<void> {
@@ -774,6 +792,7 @@ const preview = {
     imageModelsDir: "",
     videoModelsDir: "",
     loraModelsDir: "",
+    comfyModelsDir: "C:\\Users\\borna\\AppData\\Local\\Comfy-Desktop\\ComfyUI-Shared\\models",
     ollamaUrl: "http://127.0.0.1:11434",
     ollamaEnabled: true,
     modelsDir: "C:\\Users\\Johno\\AppData\\Roaming\\app.central-llm-interface\\models",
@@ -819,6 +838,23 @@ const preview = {
       keySaved: true,
       sizeBytes: 4_700_000_000,
       sourceLabel: "App folder",
+      chatCapable: true,
+      tags: ["Coding", "Small and fast"],
+    },
+    {
+      id: "chatterbox-q8_0.gguf",
+      name: "chatterbox-q8_0.gguf",
+      provider: "local",
+      family: "TTS",
+      contextLimit: 8192,
+      installed: true,
+      path: "C:\\Users\\Johno\\AppData\\Roaming\\app.central-llm-interface\\models\\chatterbox-q8_0.gguf",
+      loaded: false,
+      keySaved: true,
+      sizeBytes: 1_940_000_000,
+      sourceLabel: "App folder",
+      chatCapable: false,
+      tags: ["Not a chat model"],
     },
     {
       id: "qwen2.5:7b",

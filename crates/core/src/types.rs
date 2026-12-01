@@ -266,9 +266,12 @@ pub struct AppSettings {
     /// Empty uses `{comfy_path}/models/video`.
     #[serde(default)]
     pub video_models_dir: String,
-    /// Empty uses `{comfy_path}/models/loras`.
+    /// Empty uses `{comfy_path}/models/loras`. Kept so older databases still open.
     #[serde(default)]
     pub lora_models_dir: String,
+    /// One ComfyUI models root. Empty means detect ComfyUI-Shared, then a Desktop config, then the install folder.
+    #[serde(default)]
+    pub comfy_models_dir: String,
     #[serde(default = "default_ollama_url")]
     pub ollama_url: String,
     #[serde(default = "default_true")]
@@ -298,6 +301,7 @@ impl AppSettings {
             image_models_dir: String::new(),
             video_models_dir: String::new(),
             lora_models_dir: String::new(),
+            comfy_models_dir: String::new(),
             ollama_url: OLLAMA_DEFAULT_URL.into(),
             ollama_enabled: true,
             models_dir: models_dir.into(),
@@ -405,9 +409,12 @@ pub struct CatalogModel {
     /// File size in bytes when this row is a file on disk or an Ollama tag.
     #[serde(default)]
     pub size_bytes: u64,
-    /// Agent/tools, Sees images, Coding, Reasoning, Small and fast, or Embedding.
+    /// Agent/tools, Sees images, Coding, Reasoning, Small and fast, Embedding, or Not a chat model.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// False for TTS, embedding, and other GGUFs that llama-server cannot chat with.
+    #[serde(default = "default_true")]
+    pub chat_capable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
