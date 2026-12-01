@@ -35,7 +35,8 @@
     "resources": {
       "resources/llama/": "llama/",
       "resources/whisper/": "whisper/",
-      "resources/piper/": "piper/"
+      "resources/piper/": "piper/",
+      "resources/audiocpp/": "audiocpp/"
     },
     "icon": [
       "icons/32x32.png",

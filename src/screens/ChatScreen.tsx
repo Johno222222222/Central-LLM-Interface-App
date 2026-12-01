@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
+import { useEffect, useRef, useState, type Dispatch, type PointerEvent, type RefObject, type SetStateAction } from "react";
 import { api, isTauri, onSettingsChanged, subscribe } from "../api";
 import { contextSteps, MessageView } from "../components/MessageView";
 import { ToolsMenu } from "../components/ToolsMenu";
@@ -23,6 +23,9 @@ export function ChatScreen() {
   const [listening, setListening] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const recorder = useRef<MediaRecorder | null>(null);
+  const listenTimer = useRef<number | null>(null);
+  const micCancel = useRef(false);
+  const [voices, setVoices] = useState<{ id: string; label: string; available: boolean; note: string }[]>([]);
   const audio = useRef<HTMLAudioElement | null>(null);
   const spoken = useRef("");
   const speakOn = useRef(false);
@@ -144,6 +147,7 @@ export function ChatScreen() {
       const settings = await api.getSettings();
       setAppSettings(settings);
       speakOn.current = settings.speakReplies;
+      setVoices(await api.listVoices());
     })().catch((reason: unknown) => setError(messageOf(reason)));
   }, []);
 
@@ -262,14 +266,31 @@ export function ChatScreen() {
     });
   };
 
-  async function holdMic() {
+  async function holdMic(event: PointerEvent<HTMLButtonElement>) {
     if (!chat || listening) return;
-    setError(null);
+    event.preventDefault();
     try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      /* The browser may refuse capture. pointerup still stops the recording. */
+    }
+    micCancel.current = false;
+    setError(null);
+    if (listenTimer.current) window.clearTimeout(listenTimer.current);
+    listenTimer.current = window.setTimeout(() => releaseMic(), 20_000);
+    try {
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+        throw new Error("This window cannot use the microphone.");
+      }
       const device = appSettings?.micDevice;
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: device ? { deviceId: { exact: device } } : true,
       });
+      if (micCancel.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        setListening(false);
+        return;
+      }
       const rec = new MediaRecorder(stream);
       const chunks: Blob[] = [];
       rec.ondataavailable = (event) => {
@@ -289,12 +310,21 @@ export function ChatScreen() {
       rec.start();
       setListening(true);
     } catch (reason) {
+      setListening(false);
+      if (listenTimer.current) window.clearTimeout(listenTimer.current);
       setError(messageOf(reason));
     }
   }
 
   function releaseMic() {
-    if (recorder.current && recorder.current.state !== "inactive") recorder.current.stop();
+    micCancel.current = true;
+    if (listenTimer.current) {
+      window.clearTimeout(listenTimer.current);
+      listenTimer.current = null;
+    }
+    const rec = recorder.current;
+    if (rec && rec.state !== "inactive") rec.stop();
+    else setListening(false);
   }
 
   function stopTalking() {
@@ -476,13 +506,40 @@ export function ChatScreen() {
               type="button"
               className={listening ? "chip on" : "chip"}
               disabled={!chat || Boolean(streamingId)}
-              onMouseDown={() => void holdMic()}
-              onMouseUp={releaseMic}
-              onMouseLeave={releaseMic}
-              title="Hold to talk. The transcript goes into the box."
+              onPointerDown={(event) => void holdMic(event)}
+              onPointerUp={releaseMic}
+              onPointerCancel={releaseMic}
+              title="Hold to talk. Release to send. Recording stops after 20 seconds."
             >
               {listening ? "Listening…" : "Mic"}
             </button>
+            <label className="chip">
+              {appSettings?.ttsVoice.includes("chatterbox") ? "Chatterbox" : "Piper"}
+              <select
+                aria-label="Spoken voice"
+                value={appSettings?.ttsVoice || "en_US-lessac-medium"}
+                disabled={!appSettings}
+                onChange={(event) => {
+                  if (!appSettings) return;
+                  void api.saveSettings({ ...appSettings, ttsVoice: event.target.value }).then((saved) => {
+                    setAppSettings(saved);
+                  });
+                }}
+              >
+                {(voices.length > 0
+                  ? voices
+                  : [
+                      { id: "en_US-lessac-medium", label: "Piper · Lessac (US English)", available: true, note: "" },
+                      { id: "chatterbox-q8_0.gguf", label: "Chatterbox", available: true, note: "" },
+                    ]
+                ).map((voice) => (
+                  <option key={voice.id} value={voice.id} disabled={!voice.available}>
+                    {voice.label}
+                    {voice.available ? "" : " — not installed"}
+                  </option>
+                ))}
+              </select>
+            </label>
             <button
               type="button"
               className={appSettings?.speakReplies ? "chip on" : "chip"}

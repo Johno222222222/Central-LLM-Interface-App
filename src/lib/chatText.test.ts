@@ -43,6 +43,9 @@ describe("chat errors", () => {
       { ...model("local", "TTS", "chatterbox-q8_0.gguf"), chatCapable: false },
     ];
     expect(chatPickerModels(models).map((item) => item.id)).toEqual(["Qwen3.5-9B.Q4_K_M.gguf"]);
+    const broken = { ...model("local", "Rhea", "Rhea-4B.gguf"), tags: ["Incomplete file"] };
+    expect(chatPickerModels([broken]).map((item) => item.id)).toEqual(["Rhea-4B.gguf"]);
+    expect(broken.tags).toContain("Incomplete file");
   });
 });
 

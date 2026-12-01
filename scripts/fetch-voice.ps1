@@ -5,8 +5,10 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $WhisperDest = Join-Path $Root "src-tauri\resources\whisper"
 $PiperDest = Join-Path $Root "src-tauri\resources\piper"
+$AudioDest = Join-Path $Root "src-tauri\resources\audiocpp"
 New-Item -ItemType Directory -Force -Path $WhisperDest | Out-Null
 New-Item -ItemType Directory -Force -Path $PiperDest | Out-Null
+New-Item -ItemType Directory -Force -Path $AudioDest | Out-Null
 
 function Expand-Zip($Url, $Dest) {
     $Zip = Join-Path $env:TEMP ([IO.Path]::GetFileName($Url))
@@ -36,6 +38,17 @@ if (-not (Test-Path $PiperExe)) {
     Copy-Item (Join-Path $PiperRoot.FullName "*") -Destination $PiperDest -Recurse -Force
 }
 
+$AudioExe = Join-Path $AudioDest "audiocpp_cli.exe"
+if (-not (Test-Path $AudioExe)) {
+    $Staging = Join-Path $env:TEMP "cllm-audiocpp"
+    if (Test-Path $Staging) { Remove-Item -Recurse -Force $Staging }
+    Expand-Zip "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.7/audio-v0.9.7-bin-windows-x64-cpu-portable.zip" $Staging
+    Get-ChildItem $Staging -Recurse -File | Where-Object { $_.Extension -in ".exe", ".dll" } | ForEach-Object {
+        Copy-Item $_.FullName -Destination (Join-Path $AudioDest $_.Name) -Force
+    }
+}
+
 if (-not (Test-Path $WhisperExe)) { throw "whisper-cli.exe was not in the whisper.cpp archive." }
 if (-not (Test-Path $PiperExe)) { throw "piper.exe was not in the Piper archive." }
-Write-Host "Bundled whisper-cli (CPU) and piper."
+if (-not (Test-Path $AudioExe)) { throw "audiocpp_cli.exe was not in the audio.cpp archive." }
+Write-Host "Bundled whisper-cli (CPU), piper, and Chatterbox (audiocpp_cli)."

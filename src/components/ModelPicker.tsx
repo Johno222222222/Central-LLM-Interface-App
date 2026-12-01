@@ -56,7 +56,7 @@ export function ModelPicker({
       onModels([...rest, ...fresh]);
       setNote(`Updated the ${providerLabel(provider)} list.`);
     } catch (error) {
-      setNote(error instanceof Error ? error.message : "Could not refresh that provider.");
+      setNote(noteFrom(error, "Could not refresh that provider."));
     }
   }
 
@@ -94,13 +94,16 @@ export function ModelPicker({
                   .map((group) => (
                     <div key={`${group.provider}-${group.family}`}>
                       <h4>{group.family}</h4>
-                      {group.models.map((model) => (
+                      {group.models.map((model) => {
+                        const incomplete = model.tags?.includes("Incomplete file") ?? false;
+                        return (
                         <button
                           key={`${model.provider}-${model.id}`}
                           type="button"
                           className="model-option"
-                          disabled={!model.keySaved && model.provider !== "local"}
+                          disabled={incomplete || (!model.keySaved && model.provider !== "local")}
                           onClick={() => {
+                            if (incomplete) return;
                             onSelect(model);
                             setOpen(false);
                           }}
@@ -108,12 +111,20 @@ export function ModelPicker({
                           <strong>
                             {model.name}
                             {recommended.has(`${model.provider}:${model.id}`) ? <span className="chip">Recommended</span> : null}
+                            {incomplete ? <span className="chip">Incomplete file</span> : null}
                           </strong>
                           <small>
-                            {model.loaded ? "Loaded" : model.keySaved || model.provider === "local" ? "" : "Add a key in Settings"}
+                            {incomplete
+                              ? "Re-download this file before chatting."
+                              : model.loaded
+                                ? "Loaded"
+                                : model.keySaved || model.provider === "local"
+                                  ? ""
+                                  : "Add a key in Settings"}
                           </small>
                         </button>
-                      ))}
+                        );
+                      })}
                     </div>
                   ))}
               </section>
@@ -172,4 +183,11 @@ export function ModelPicker({
       ) : null}
     </>
   );
+}
+
+function noteFrom(error: unknown, fallback: string): string {
+  if (typeof error === "string" && error.trim()) return error;
+  if (error instanceof Error && error.message.trim()) return error.message;
+  if (error && typeof error === "object" && "message" in error && typeof error.message === "string") return error.message;
+  return fallback;
 }
