@@ -52,6 +52,7 @@ export function ModelsScreen() {
   const [bucket, setBucket] = useState("any");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<CatalogModel | null>(null);
 
   async function reload() {
     const [nextSettings, nextModels, nextWeights] = await Promise.all([
@@ -130,6 +131,17 @@ export function ModelsScreen() {
     }
   }
 
+  async function removeOllama(model: CatalogModel) {
+    setPendingDelete(null);
+    try {
+      await api.deleteOllamaModel(model.name);
+      await reload();
+      setNotice(`Deleted ${model.name} from Ollama.`);
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : "Ollama could not delete that model.");
+    }
+  }
+
   async function saveFolder(key: "imageModelsDir" | "videoModelsDir" | "loraModelsDir", value: string) {
     if (!settings) return;
     const next = await api.saveSettings({ ...settings, [key]: value });
@@ -158,13 +170,33 @@ export function ModelsScreen() {
             {ollama.map((model) => (
               <li key={model.id}>
                 <strong>{model.name}</strong>
+                <TagList tags={model.tags} />
                 <span>{model.family}</span>
                 <span>{formatBytes(model.sizeBytes ?? 0)}</span>
-                <span>Read only</span>
+                <button type="button" className="secondary" onClick={() => setPendingDelete(model)}>
+                  Delete
+                </button>
               </li>
             ))}
           </ul>
         )}
+        {pendingDelete ? (
+          <div className="approval-card">
+            <strong>Delete {pendingDelete.name}?</strong>
+            <p>
+              This removes {pendingDelete.name} ({formatBytes(pendingDelete.sizeBytes ?? 0)}) from the local Ollama app.
+              Chat will no longer be able to use it.
+            </p>
+            <div className="choice-row">
+              <button type="button" className="primary" onClick={() => void removeOllama(pendingDelete)}>
+                Delete
+              </button>
+              <button type="button" className="secondary" onClick={() => setPendingDelete(null)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : null}
         <FolderList title="Checkpoints" files={weightsBy("checkpoints")} value={settings?.imageModelsDir ?? ""} placeholder="models\\checkpoints" onSave={(value) => void saveFolder("imageModelsDir", value)} />
         <FolderList title="Diffusion models" files={weightsBy("diffusion")} value={settings?.videoModelsDir ?? ""} placeholder="models\\diffusion_models" onSave={(value) => void saveFolder("videoModelsDir", value)} />
         <FolderList title="VAE" files={weightsBy("vae")} value="" placeholder="models\\vae" onSave={() => undefined} />
@@ -253,6 +285,19 @@ export function ModelsScreen() {
   );
 }
 
+function TagList({ tags }: { tags?: string[] }) {
+  if (!tags || tags.length === 0) return null;
+  return (
+    <span className="chip-row">
+      {tags.map((tag) => (
+        <span key={tag} className="chip">
+          {tag}
+        </span>
+      ))}
+    </span>
+  );
+}
+
 function ModelGroup({ title, models }: { title: string; models: CatalogModel[] }) {
   return (
     <>
@@ -264,6 +309,7 @@ function ModelGroup({ title, models }: { title: string; models: CatalogModel[] }
           {models.map((model) => (
             <li key={model.id}>
               <strong>{model.name}</strong>
+              <TagList tags={model.tags} />
               <span>{quantOf(model.name) || "quant unknown"}</span>
               <span>{formatBytes(model.sizeBytes ?? 0)}</span>
               <span>{model.sourceLabel || "App folder"}</span>

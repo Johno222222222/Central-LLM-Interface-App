@@ -6,6 +6,62 @@ use serde_json::Value;
 use crate::gguf::read_gguf_meta;
 use crate::{CatalogModel, CoreError, LoadedModel, ProviderId};
 
+const EASY_FIT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Tags shared with the Models tab: Agent/tools, Sees images, Coding, Reasoning, Small and fast, Embedding.
+pub fn model_tags(name: &str, size_bytes: u64, capabilities: &[String], has_vision: bool) -> Vec<String> {
+    let lower = name.to_ascii_lowercase();
+    let caps: Vec<String> = capabilities.iter().map(|item| item.to_ascii_lowercase()).collect();
+    let has = |needle: &str| caps.iter().any(|item| item == needle);
+    let mut tags = Vec::new();
+    if has("tools") || lower.contains("tool") || lower.contains("agent") {
+        tags.push("Agent/tools".into());
+    }
+    if has("vision") || has_vision || looks_like_vision(name) {
+        tags.push("Sees images".into());
+    }
+    if ["coder", "code", "devstral", "starcoder", "codellama"]
+        .iter()
+        .any(|token| lower.contains(token))
+    {
+        tags.push("Coding".into());
+    }
+    if has("thinking") || lower.contains("reason") || lower.contains("thinking") || lower.contains("-r1") {
+        tags.push("Reasoning".into());
+    }
+    let small_params = parameter_billions(&lower).is_some_and(|size| size <= 8.0);
+    let small_file = size_bytes > 0 && size_bytes <= EASY_FIT_BYTES;
+    if small_file || (small_params && (size_bytes == 0 || small_file)) {
+        tags.push("Small and fast".into());
+    }
+    let embedding_only = has("embedding") && !has("completion") && !has("tools") && !has("vision");
+    if embedding_only || (caps.is_empty() && (lower.contains("embed") || lower.contains("bge-") || lower.contains("e5-"))) {
+        tags.push("Embedding".into());
+    }
+    tags
+}
+
+fn parameter_billions(name: &str) -> Option<f32> {
+    let bytes = name.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_digit() {
+            let start = index;
+            while index < bytes.len() && (bytes[index].is_ascii_digit() || bytes[index] == b'.') {
+                index += 1;
+            }
+            if index < bytes.len() && (bytes[index] == b'b' || bytes[index] == b'B') {
+                let number = &name[start..index];
+                if let Ok(value) = number.parse::<f32>() {
+                    return Some(value);
+                }
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
 pub fn family_from_filename(name: &str) -> String {
     let n = name.to_lowercase();
     const FAMILIES: &[(&str, &str)] = &[
@@ -177,6 +233,7 @@ pub fn hosted_catalog() -> Vec<CatalogModel> {
             context_auto: *context,
             mmproj_path: None,
             size_bytes: 0,
+            tags: model_tags(id, 0, &[], false),
         })
         .collect()
 }
@@ -249,6 +306,7 @@ fn walk_gguf(dir: &Path, label: &str, depth: u32, models: &mut Vec<CatalogModel>
             context_auto: 0,
             mmproj_path: None,
             size_bytes: entry.metadata().map(|meta| meta.len()).unwrap_or(0),
+            tags: model_tags(name, entry.metadata().map(|meta| meta.len()).unwrap_or(0), &[], false),
         });
     }
 }
@@ -447,6 +505,7 @@ pub fn catalog_from_ids(provider: ProviderId, ids: &[String]) -> Vec<CatalogMode
             context_auto: default_context_limit(provider, id),
             mmproj_path: None,
             size_bytes: 0,
+            tags: model_tags(id, 0, &[], false),
             id: id.clone(),
         })
         .collect()
@@ -647,6 +706,9 @@ pub fn fit_local_models(
             continue;
         };
         model.mmproj_path = pair_mmproj(&path, projectors);
+        if model.mmproj_path.is_some() && !model.tags.iter().any(|tag| tag == "Sees images") {
+            model.tags.insert(0, "Sees images".into());
+        }
         let bytes = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         let meta = read_gguf_meta(Path::new(&path)).unwrap_or(crate::gguf::GgufMeta {
             architecture: None,
@@ -705,6 +767,26 @@ pub fn loaded_ids(models: &[LoadedModel]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::model_tags;
+
+    #[test]
+    fn tags_follow_capabilities_name_and_size() {
+        let tags = model_tags(
+            "qwen2.5-coder:7b",
+            4_000_000_000,
+            &["completion".into(), "tools".into(), "thinking".into()],
+            false,
+        );
+        assert!(tags.contains(&"Agent/tools".into()));
+        assert!(tags.contains(&"Coding".into()));
+        assert!(tags.contains(&"Reasoning".into()));
+        assert!(tags.contains(&"Small and fast".into()));
+        let embed = model_tags("nomic-embed-text", 200_000_000, &["embedding".into()], false);
+        assert_eq!(embed, vec!["Small and fast".to_string(), "Embedding".to_string()]);
+        let vision = model_tags("llava:7b", 5_000_000_000, &["vision".into(), "completion".into()], false);
+        assert!(vision.contains(&"Sees images".into()));
+    }
+
     use super::*;
 
     #[test]

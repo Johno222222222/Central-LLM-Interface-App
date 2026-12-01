@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use central_llm_core::{
-    batch_warning, build_prompt, missing_class_types, parse_workflow, parse_workflow_with_info,
-    CreateOutput, CreateRun, InputValue, StoredWorkflow,
+    apply_prompt_overrides, batch_warning, class_types_of_prompt, form_from_api_prompt, kind_from_class_types,
+    missing_class_types, missing_model_files, CreateOutput, CreateRun, InputValue, StoredWorkflow,
 };
 use futures_util::StreamExt;
 use serde::Serialize;
@@ -62,7 +62,8 @@ pub async fn comfy_status(state: State<'_, AppState>) -> Result<ComfyStatus, Str
 }
 
 #[tauri::command]
-pub async fn import_workflow(state: State<'_, AppState>, path: String) -> Result<StoredWorkflow, String> {
+pub async fn import_workflow(app: AppHandle, path: String) -> Result<StoredWorkflow, String> {
+    let state = app.state::<AppState>();
     let bytes = std::fs::read(&path).map_err(|_| "Could not read that workflow.".to_string())?;
     let graph: Value = serde_json::from_slice(&bytes).map_err(|_| "That file is not JSON.".to_string())?;
     let settings = state
@@ -71,17 +72,18 @@ pub async fn import_workflow(state: State<'_, AppState>, path: String) -> Result
         .map_err(|_| "The app is busy.")?
         .get_settings()
         .map_err(|error| error.to_string())?;
-    let info = fetch_object_info(&state.client, &comfy_origin(&settings)).await;
-    let parsed = if let Some(info) = &info {
-        parse_workflow_with_info(&graph, info).map_err(|error| error.to_string())?
-    } else {
-        parse_workflow(&graph).map_err(|error| error.to_string())?
-    };
+    let origin = comfy_origin(&settings);
+    let info = fetch_object_info(&state.client, &origin).await;
+    let prompt = crate::comfy_frontend::convert_with_frontend(&app, &origin, &graph).await?;
+    let inputs = form_from_api_prompt(&prompt, info.as_ref());
+    let class_types = class_types_of_prompt(&prompt);
     let missing = info
         .as_ref()
-        .map(|item| missing_class_types(&parsed.class_types, item))
+        .map(|item| missing_class_types(&class_types, item))
         .unwrap_or_default();
-    let missing_files = central_llm_core::missing_model_files(&parsed.inputs);
+    let missing_files = missing_model_files(&inputs);
+    let format = if graph.get("nodes").is_some() { "ui" } else { "api" };
+    let kind = kind_from_class_types(&class_types);
     let id = new_id();
     let dir = state.data_dir.join("workflows");
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
@@ -95,11 +97,31 @@ pub async fn import_workflow(state: State<'_, AppState>, path: String) -> Result
     let workflow = StoredWorkflow {
         id,
         name,
-        format: parsed.format,
-        kind: parsed.kind,
+        format: format.into(),
+        kind,
         tags: Vec::new(),
-        inputs: parsed.inputs,
-        outputs: parsed.outputs,
+        inputs,
+        outputs: class_types
+            .iter()
+            .filter_map(|name| {
+                let lowered = name.to_ascii_lowercase();
+                let kind = if lowered.contains("video") {
+                    "video"
+                } else if lowered.contains("audio") || lowered.contains("music") {
+                    "music"
+                } else if lowered.contains("glb") || lowered.contains("mesh") {
+                    "3d"
+                } else if lowered.contains("saveimage") || lowered.contains("previewimage") {
+                    "image"
+                } else {
+                    return None;
+                };
+                Some(central_llm_core::WorkflowOutput {
+                    node_id: String::new(),
+                    kind: kind.into(),
+                })
+            })
+            .collect(),
         missing_nodes: missing,
         missing_files,
         graph_path: graph_path.display().to_string(),
@@ -141,7 +163,7 @@ pub fn set_workflow_tags(state: State<AppState>, id: String, tags: Vec<String>) 
 }
 
 #[tauri::command]
-pub async fn import_workflow_folder(state: State<'_, AppState>, path: String) -> Result<Vec<StoredWorkflow>, String> {
+pub async fn import_workflow_folder(app: AppHandle, path: String) -> Result<Vec<StoredWorkflow>, String> {
     let mut imported = Vec::new();
     let entries = std::fs::read_dir(&path).map_err(|_| "Could not read that folder.".to_string())?;
     for entry in entries.flatten() {
@@ -150,7 +172,7 @@ pub async fn import_workflow_folder(state: State<'_, AppState>, path: String) ->
         if !is_json {
             continue;
         }
-        match import_workflow(state.clone(), file.display().to_string()).await {
+        match import_workflow(app.clone(), file.display().to_string()).await {
             Ok(workflow) => imported.push(workflow),
             Err(_) => continue,
         }
@@ -245,7 +267,8 @@ pub async fn run_workflow(
         let uploaded = upload_input(&state.client, &origin, Path::new(path)).await?;
         change.value = Value::String(uploaded);
     }
-    let prompt = build_prompt(&graph, Some(&info), &values).map_err(|error| error)?;
+    let mut prompt = crate::comfy_frontend::convert_with_frontend(&app, &origin, &graph).await?;
+    apply_prompt_overrides(&mut prompt, &values);
     let client_id = new_id();
     let run_id = new_id();
     let run = CreateRun {

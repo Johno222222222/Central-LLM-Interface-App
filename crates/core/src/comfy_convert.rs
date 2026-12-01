@@ -644,6 +644,71 @@ fn spec_named(schema: Option<&Value>, name: &str) -> Option<Value> {
     None
 }
 
+pub fn class_types_of_prompt(prompt: &Value) -> Vec<String> {
+    let mut types = prompt
+        .as_object()
+        .map(|nodes| {
+            nodes
+                .values()
+                .filter_map(|node| node.get("class_type").and_then(|item| item.as_str()).map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    types.sort();
+    types.dedup();
+    types
+}
+
+pub fn form_from_api_prompt(prompt: &Value, object_info: Option<&Value>) -> Vec<WorkflowInput> {
+    let mut fields = Vec::new();
+    let Some(nodes) = prompt.as_object() else {
+        return fields;
+    };
+    for (id, node) in nodes {
+        let class_type = node.get("class_type").and_then(|item| item.as_str()).unwrap_or("");
+        let Some(inputs) = node.get("inputs").and_then(|item| item.as_object()) else {
+            continue;
+        };
+        let schema = object_info.and_then(|info| info.get(class_type));
+        for (name, value) in inputs {
+            if is_link(value) {
+                continue;
+            }
+            fields.push(field_from(id, name, value, spec_named(schema, name), false, Vec::new(), true));
+        }
+    }
+    fields.sort_by_key(field_rank);
+    fields
+}
+
+pub fn apply_prompt_overrides(prompt: &mut Value, overrides: &[crate::comfy::InputValue]) {
+    let Some(nodes) = prompt.as_object_mut() else {
+        return;
+    };
+    for change in overrides {
+        let Some(inputs) = nodes
+            .get_mut(&change.node_id)
+            .and_then(|node| node.get_mut("inputs"))
+            .and_then(|item| item.as_object_mut())
+        else {
+            continue;
+        };
+        if inputs.get(&change.name).is_some_and(is_link) {
+            continue;
+        }
+        inputs.insert(change.name.clone(), change.value.clone());
+    }
+}
+
+fn is_link(value: &Value) -> bool {
+    let Some(row) = value.as_array() else {
+        return false;
+    };
+    row.len() == 2
+        && row.first().and_then(|item| item.as_str()).is_some()
+        && row.get(1).is_some_and(|item| item.as_i64().is_some() || item.as_u64().is_some())
+}
+
 pub fn missing_model_files(inputs: &[WorkflowInput]) -> Vec<String> {
     let mut missing = Vec::new();
     for input in inputs {

@@ -405,6 +405,9 @@ pub struct CatalogModel {
     /// File size in bytes when this row is a file on disk or an Ollama tag.
     #[serde(default)]
     pub size_bytes: u64,
+    /// Agent/tools, Sees images, Coding, Reasoning, Small and fast, or Embedding.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -92,6 +92,7 @@ pub fn ollama_models(provider: ProviderId, body: &str) -> Vec<CatalogModel> {
                 context_auto: crate::default_context_limit(provider, name),
                 mmproj_path: None,
                 size_bytes: size,
+                tags: crate::model_tags(name, size, &[], false),
             })
         })
         .collect()

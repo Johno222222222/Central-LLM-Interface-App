@@ -129,6 +129,7 @@ export interface CatalogModel {
   contextAuto?: number;
   mmprojPath?: string | null;
   sizeBytes?: number;
+  tags?: string[];
 }
 
 export type CreateKind = "image" | "video" | "music" | "3d";

@@ -115,6 +115,7 @@ export const api = {
   searchHub,
   hubModel,
   downloadModel,
+  deleteOllamaModel,
 };
 
 async function getSettings(): Promise<AppSettings> {
@@ -427,6 +428,14 @@ async function hubModel(repo: string): Promise<HfRepo> {
     return found;
   }
   return invoke("hub_model", { repo });
+}
+
+async function deleteOllamaModel(name: string): Promise<void> {
+  if (!isTauri()) {
+    preview.models = preview.models.filter((model) => !(model.provider === "ollama" && model.name === name));
+    return;
+  }
+  await invoke("delete_ollama_model", { name });
 }
 
 async function downloadModel(repo: string, file: string): Promise<string> {

@@ -256,7 +256,13 @@ pub async fn list_models(state: State<'_, AppState>) -> Result<Vec<CatalogModel>
     if settings.ollama_enabled {
         let origin = settings.ollama_url.trim().trim_end_matches('/').to_string();
         if let Ok(text) = get_text(&state, &format!("{origin}/api/tags"), "").await {
-            local.extend(central_llm_core::ollama_models(ProviderId::Ollama, &text));
+            let mut ollama = central_llm_core::ollama_models(ProviderId::Ollama, &text);
+            for model in &mut ollama {
+                if let Some(capabilities) = ollama_capabilities(&state, &origin, &model.name).await {
+                    model.tags = central_llm_core::model_tags(&model.name, model.size_bytes, &capabilities, false);
+                }
+            }
+            local.extend(ollama);
         }
     }
     if let Ok(Some(key)) = KeychainStore.get_key(ProviderId::OllamaCloud.slug()) {
@@ -273,6 +279,58 @@ pub async fn list_models(state: State<'_, AppState>) -> Result<Vec<CatalogModel>
     }
     local.extend(hosted);
     Ok(local)
+}
+
+#[tauri::command]
+pub async fn delete_ollama_model(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
+        return Err("Choose an Ollama model to delete.".into());
+    }
+    let settings = guard(&state.store)?
+        .get_settings()
+        .map_err(|error| error.to_string())?;
+    if !settings.ollama_enabled {
+        return Err("Ollama is turned off in Settings.".into());
+    }
+    let origin = settings.ollama_url.trim().trim_end_matches('/');
+    let response = state
+        .client
+        .delete(format!("{origin}/api/delete"))
+        .json(&serde_json::json!({ "model": name }))
+        .send()
+        .await
+        .map_err(|_| "Ollama is not running. Start the Ollama app, then try again.".to_string())?;
+    if response.status().is_success() {
+        return Ok(());
+    }
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    Err(match status.as_u16() {
+        404 => format!("Ollama does not have a model named {name}."),
+        _ => format!("Ollama could not delete {name} (HTTP {status}). {body}"),
+    })
+}
+
+async fn ollama_capabilities(state: &AppState, origin: &str, name: &str) -> Option<Vec<String>> {
+    let response = state
+        .client
+        .post(format!("{origin}/api/show"))
+        .json(&serde_json::json!({ "model": name }))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: Value = response.json().await.ok()?;
+    Some(
+        body.get("capabilities")?
+            .as_array()?
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect(),
+    )
 }
 
 #[tauri::command]

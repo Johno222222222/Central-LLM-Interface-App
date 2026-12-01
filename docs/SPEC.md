@@ -410,7 +410,7 @@ Looking is the screenshot tool from v0.1.1, used on purpose so the model can see
 
 Built-in recipes (Generate, Edit, Animate, and the rest) stay later. This slice is the connection, import, generated controls, a run, and the 3D viewer.
 
-Import skips frontend-only nodes (`MarkdownNote`, `Note`, `PrimitiveNode`, `Reroute`, and groups). A subgraph instance is expanded into the API prompt: inner nodes are named `{instance}:{inner}`, and a value typed on the subgraph is written to every interior input that input feeds, including a socket that is not a widget. Widget values follow `input_order` from the connected ComfyUI, and a seed's `control_after_generate` value is not treated as the next input. Prompts and media inputs are shown first. Model file pickers stay under Advanced. A rejected run shows ComfyUI's `node_errors` in plain English.
+Import skips frontend-only nodes (`MarkdownNote`, `Note`, `PrimitiveNode`, `Reroute`, and groups). Queueing does not convert the workflow itself. A hidden view of the running ComfyUI page calls that page's own `app.graphToPrompt`, the same function the Queue button uses, so PrimitiveNode, Reroute, subgraphs, and V3 widgets are handled by ComfyUI. The form is then built from that API prompt. Prompts and media inputs are shown first. Model file pickers stay under Advanced. A rejected run shows ComfyUI's `node_errors` in plain English.
 
 ### v0.3 Models
 

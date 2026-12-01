@@ -536,6 +536,19 @@ fn output_kind(class_type: &str) -> Option<&'static str> {
     None
 }
 
+pub fn kind_from_class_types(types: &[String]) -> String {
+    let outputs = types
+        .iter()
+        .filter_map(|name| {
+            output_kind(name).map(|kind| WorkflowOutput {
+                node_id: String::new(),
+                kind: kind.into(),
+            })
+        })
+        .collect::<Vec<_>>();
+    choose_kind(&outputs)
+}
+
 fn choose_kind(outputs: &[WorkflowOutput]) -> String {
     const ORDER: &[&str] = &["3d", "video", "music", "image"];
     for kind in ORDER {

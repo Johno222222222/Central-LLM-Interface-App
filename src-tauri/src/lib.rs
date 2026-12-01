@@ -1,5 +1,6 @@
 mod app_tools;
 mod comfy_client;
+mod comfy_frontend;
 mod commands;
 mod keychain;
 mod runtime;
@@ -108,6 +109,7 @@ pub fn run() {
             commands::restart_runtime,
             commands::set_models_dir,
             commands::list_models,
+            commands::delete_ollama_model,
             commands::refresh_hosted_models,
             commands::unload_all_models,
             commands::list_chats,
