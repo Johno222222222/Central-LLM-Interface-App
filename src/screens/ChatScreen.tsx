@@ -4,6 +4,7 @@ import { contextSteps, MessageView } from "../components/MessageView";
 import { ToolsMenu } from "../components/ToolsMenu";
 import { ModelPicker } from "../components/ModelPicker";
 import { SamplingPopover } from "../components/SamplingPopover";
+import { askDelete, deleteAfterYes } from "../lib/confirm";
 import { cycleEffort, effortLabel, estimateTokens, formatContext } from "../lib/chatText";
 import type { Attachment, CatalogModel, Chat, ChatMessage, ChatSummary } from "../types";
 
@@ -145,8 +146,10 @@ export function ChatScreen() {
   }
 
   async function removeChat(id: string) {
-    if (!window.confirm("Delete this chat?")) return;
-    await api.deleteChat(id);
+    const removed = await deleteAfterYes(askDelete("Delete this chat?"), async () => {
+      await api.deleteChat(id);
+    });
+    if (!removed) return;
     const list = chats.filter((item) => item.id !== id);
     setChats(list);
     if (chatId === id) setChat(list[0] ? await api.getChat(list[0].id) : null);
