@@ -1,8 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { api, isTauri, onCreateProgress } from "../api";
 import { MeshView } from "../components/MeshView";
-import { PillSelect } from "../components/PillSelect";
 import { SplatView } from "../components/SplatView";
+import { PillSelect } from "../components/PillSelect";
 import { askConfirm, deleteAfterYes } from "../lib/confirm";
 import { isSourceField, resolveSource, type SourceKind } from "../lib/mediaSource";
 import type { ComfyStatus, CreateKind, CreateOutput, CreateRun, LibraryItem, StoredWorkflow, WorkflowInput } from "../types";
@@ -34,7 +34,9 @@ export function CreateScreen() {
   const [confirmInstall, setConfirmInstall] = useState(false);
   const [libraryKind, setLibraryKind] = useState<"image" | "video" | "audio" | "3d">("image");
   const [library, setLibrary] = useState<LibraryItem[]>([]);
-  const [viewport, setViewport] = useState<CreateOutput | null>(null);
+  const [outputs, setOutputs] = useState<CreateOutput[]>([]);
+  const [shown, setShown] = useState(0);
+  const [livePreview, setLivePreview] = useState("");
   const [inputDir, setInputDir] = useState("");
   const [comfyOrigin, setComfyOrigin] = useState("http://127.0.0.1:8188");
   const [compare, setCompare] = useState(false);
@@ -52,6 +54,8 @@ export function CreateScreen() {
     void onCreateProgress((event) => {
       const max = event.max || 1;
       setProgress(`${event.message} ${event.value}/${max}${event.node ? ` · node ${event.node}` : ""}`);
+      if (event.previewUrl) setLivePreview(event.previewUrl);
+      if (event.status === "done") setLivePreview("");
     }).then((unlisten) => {
       stop = unlisten;
     });
@@ -74,6 +78,9 @@ export function CreateScreen() {
 
   function choose(workflow: StoredWorkflow) {
     setCompare(false);
+    setOutputs([]);
+    setShown(0);
+    setLivePreview("");
     setSelectedId(workflow.id);
     setTags(workflow.tags.join(", "));
     const next: Record<string, string> = {};
@@ -86,7 +93,8 @@ export function CreateScreen() {
     void api.listCreateRuns(workflow.id).then((nextRuns) => {
       setRuns(nextRuns);
       const latest = nextRuns.find((run) => run.status === "done" && run.outputs.length > 0);
-      setViewport(latest?.outputs[0] ?? null);
+      setOutputs(latest?.outputs ?? []);
+      setShown(0);
     });
   }
 
@@ -139,7 +147,9 @@ export function CreateScreen() {
       });
       const result = await api.runWorkflow(selected.id, payload);
       setRuns((list) => [result, ...list]);
-      if (result.outputs[0]) setViewport(result.outputs[0]);
+      setOutputs(result.outputs);
+      setShown(0);
+      setLivePreview("");
       setProgress("Create finished.");
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : String(reason);
@@ -211,6 +221,8 @@ export function CreateScreen() {
   }
 
   const source = sourceMedia(selected, values, inputDir, comfyOrigin);
+  const viewport = outputs[shown] ?? outputs[0] ?? null;
+  const live = busy && livePreview && outputs.length === 0;
 
   return (
     <main className="page create-page">
@@ -243,7 +255,12 @@ export function CreateScreen() {
             </figure>
           ) : null}
           {viewport ? (
-            <SafeMedia path={viewport.path} kind={viewport.kind === "video" ? "video" : "image"} busy={busy} alt={viewport.filename} mesh={viewport.kind === "3d"} filename={viewport.filename} />
+            <SafeMedia path={viewport.path} kind={viewport.kind === "video" ? "video" : viewport.kind === "3d" ? "image" : "image"} busy={busy} alt={viewport.filename} mesh={viewport.kind === "3d"} filename={viewport.filename} />
+          ) : live ? (
+            <div>
+              <p className="hint">Preview (in progress)</p>
+              <SafeMedia path={livePreview} kind={livePreview.includes(".mp4") || livePreview.includes(".webm") ? "video" : "image"} busy alt="Preview" filename={livePreview} />
+            </div>
           ) : busy ? (
             <div className="media-placeholder">{progress}</div>
           ) : (
@@ -262,9 +279,20 @@ export function CreateScreen() {
               </button>
             ) : null}
           </div>
+        ) : live ? (
+          <p className="hint">Preview (in progress)</p>
         ) : (
           <p className="hint">{busy ? progress : "No output yet"}</p>
         )}
+        {outputs.length > 1 ? (
+          <div className="choice-row">
+            {outputs.map((item, index) => (
+              <button key={`${item.path}-${index}`} type="button" className={index === shown ? "choice on" : "choice"} onClick={() => setShown(index)}>
+                {item.filename}
+              </button>
+            ))}
+          </div>
+        ) : null}
       </section>
       <div className="create-layout">
         <section className="card">
@@ -397,7 +425,11 @@ export function CreateScreen() {
           kind={libraryKind}
           items={library}
           onKind={setLibraryKind}
-          onOpen={(item) => setViewport({ filename: item.filename, kind: item.kind, path: item.path })}
+          onOpen={(item) => {
+            setOutputs([{ filename: item.filename, kind: item.kind, path: item.path }]);
+            setShown(0);
+            setLivePreview("");
+          }}
           onDeleted={() => {
             void api.listLibrary(libraryKind).then(setLibrary);
           }}
@@ -641,8 +673,11 @@ function SafeMedia({
   const lower = (filename || path).toLowerCase();
   if (media.error) return <div className="media-placeholder">{media.error}</div>;
   if (!media.url) return <div className="media-placeholder">{busy ? "Working…" : path ? "Loading preview…" : "No source file"}</div>;
-  if (mesh && (lower.endsWith(".glb") || lower.endsWith(".gltf"))) return <MeshView url={media.url} />;
-  if (mesh && (lower.endsWith(".spz") || lower.endsWith(".ply"))) return <SplatView url={media.url} />;
+  if (lower.endsWith(".glb") || lower.endsWith(".gltf")) return <MeshView url={media.url} />;
+  if (lower.endsWith(".spz") || lower.endsWith(".ply") || lower.endsWith(".splat")) return <SplatView url={media.url} />;
+  if (mesh && (lower.endsWith(".obj") || lower.endsWith(".fbx"))) {
+    return <p className="hint">This mesh is saved. Use Reveal in folder, or open the rendered video if this workflow made one.</p>;
+  }
   if (kind === "video" && compact) {
     return <video src={media.url} muted loop autoPlay playsInline />;
   }

@@ -70,6 +70,16 @@ pub struct CreateOutput {
     pub filename: String,
     pub kind: String,
     pub path: String,
+    #[serde(default)]
+    pub subfolder: String,
+    #[serde(default)]
+    pub folder_type: String,
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub class_type: String,
+    #[serde(default)]
+    pub preview: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

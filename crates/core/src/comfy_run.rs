@@ -27,14 +27,220 @@ pub fn history_failed(entry: &Value) -> bool {
         == Some("error")
 }
 
-/// Pull every saved file out of a history entry or an `executed` payload, including
-/// `temp` previews and nested subgraph node ids such as `167:49`.
-pub fn output_files(value: &Value) -> Vec<(String, String, String)> {
-    let mut files = Vec::new();
-    collect_files(value, &mut files);
-    files.sort();
-    files.dedup();
+/// One file ComfyUI reported for a node. `filename` is the basename. A `3d/`
+/// prefix in the original name is moved into `subfolder`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickedOutput {
+    pub node_id: String,
+    pub class_type: String,
+    pub filename: String,
+    pub subfolder: String,
+    pub folder_type: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputPick {
+    /// Finished files, best one first. `type=input` is never included.
+    pub finals: Vec<PickedOutput>,
+    /// A temp preview to show only while the run is still going.
+    pub progress: Option<PickedOutput>,
+}
+
+/// Choose what Create should show from a `/history/{prompt_id}` entry.
+pub fn pick_outputs(entry: &Value) -> OutputPick {
+    let outputs = entry.get("outputs").unwrap_or(entry);
+    let mut found = Vec::new();
+    if let Some(map) = outputs.as_object() {
+        for (node_id, node_out) in map {
+            let class_type = class_type_for(entry, node_id);
+            collect_node_files(node_id, &class_type, node_out, &mut found);
+        }
+    }
+    found.retain(|file| !file.folder_type.eq_ignore_ascii_case("input"));
+    found.sort_by(|a, b| {
+        (a.node_id.as_str(), a.filename.as_str(), a.subfolder.as_str(), a.folder_type.as_str())
+            .cmp(&(b.node_id.as_str(), b.filename.as_str(), b.subfolder.as_str(), b.folder_type.as_str()))
+    });
+    found.dedup();
+    let (mut saved, temps): (Vec<_>, Vec<_>) = found
+        .into_iter()
+        .partition(|file| !file.folder_type.eq_ignore_ascii_case("temp"));
+    if saved.is_empty() {
+        saved = temps.clone();
+    }
+    let finals = order_finals(saved);
+    let progress = temps.into_iter().min_by_key(|file| (node_rank(&file.class_type), kind_rank(&file.kind)));
+    OutputPick { finals, progress }
+}
+
+fn order_finals(mut files: Vec<PickedOutput>) -> Vec<PickedOutput> {
+    if files.is_empty() {
+        return files;
+    }
+    let has_mesh = files.iter().any(|file| file.kind == "3d");
+    files.sort_by_key(|file| {
+        let mesh_first = if has_mesh { u8::from(file.kind != "3d") } else { 0 };
+        (mesh_first, node_rank(&file.class_type), kind_rank(&file.kind), file.filename.clone())
+    });
     files
+}
+
+fn node_rank(class_type: &str) -> u8 {
+    let name = class_type.to_ascii_lowercase();
+    if name.contains("savevideo")
+        || name.contains("vhs_videocombine")
+        || name.contains("videocombine")
+        || name.contains("saveanimated")
+    {
+        0
+    } else if name.contains("saveglb")
+        || name.contains("savegltf")
+        || name.contains("save3d")
+        || name.contains("splat")
+        || (name.contains("save") && (name.contains("mesh") || name.contains("3d")))
+    {
+        1
+    } else if name.contains("saveimage") {
+        2
+    } else if name.contains("saveaudio") || name.contains("savewav") {
+        3
+    } else if name.contains("preview") {
+        4
+    } else {
+        5
+    }
+}
+
+fn kind_rank(kind: &str) -> u8 {
+    match kind {
+        "3d" => 0,
+        "video" => 1,
+        "image" => 2,
+        "audio" => 3,
+        _ => 4,
+    }
+}
+
+fn class_type_for(entry: &Value, node_id: &str) -> String {
+    let prompt = entry.get("prompt").and_then(|item| item.get(2)).or_else(|| entry.get("prompt"));
+    prompt
+        .and_then(|item| item.get(node_id))
+        .and_then(|node| node.get("class_type"))
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn collect_node_files(node_id: &str, class_type: &str, node_out: &Value, out: &mut Vec<PickedOutput>) {
+    let Some(map) = node_out.as_object() else {
+        return;
+    };
+    for (key, value) in map {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    if let Some(file) = file_from_value(node_id, class_type, key, item) {
+                        out.push(file);
+                    }
+                }
+            }
+            Value::String(text) => {
+                if let Some(file) = file_from_text(node_id, class_type, text) {
+                    out.push(file);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn file_from_value(node_id: &str, class_type: &str, key: &str, item: &Value) -> Option<PickedOutput> {
+    if let Some(text) = item.as_str() {
+        return file_from_text(node_id, class_type, text);
+    }
+    let filename = item.get("filename").and_then(|value| value.as_str())?;
+    if filename.is_empty() {
+        return None;
+    }
+    let subfolder = item.get("subfolder").and_then(|value| value.as_str()).unwrap_or("");
+    let folder_type = item
+        .get("type")
+        .and_then(|value| value.as_str())
+        .unwrap_or(if key == "images" && class_type.to_ascii_lowercase().contains("preview") {
+            "temp"
+        } else {
+            "output"
+        });
+    Some(picked(node_id, class_type, filename, subfolder, folder_type))
+}
+
+fn file_from_text(node_id: &str, class_type: &str, text: &str) -> Option<PickedOutput> {
+    let text = text.trim();
+    if !known_extension(text) {
+        return None;
+    }
+    let folder_type = if class_type.to_ascii_lowercase().contains("load") {
+        "input"
+    } else {
+        "output"
+    };
+    Some(picked(node_id, class_type, text, "", folder_type))
+}
+
+fn picked(node_id: &str, class_type: &str, filename: &str, subfolder: &str, folder_type: &str) -> PickedOutput {
+    let (filename, subfolder) = split_subfolder(filename, subfolder);
+    let kind = media_kind(&filename);
+    PickedOutput {
+        node_id: node_id.to_string(),
+        class_type: class_type.to_string(),
+        filename,
+        subfolder,
+        folder_type: folder_type.to_string(),
+        kind: kind.to_string(),
+    }
+}
+
+fn split_subfolder(filename: &str, subfolder: &str) -> (String, String) {
+    let filename = filename.replace('\\', "/");
+    match filename.rsplit_once('/') {
+        Some((dir, name)) if !name.is_empty() => {
+            let subfolder = if subfolder.is_empty() {
+                dir.to_string()
+            } else {
+                format!("{subfolder}/{dir}")
+            };
+            (name.to_string(), subfolder)
+        }
+        _ => (filename, subfolder.to_string()),
+    }
+}
+
+fn known_extension(name: &str) -> bool {
+    media_kind(name) != "other"
+}
+
+pub fn media_kind(name: &str) -> &'static str {
+    let lower = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
+    if lower.ends_with(".glb")
+        || lower.ends_with(".gltf")
+        || lower.ends_with(".obj")
+        || lower.ends_with(".fbx")
+        || lower.ends_with(".ply")
+        || lower.ends_with(".spz")
+        || lower.ends_with(".splat")
+        || lower.ends_with(".stl")
+    {
+        "3d"
+    } else if lower.ends_with(".mp4") || lower.ends_with(".webm") || lower.ends_with(".mov") || lower.ends_with(".mkv") {
+        "video"
+    } else if lower.ends_with(".mp3") || lower.ends_with(".wav") || lower.ends_with(".flac") {
+        "audio"
+    } else if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".webp") || lower.ends_with(".gif") {
+        "image"
+    } else {
+        "other"
+    }
 }
 
 pub fn failure_from_history(entry: &Value) -> RunFailure {
@@ -298,39 +504,6 @@ fn is_oom(exception_type: &str, message: &str) -> bool {
         || blob.contains("allocation on device")
 }
 
-fn collect_files(value: &Value, out: &mut Vec<(String, String, String)>) {
-    match value {
-        Value::Object(map) => {
-            if let Some(filename) = map.get("filename").and_then(|item| item.as_str()) {
-                if !filename.is_empty() {
-                    let subfolder = map
-                        .get("subfolder")
-                        .and_then(|item| item.as_str())
-                        .unwrap_or("");
-                    let folder_type = map
-                        .get("type")
-                        .and_then(|item| item.as_str())
-                        .unwrap_or("output");
-                    out.push((
-                        filename.to_string(),
-                        subfolder.to_string(),
-                        folder_type.to_string(),
-                    ));
-                }
-            }
-            for child in map.values() {
-                collect_files(child, out);
-            }
-        }
-        Value::Array(items) => {
-            for child in items {
-                collect_files(child, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,10 +520,93 @@ mod tests {
             "status": {"status_str": "success", "completed": true}
         });
         assert!(history_finished(&entry));
-        assert_eq!(
-            output_files(&entry),
-            vec![("sam3.mp4".into(), String::new(), "temp".into())]
+        let pick = pick_outputs(&entry);
+        assert_eq!(pick.finals[0].filename, "sam3.mp4");
+        assert_eq!(pick.finals[0].folder_type, "temp");
+    }
+
+    fn prompt(nodes: Value, outputs: Value) -> Value {
+        json!({
+            "prompt": [1, "pid", nodes, {}, []],
+            "outputs": outputs,
+            "status": {"status_str": "success", "completed": true}
+        })
+    }
+
+    #[test]
+    fn pixal3d_keeps_the_3d_subfolder_and_prefers_the_glb() {
+        let entry = prompt(
+            json!({"9": {"class_type": "SaveGLB"}, "3": {"class_type": "PreviewImage"}}),
+            json!({
+                "9": {"3d": [{"filename": "3d/ComfyUI_00003.glb", "subfolder": "", "type": "output"}]},
+                "3": {"images": [{"filename": "ComfyUI_temp_imodel_00001_.png", "subfolder": "", "type": "temp"}]}
+            }),
         );
+        let pick = pick_outputs(&entry);
+        assert_eq!(pick.finals[0].filename, "ComfyUI_00003.glb");
+        assert_eq!(pick.finals[0].subfolder, "3d");
+        assert_eq!(pick.finals[0].folder_type, "output");
+        assert_eq!(pick.finals[0].kind, "3d");
+        assert!(pick.finals.iter().all(|file| file.folder_type != "temp"));
+        let explicit = prompt(
+            json!({"9": {"class_type": "SaveGLB"}}),
+            json!({"9": {"mesh": [{"filename": "ComfyUI_00003.glb", "subfolder": "3d", "type": "output"}]}}),
+        );
+        let pick = pick_outputs(&explicit);
+        assert_eq!(pick.finals[0].subfolder, "3d");
+        assert_eq!(pick.finals[0].filename, "ComfyUI_00003.glb");
+    }
+
+    #[test]
+    fn tripo_splat_is_the_main_file_and_the_turntable_is_kept() {
+        let entry = prompt(
+            json!({"20": {"class_type": "SaveTripoSplat"}, "21": {"class_type": "VHS_VideoCombine"}}),
+            json!({
+                "20": {"3d": [{"filename": "3d_idol_image_to_gaussian_splat_00007_.spz", "subfolder": "", "type": "output"}]},
+                "21": {"gifs": [{"filename": "tripo_turntable_00007_.mp4", "subfolder": "", "type": "output"}]}
+            }),
+        );
+        let pick = pick_outputs(&entry);
+        assert_eq!(pick.finals[0].filename, "3d_idol_image_to_gaussian_splat_00007_.spz");
+        assert_eq!(pick.finals[0].kind, "3d");
+        assert_eq!(pick.finals[1].filename, "tripo_turntable_00007_.mp4");
+        assert_eq!(pick.finals[1].kind, "video");
+    }
+
+    #[test]
+    fn sam3_segment_prefers_the_saved_video_over_the_temp_mask() {
+        let entry = prompt(
+            json!({"12": {"class_type": "PreviewImage"}, "40": {"class_type": "VHS_VideoCombine"}}),
+            json!({
+                "12": {"images": [{"filename": "ComfyUI_temp_mask_00001_.png", "subfolder": "", "type": "temp"}]},
+                "40": {"gifs": [{"filename": "sam3_segment_00001_.mp4", "subfolder": "", "type": "output"}]}
+            }),
+        );
+        let pick = pick_outputs(&entry);
+        assert_eq!(pick.finals.len(), 1);
+        assert_eq!(pick.finals[0].filename, "sam3_segment_00001_.mp4");
+        assert_eq!(pick.progress.unwrap().filename, "ComfyUI_temp_mask_00001_.png");
+    }
+
+    #[test]
+    fn sam3_inpaint_and_capybara_ignore_the_loadvideo_input_preview() {
+        for (source, saved, class_name) in [
+            ("snowboarder.mp4", "sam3_inpaint_00001_.mp4", "VHS_VideoCombine"),
+            ("horse_running.mp4", "capybara_edit_00001_.mp4", "SaveVideo"),
+        ] {
+            let entry = prompt(
+                json!({"5": {"class_type": "VHS_LoadVideo"}, "8": {"class_type": class_name}}),
+                json!({
+                    "5": {"gifs": [{"filename": source, "subfolder": "", "type": "input"}], "videos": [source]},
+                    "8": {"gifs": [{"filename": saved, "subfolder": "", "type": "output"}]}
+                }),
+            );
+            let pick = pick_outputs(&entry);
+            assert_eq!(pick.finals.len(), 1, "{source}");
+            assert_eq!(pick.finals[0].filename, saved);
+            assert_eq!(pick.finals[0].folder_type, "output");
+            assert!(pick.finals.iter().all(|file| file.filename != source));
+        }
     }
 
     #[test]

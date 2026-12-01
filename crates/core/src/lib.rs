@@ -49,8 +49,8 @@ pub use comfy_models::{
 pub use code_edit::{apply_hunks, unified_diff, workspace_file, DiffHunk, DiffLine};
 pub use comfy_run::{
     failure_from_history, folders_from_argv, folders_from_system_stats, friendly_execution_error,
-    history_failed, history_finished, output_files, speech_sentences, view_ref_from_source, view_url,
-    ComfyFolders, RunFailure, ViewRef,
+    history_failed, history_finished, media_kind, pick_outputs, speech_sentences, view_ref_from_source,
+    view_url, ComfyFolders, OutputPick, PickedOutput, RunFailure, ViewRef,
 };
 pub use db::{new_message, now_stamp, Store};
 pub use gguf::{gguf_file_is_truncated, gguf_is_truncated, read_gguf_meta, GgufMeta};
