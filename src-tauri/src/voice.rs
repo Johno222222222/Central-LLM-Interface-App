@@ -388,7 +388,7 @@ async fn ensure_cuda_audiocpp(app: &AppHandle, state: &AppState) -> Result<PathB
                 dir.display()
             ),
         ]);
-        let child = spawn_hidden(command).map_err(|error| error.to_string())?;
+        let mut child = spawn_hidden(command).map_err(|error| error.to_string())?;
         let status = tokio::task::spawn_blocking(move || child.wait())
             .await
             .map_err(|error| error.to_string())?
