@@ -13,6 +13,7 @@ mod providers;
 mod reply;
 mod secrets;
 mod sse;
+mod studio;
 mod tokens;
 mod tools;
 mod types;
@@ -43,6 +44,10 @@ pub use providers::{
 };
 pub use secrets::{require_account, require_hosted, MemorySecretStore, SecretStore};
 pub use sse::{parse_sse_block, SseBuffer, StreamPiece};
+pub use studio::{
+    download_destination, fit_for_12gb, hf_resolve_url, media_dir, ollama_model_count, ollama_models,
+    parse_hf_repos, prefer_quant, scan_weight_dir, HfFile, HfRepo, WeightFile,
+};
 pub use tokens::{estimate_thread_tokens, estimate_tokens, format_context, title_from_message};
 pub use tools::{
     anthropic_tools, brave_search_url, builtin_tools, enabled_builtin, encode_mcp_message,

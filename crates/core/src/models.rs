@@ -41,6 +41,9 @@ pub fn family_for_model_id(provider: ProviderId, model_id: &str) -> String {
     let bare = id.rsplit('/').next().unwrap_or(&id);
     match provider {
         ProviderId::Local => family_from_filename(model_id),
+        ProviderId::Ollama | ProviderId::OllamaCloud => {
+            family_from_filename(model_id.split(':').next().unwrap_or(model_id))
+        }
         ProviderId::Openrouter => match id.split('/').next() {
             Some("openai") => "OpenAI".into(),
             Some("anthropic") => "Anthropic".into(),
@@ -95,7 +98,8 @@ fn title_word(value: &str) -> String {
 pub fn default_context_limit(provider: ProviderId, model_id: &str) -> u32 {
     let id = model_id.to_lowercase();
     match provider {
-        ProviderId::Local => 8_192,
+        ProviderId::Local | ProviderId::Ollama => 8_192,
+        ProviderId::OllamaCloud => 128_000,
         ProviderId::Anthropic => 200_000,
         ProviderId::Gemini => {
             if id.contains("flash") {
@@ -112,6 +116,7 @@ pub fn default_context_limit(provider: ProviderId, model_id: &str) -> u32 {
 
 pub fn hosted_catalog() -> Vec<CatalogModel> {
     const SEEDS: &[(ProviderId, &str, &str, u32)] = &[
+        (ProviderId::OllamaCloud, "GLM", "glm-5.3-flash", 128_000),
         (ProviderId::Openai, "GPT-4.1", "gpt-4.1", 128_000),
         (ProviderId::Openai, "GPT-4.1", "gpt-4.1-mini", 128_000),
         (ProviderId::Openai, "GPT-4o", "gpt-4o", 128_000),
@@ -171,6 +176,7 @@ pub fn hosted_catalog() -> Vec<CatalogModel> {
             context_max: *context,
             context_auto: *context,
             mmproj_path: None,
+            size_bytes: 0,
         })
         .collect()
 }
@@ -242,6 +248,7 @@ fn walk_gguf(dir: &Path, label: &str, depth: u32, models: &mut Vec<CatalogModel>
                 .unwrap_or(8_192),
             context_auto: 0,
             mmproj_path: None,
+            size_bytes: entry.metadata().map(|meta| meta.len()).unwrap_or(0),
         });
     }
 }
@@ -439,6 +446,7 @@ pub fn catalog_from_ids(provider: ProviderId, ids: &[String]) -> Vec<CatalogMode
             context_max: default_context_limit(provider, id),
             context_auto: default_context_limit(provider, id),
             mmproj_path: None,
+            size_bytes: 0,
             id: id.clone(),
         })
         .collect()

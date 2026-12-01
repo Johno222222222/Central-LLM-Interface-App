@@ -55,6 +55,8 @@ export interface ModelGroup {
 
 const PROVIDER_ORDER: ProviderId[] = [
   "local",
+  "ollama",
+  "ollama-cloud",
   "openai",
   "anthropic",
   "gemini",
@@ -85,6 +87,10 @@ export function providerLabel(provider: ProviderId): string {
   switch (provider) {
     case "local":
       return "Local";
+    case "ollama":
+      return "Ollama";
+    case "ollama-cloud":
+      return "Ollama Cloud";
     case "openai":
       return "OpenAI";
     case "anthropic":

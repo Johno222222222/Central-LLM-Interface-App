@@ -120,6 +120,31 @@ impl Store {
             "thinking_finished_at",
             "thinking_finished_at TEXT NOT NULL DEFAULT ''",
         )?;
+        self.ensure_column(
+            "settings",
+            "ollama_url",
+            "ollama_url TEXT NOT NULL DEFAULT 'http://127.0.0.1:11434'",
+        )?;
+        self.ensure_column(
+            "settings",
+            "ollama_enabled",
+            "ollama_enabled INTEGER NOT NULL DEFAULT 1",
+        )?;
+        self.ensure_column(
+            "settings",
+            "image_models_dir",
+            "image_models_dir TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "settings",
+            "video_models_dir",
+            "video_models_dir TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "settings",
+            "lora_models_dir",
+            "lora_models_dir TEXT NOT NULL DEFAULT ''",
+        )?;
         self.conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS model_prefs (
@@ -163,23 +188,33 @@ impl Store {
         if count == 0 {
             self.save_settings(defaults)?;
         }
+        self.conn.execute(
+            "UPDATE settings SET comfy_path = ?1 WHERE comfy_path = ?2",
+            rusqlite::params![crate::COMFY_DEFAULT_PATH, crate::COMFY_PREVIOUS_PATH],
+        )?;
         Ok(())
     }
 
     pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
         self.conn.query_row(
-            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json FROM settings WHERE id = 1",
+            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir FROM settings WHERE id = 1",
             [],
             |row| {
                 let appearance: String = row.get(6)?;
                 let extra: String = row.get(9)?;
                 let folders: String = row.get(10)?;
                 let mcp: String = row.get(11)?;
+                let enabled: i64 = row.get(13)?;
                 Ok(AppSettings {
                     llama_server_url: row.get(0)?,
                     comfy_host: row.get(1)?,
                     comfy_port: row.get(2)?,
                     comfy_path: row.get(3)?,
+                    image_models_dir: row.get(14)?,
+                    video_models_dir: row.get(15)?,
+                    lora_models_dir: row.get(16)?,
+                    ollama_url: row.get(12)?,
+                    ollama_enabled: enabled != 0,
                     models_dir: row.get(4)?,
                     output_dir: row.get(5)?,
                     appearance: parse_appearance(&appearance),
@@ -195,8 +230,8 @@ impl Store {
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
         self.conn.execute(
-            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                 llama_server_url = excluded.llama_server_url,
                 comfy_host = excluded.comfy_host,
@@ -209,7 +244,12 @@ impl Store {
                 gpu_layers = excluded.gpu_layers,
                 extra_model_dirs = excluded.extra_model_dirs,
                 approved_folders = excluded.approved_folders,
-                mcp_servers_json = excluded.mcp_servers_json",
+                mcp_servers_json = excluded.mcp_servers_json,
+                ollama_url = excluded.ollama_url,
+                ollama_enabled = excluded.ollama_enabled,
+                image_models_dir = excluded.image_models_dir,
+                video_models_dir = excluded.video_models_dir,
+                lora_models_dir = excluded.lora_models_dir",
             params![
                 settings.llama_server_url,
                 settings.comfy_host,
@@ -223,6 +263,11 @@ impl Store {
                 serde_json::to_string(&settings.extra_model_dirs).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(&settings.approved_folders).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(&settings.mcp_servers).unwrap_or_else(|_| "[]".into()),
+                settings.ollama_url,
+                if settings.ollama_enabled { 1 } else { 0 },
+                settings.image_models_dir,
+                settings.video_models_dir,
+                settings.lora_models_dir,
             ],
         )?;
         Ok(())

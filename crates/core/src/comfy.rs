@@ -105,7 +105,7 @@ pub fn missing_class_types(class_types: &[String], object_info: &Value) -> Vec<S
     }
     let mut missing = class_types
         .iter()
-        .filter(|name| !map.contains_key(name.as_str()))
+        .filter(|name| !is_ui_only(name) && !is_uuid(name) && !map.contains_key(name.as_str()))
         .cloned()
         .collect::<Vec<_>>();
     missing.sort();
@@ -195,6 +195,9 @@ fn parse_api(graph: &Value) -> Result<ParsedWorkflow, String> {
         let Some(class_type) = node.get("class_type").and_then(|item| item.as_str()) else {
             continue;
         };
+        if is_ui_only(class_type) || is_uuid(class_type) {
+            continue;
+        }
         class_types.push(class_type.to_string());
         if let Some(kind) = output_kind(class_type) {
             outputs.push(WorkflowOutput {
@@ -225,9 +228,31 @@ fn parse_api(graph: &Value) -> Result<ParsedWorkflow, String> {
 }
 
 fn parse_ui(graph: &Value, object_info: Option<&Value>) -> Result<ParsedWorkflow, String> {
-    let prompt = ui_to_api(graph, object_info)?;
-    let mut parsed = parse_api(&prompt)?;
+    let class_types = graph
+        .get("nodes")
+        .and_then(|item| item.as_array())
+        .map(|nodes| visible_class_types(nodes, graph))
+        .unwrap_or_default();
+    let prompt = ui_to_api(graph, object_info);
+    let mut parsed = match prompt {
+        Ok(prompt) => parse_api(&prompt)?,
+        Err(error) => {
+            if class_types.is_empty() {
+                return Err(error);
+            }
+            ParsedWorkflow {
+                format: "ui".into(),
+                kind: "image".into(),
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                class_types: Vec::new(),
+            }
+        }
+    };
     parsed.format = "ui".into();
+    if !class_types.is_empty() {
+        parsed.class_types = class_types;
+    }
     Ok(parsed)
 }
 
@@ -250,6 +275,9 @@ fn ui_to_api(graph: &Value, object_info: Option<&Value>) -> Result<Value, String
         let Some(class_type) = node.get("type").and_then(|item| item.as_str()) else {
             continue;
         };
+        if is_ui_only(class_type) || is_uuid(class_type) || subgraph_nodes(graph, class_type).is_some() {
+            continue;
+        }
         let widgets = node
             .get("widgets_values")
             .and_then(|item| item.as_array())
@@ -289,23 +317,15 @@ fn collect_ui_inputs(
             if !is_widget_spec(&spec) {
                 continue;
             }
-            let Some(value) = widgets.get(cursor).cloned() else {
-                continue;
-            };
-            cursor += 1;
-            if name == "seed" {
-                if let Some(mode) = widgets.get(cursor).and_then(|item| item.as_str()) {
-                    if is_seed_mode(mode) {
-                        cursor += 1;
-                    }
-                }
+            if let Some(value) = next_widget(widgets, &mut cursor, &name) {
+                inputs.insert(name, value);
             }
-            inputs.insert(name, value);
         }
         return Value::Object(inputs);
     }
     if let Some(node_inputs) = node_inputs {
         let mut cursor = 0usize;
+        let mut consumed = false;
         for slot in node_inputs {
             let Some(name) = slot.get("name").and_then(|item| item.as_str()) else {
                 continue;
@@ -317,34 +337,21 @@ fn collect_ui_inputs(
             if slot.get("widget").is_none() && slot.get("link").is_some() {
                 continue;
             }
-            let Some(value) = widgets.get(cursor).cloned() else {
-                continue;
-            };
-            cursor += 1;
-            if is_seed_mode_value(&value) {
-                continue;
+            if let Some(value) = next_widget(widgets, &mut cursor, name) {
+                consumed = true;
+                inputs.insert(name.to_string(), value);
             }
-            inputs.insert(name.to_string(), value);
         }
-        if cursor > 0 || widgets.is_empty() {
+        if consumed || widgets.is_empty() {
             return Value::Object(inputs);
         }
     }
     if let Some(names) = fallback_widget_names(class_type) {
         let mut cursor = 0usize;
         for name in names {
-            let Some(value) = widgets.get(cursor).cloned() else {
-                break;
-            };
-            cursor += 1;
-            if *name == "seed" {
-                if let Some(mode) = widgets.get(cursor).and_then(|item| item.as_str()) {
-                    if is_seed_mode(mode) {
-                        cursor += 1;
-                    }
-                }
+            if let Some(value) = next_widget(widgets, &mut cursor, name) {
+                inputs.insert((*name).to_string(), value);
             }
-            inputs.insert((*name).to_string(), value);
         }
     }
     Value::Object(inputs)
@@ -516,6 +523,77 @@ fn choose_kind(outputs: &[WorkflowOutput]) -> String {
     "image".into()
 }
 
+fn next_widget(widgets: &[Value], cursor: &mut usize, name: &str) -> Option<Value> {
+    while widgets.get(*cursor).is_some_and(is_seed_mode_value) && name != "seed" {
+        *cursor += 1;
+    }
+    let value = widgets.get(*cursor).cloned()?;
+    *cursor += 1;
+    if name == "control_after_generate" {
+        return None;
+    }
+    if name == "seed" {
+        if let Some(mode) = widgets.get(*cursor).and_then(|item| item.as_str()) {
+            if is_seed_mode(mode) {
+                *cursor += 1;
+            }
+        }
+    }
+    Some(value)
+}
+
+fn visible_class_types(nodes: &[Value], graph: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    push_class_types(nodes, graph, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn push_class_types(nodes: &[Value], graph: &Value, out: &mut Vec<String>) {
+    for node in nodes {
+        let Some(class_type) = node.get("type").and_then(|item| item.as_str()) else {
+            continue;
+        };
+        if is_ui_only(class_type) {
+            continue;
+        }
+        if let Some(inner) = subgraph_nodes(graph, class_type) {
+            push_class_types(inner, graph, out);
+            continue;
+        }
+        if is_uuid(class_type) {
+            continue;
+        }
+        out.push(class_type.to_string());
+    }
+}
+
+fn subgraph_nodes<'a>(graph: &'a Value, id: &str) -> Option<&'a Vec<Value>> {
+    graph
+        .pointer("/definitions/subgraphs")
+        .and_then(|item| item.as_array())
+        .and_then(|items| items.iter().find(|item| item.get("id").and_then(|value| value.as_str()) == Some(id)))
+        .and_then(|item| item.get("nodes"))
+        .and_then(|item| item.as_array())
+}
+
+fn is_ui_only(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "markdownnote" | "note" | "primitivenode" | "primitive" | "group" | "reroute"
+    ) || name.contains("reroute")
+}
+
+fn is_uuid(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('-').collect();
+    parts.len() == 5
+        && [parts[0].len(), parts[1].len(), parts[2].len(), parts[3].len(), parts[4].len()]
+            == [8, 4, 4, 4, 12]
+        && value.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-')
+}
+
 fn is_seed_mode(value: &str) -> bool {
     matches!(value, "fixed" | "randomize" | "increment" | "decrement")
 }
@@ -606,5 +684,63 @@ mod tests {
         assert_eq!(missing_class_types(&parsed.class_types, &info), vec!["Pixal3D".to_string()]);
         let warning = batch_warning(&parsed.inputs, &[]).unwrap();
         assert!(warning.contains("12 GB"));
+    }
+
+    #[test]
+    fn qwen_image_workflow_skips_notes_and_maps_widgets_in_object_info_order() {
+        let graph = json!({
+            "definitions": {
+                "subgraphs": [{
+                    "id": "c291ceec-1111-4222-8333-444444444444",
+                    "nodes": [
+                        {"id": 1, "type": "MarkdownNote"},
+                        {"id": 2, "type": "MissingQwenNode"}
+                    ]
+                }]
+            },
+            "nodes": [
+                {"id": 1, "type": "MarkdownNote", "widgets_values": ["hello"]},
+                {"id": 2, "type": "Note"},
+                {"id": 3, "type": "PrimitiveNode"},
+                {"id": 4, "type": "Reroute"},
+                {"id": 5, "type": "c291ceec-1111-4222-8333-444444444444"},
+                {
+                    "id": 6,
+                    "type": "CLIPLoader",
+                    "widgets_values": [
+                        447606998181262u64,
+                        "randomize",
+                        "qwen3vl_8b_int8_convrot.safetensors",
+                        "qwen_image_2.1_vae_bf16.safetensors"
+                    ]
+                }
+            ],
+            "links": []
+        });
+        let info = json!({
+            "CLIPLoader": {
+                "input": {
+                    "required": {
+                        "seed": ["INT", {"default": 0}],
+                        "clip_name": [["qwen3vl_8b_int8_convrot.safetensors"]],
+                        "vae_name": [["qwen_image_2.1_vae_bf16.safetensors"]],
+                        "device": [["cpu", "gpu"]]
+                    }
+                }
+            }
+        });
+        let parsed = parse_workflow_with_info(&graph, &info).unwrap();
+        assert_eq!(
+            missing_class_types(&parsed.class_types, &info),
+            vec!["MissingQwenNode".to_string()]
+        );
+        assert!(!parsed.class_types.iter().any(|name| name == "MarkdownNote" || is_uuid(name)));
+        let seed = parsed.inputs.iter().find(|item| item.name == "seed").unwrap();
+        assert_eq!(seed.default_value, json!(447606998181262u64));
+        let clip = parsed.inputs.iter().find(|item| item.name == "clip_name").unwrap();
+        assert_eq!(clip.default_value, json!("qwen3vl_8b_int8_convrot.safetensors"));
+        let vae = parsed.inputs.iter().find(|item| item.name == "vae_name").unwrap();
+        assert_eq!(vae.default_value, json!("qwen_image_2.1_vae_bf16.safetensors"));
+        assert!(parsed.inputs.iter().all(|item| item.name != "device" || item.default_value != json!("qwen_image_2.1_vae_bf16.safetensors")));
     }
 }

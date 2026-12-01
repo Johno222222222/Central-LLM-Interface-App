@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
+use futures_util::StreamExt;
 use std::collections::HashMap;
 
 use central_llm_core::{
@@ -141,11 +142,7 @@ pub async fn test_provider_connection(
     } else {
         String::new()
     };
-    let origin = if provider == ProviderId::Local {
-        local_origin(&state)?
-    } else {
-        default_origin(provider).to_string()
-    };
+    let origin = provider_origin(&state, provider)?;
     test_provider(&state.client, provider, &origin, &key)
         .await
         .map_err(|error| error.to_string())
@@ -256,6 +253,24 @@ pub async fn list_models(state: State<'_, AppState>) -> Result<Vec<CatalogModel>
             .has_key(model.provider.slug())
             .unwrap_or(false);
     }
+    if settings.ollama_enabled {
+        let origin = settings.ollama_url.trim().trim_end_matches('/').to_string();
+        if let Ok(text) = get_text(&state, &format!("{origin}/api/tags"), "").await {
+            local.extend(central_llm_core::ollama_models(ProviderId::Ollama, &text));
+        }
+    }
+    if let Ok(Some(key)) = KeychainStore.get_key(ProviderId::OllamaCloud.slug()) {
+        if let Ok(text) = get_text(&state, "https://ollama.com/api/tags", &key).await {
+            let mut cloud = central_llm_core::ollama_models(ProviderId::OllamaCloud, &text);
+            if !cloud.is_empty() {
+                hosted.retain(|model| model.provider != ProviderId::OllamaCloud);
+                for model in &mut cloud {
+                    model.key_saved = true;
+                }
+                hosted.extend(cloud);
+            }
+        }
+    }
     local.extend(hosted);
     Ok(local)
 }
@@ -285,6 +300,13 @@ pub async fn refresh_hosted_models(
     let body = response.text().await.unwrap_or_default();
     if !status.is_success() {
         return Err(friendly_http_error(provider, status.as_u16(), &redact(&key, &body)));
+    }
+    if provider == ProviderId::OllamaCloud {
+        let mut models = central_llm_core::ollama_models(provider, &body);
+        for model in &mut models {
+            model.key_saved = true;
+        }
+        return Ok(models);
     }
     let ids = parse_model_ids(provider, &body).map_err(|error| error.to_string())?;
     let mut models = catalog_from_ids(provider, &ids);
@@ -458,11 +480,7 @@ pub async fn send_message(
     let settings = guard(&state.store)?
         .get_settings()
         .map_err(|error| error.to_string())?;
-    let origin = if chat.provider == ProviderId::Local {
-        local_origin(&state)?
-    } else {
-        default_origin(chat.provider).to_string()
-    };
+    let origin = provider_origin(&state, chat.provider)?;
     let key = if chat.provider.needs_key() {
         KeychainStore
             .get_key(chat.provider.slug())
@@ -994,6 +1012,134 @@ fn status_from(state: &AppState) -> Result<RuntimeStatus, String> {
     })
 }
 
+fn provider_origin(state: &AppState, provider: ProviderId) -> Result<String, String> {
+    match provider {
+        ProviderId::Local => local_origin(state),
+        ProviderId::Ollama => {
+            let settings = guard(&state.store)?
+                .get_settings()
+                .map_err(|error| error.to_string())?;
+            if !settings.ollama_enabled {
+                return Err("Ollama is turned off in Settings.".into());
+            }
+            let url = settings.ollama_url.trim().trim_end_matches('/');
+            if url.is_empty() {
+                Ok(central_llm_core::OLLAMA_DEFAULT_URL.to_string())
+            } else {
+                Ok(url.to_string())
+            }
+        }
+        other => Ok(default_origin(other).to_string()),
+    }
+}
+
+async fn get_text(state: &AppState, url: &str, api_key: &str) -> Result<String, String> {
+    let mut request = state.client.get(url);
+    if !api_key.is_empty() {
+        request = request.header("authorization", format!("Bearer {api_key}"));
+    }
+    let response = request.send().await.map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(response.status().to_string());
+    }
+    response.text().await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn list_weight_files(state: State<'_, AppState>) -> Result<Vec<central_llm_core::WeightFile>, String> {
+    let settings = guard(&state.store)?
+        .get_settings()
+        .map_err(|error| error.to_string())?;
+    let mut files = Vec::new();
+    for (kind, folder, configured) in [
+        ("image", "checkpoints", settings.image_models_dir.as_str()),
+        ("video", "video", settings.video_models_dir.as_str()),
+        ("lora", "loras", settings.lora_models_dir.as_str()),
+    ] {
+        let dir = central_llm_core::media_dir(&settings.comfy_path, configured, folder);
+        if dir.is_empty() {
+            continue;
+        }
+        files.extend(central_llm_core::scan_weight_dir(kind, Path::new(&dir)));
+    }
+    Ok(files)
+}
+
+#[tauri::command]
+pub async fn search_hub(state: State<'_, AppState>, query: String) -> Result<Vec<central_llm_core::HfRepo>, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("Type a model name to search.".into());
+    }
+    let url = format!(
+        "https://huggingface.co/api/models?search={}&filter=gguf&limit=12&sort=downloads&direction=-1",
+        urlencoding(&query)
+    );
+    let text = get_text(&state, &url, "").await?;
+    Ok(central_llm_core::parse_hf_repos(&text))
+}
+
+#[tauri::command]
+pub async fn hub_model(state: State<'_, AppState>, repo: String) -> Result<central_llm_core::HfRepo, String> {
+    let repo = repo.trim().trim_matches('/');
+    if !repo.contains('/') || repo.contains("..") {
+        return Err("Choose a Hugging Face model.".into());
+    }
+    let url = format!("https://huggingface.co/api/models/{}", repo.split('/').map(urlencoding).collect::<Vec<_>>().join("/"));
+    let text = get_text(&state, &url, "").await?;
+    central_llm_core::parse_hf_repos(&text)
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Hugging Face did not return that model.".to_string())
+}
+
+#[tauri::command]
+pub async fn download_model(
+    state: State<'_, AppState>,
+    repo: String,
+    file: String,
+) -> Result<String, String> {
+    let settings = guard(&state.store)?
+        .get_settings()
+        .map_err(|error| error.to_string())?;
+    let dest = central_llm_core::download_destination(Path::new(&settings.models_dir), &file)?;
+    let url = central_llm_core::hf_resolve_url(&repo, &file)?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let response = state
+        .client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|error| format!("Could not download that file. {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Hugging Face returned HTTP {} for that file.",
+            response.status()
+        ));
+    }
+    let mut stream = response.bytes_stream();
+    let mut file = std::fs::File::create(&dest).map_err(|error| error.to_string())?;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| format!("The download stopped. {error}"))?;
+        std::io::Write::write_all(&mut file, &chunk).map_err(|error| error.to_string())?;
+    }
+    Ok(dest.display().to_string())
+}
+
+fn urlencoding(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn local_origin(state: &AppState) -> Result<String, String> {
     let settings = guard(&state.store)?
         .get_settings()
@@ -1199,11 +1345,7 @@ fn spawn_reply(app: AppHandle, state: &AppState, chat_id: &str) -> Result<SendSt
         &chat.model_id,
         chat_has_images(&chat),
     )?;
-    let origin = if chat.provider == ProviderId::Local {
-        local_origin(state)?
-    } else {
-        default_origin(chat.provider).to_string()
-    };
+    let origin = provider_origin(state, chat.provider)?;
     let key = if chat.provider.needs_key() {
         KeychainStore
             .get_key(chat.provider.slug())

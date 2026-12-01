@@ -186,6 +186,11 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
           <ComfyCard settings={settings} onChange={setSettings} onNotice={setNotice} />
         </section>
 
+        <section className="card" data-setting="ollama">
+          <h2>Ollama</h2>
+          <OllamaCard settings={settings} onChange={setSettings} onNotice={setNotice} />
+        </section>
+
         <section className="card" data-setting="modelsDir">
           <h2>Models folder</h2>
           <p>{settings.modelsDir}</p>
@@ -294,7 +299,10 @@ function ComfyCard({
         Install path
         <input value={settings.comfyPath} onChange={(event) => onChange({ ...settings, comfyPath: event.target.value })} />
       </label>
-      <p className="hint">Default is C:\Users\borna\ComfyUI\Installs\ComfyUI\ComfyUI. Usual port is 8188.</p>
+      <p className="hint">
+        Default is C:\Users\borna\AppData\Local\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI. Usual port is 8188.
+        Image, video, and LoRA folders on the Models tab use this install when they are left blank.
+      </p>
       <div className="button-row">
         <button type="button" className="primary" onClick={() => void save().catch((reason: unknown) => onNotice(String(reason)))}>
           Check connection
@@ -303,6 +311,66 @@ function ComfyCard({
           Browse
         </button>
       </div>
+    </>
+  );
+}
+
+function OllamaCard({
+  settings,
+  onChange,
+  onNotice,
+}: {
+  settings: AppSettings;
+  onChange: (settings: AppSettings) => void;
+  onNotice: (text: string) => void;
+}) {
+  const [result, setResult] = useState<string | null>(null);
+  async function save(next: AppSettings) {
+    const saved = await api.saveSettings(next);
+    onChange(saved);
+  }
+  async function test() {
+    try {
+      const message = await api.testProvider("ollama");
+      setResult(message);
+      onNotice(message);
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : "Ollama is not running. Start the Ollama app, then try again.";
+      setResult(message);
+      onNotice(message);
+    }
+  }
+  return (
+    <>
+      <p className="hint">
+        Local Ollama needs no key. The default address is http://127.0.0.1:11434. Cloud models can also
+        appear here when you are signed in to the Ollama app, under names that end in :cloud.
+      </p>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={settings.ollamaEnabled}
+          onChange={(event) => void save({ ...settings, ollamaEnabled: event.target.checked })}
+        />
+        Use local Ollama
+      </label>
+      <label className="field">
+        Base URL
+        <input
+          value={settings.ollamaUrl}
+          onChange={(event) => onChange({ ...settings, ollamaUrl: event.target.value })}
+          onBlur={() => void save(settings)}
+        />
+      </label>
+      <button type="button" className="secondary" onClick={() => void test()}>
+        Test connection
+      </button>
+      {result ? <p className="hint">{result}</p> : null}
+      <p className="hint">
+        Ollama Cloud uses https://ollama.com. Paste that key in the Ollama Cloud row below. It is stored in
+        Windows Credential Manager as OLLAMA_API_KEY and is never written into a file. A direct cloud model
+        such as glm-5.3-flash is separate from a :cloud tag on the local app.
+      </p>
     </>
   );
 }

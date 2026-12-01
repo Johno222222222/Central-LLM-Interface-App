@@ -22,6 +22,8 @@ import {
   type SendStarted,
   type StoredWorkflow,
   type ToolStep,
+  type HfRepo,
+  type WeightFile,
 } from "./types";
 
 export function isTauri(): boolean {
@@ -107,6 +109,10 @@ export const api = {
   runWorkflow,
   installNodePack,
   revealInFolder,
+  listWeightFiles,
+  searchHub,
+  hubModel,
+  downloadModel,
 };
 
 async function getSettings(): Promise<AppSettings> {
@@ -150,8 +156,15 @@ async function clearProviderKey(provider: ProviderId): Promise<void> {
 
 async function testProvider(provider: ProviderId, draft?: string): Promise<string> {
   if (!isTauri()) {
+    if (provider === "ollama") {
+      if (!preview.settings.ollamaEnabled) throw new Error("Ollama is turned off in Settings.");
+      return "Ollama is not running. Start the Ollama app, then try again.";
+    }
     const key = draft?.trim() || preview.keys.get(provider) || "";
     if (!key) throw new Error(`Add a ${provider} key in Settings first.`);
+    if (provider === "ollama-cloud" && key.includes("credit")) {
+      throw new Error("Ollama Cloud needs credits before this can run. Add credits on ollama.com, or use a local model.");
+    }
     if (key.includes("bad") || key.length < 8) {
       throw new Error("That key was rejected. Check it and try again.");
     }
@@ -359,6 +372,70 @@ async function installNodePack(gitUrl: string): Promise<string> {
 async function revealInFolder(path: string): Promise<void> {
   if (!isTauri()) return;
   await invoke("reveal_in_folder", { path });
+}
+
+async function listWeightFiles(): Promise<WeightFile[]> {
+  if (!isTauri()) {
+    return [
+      {
+        kind: "image",
+        name: "qwen_image_2.1_bf16.safetensors",
+        path: "C:\\Users\\borna\\AppData\\Local\\Comfy-Desktop\\ComfyUI-Installs\\ComfyUI\\ComfyUI\\models\\checkpoints\\qwen_image_2.1_bf16.safetensors",
+        sizeBytes: 6_400_000_000,
+      },
+    ];
+  }
+  return invoke("list_weight_files");
+}
+
+async function searchHub(query: string): Promise<HfRepo[]> {
+  if (!isTauri()) {
+    if (!query.trim()) throw new Error("Type a model name to search.");
+    return [
+      {
+        id: "Qwen/Qwen2.5-7B-Instruct-GGUF",
+        downloads: 1_000_000,
+        pipeline: "text-generation",
+        categories: ["Small and fast"],
+        files: [
+          { name: "qwen2.5-7b-instruct-q4_k_m.gguf", sizeBytes: 4_700_000_000, quant: "Q4_K_M", vision: false },
+          { name: "qwen2.5-7b-instruct-iq2_xxs.gguf", sizeBytes: 2_400_000_000, quant: "IQ2_XXS", vision: false },
+        ],
+        defaultFile: "qwen2.5-7b-instruct-q4_k_m.gguf",
+      },
+    ];
+  }
+  return invoke("search_hub", { query });
+}
+
+async function hubModel(repo: string): Promise<HfRepo> {
+  if (!isTauri()) {
+    const found = (await searchHub(repo))[0];
+    if (!found) throw new Error("Hugging Face did not return that model.");
+    return found;
+  }
+  return invoke("hub_model", { repo });
+}
+
+async function downloadModel(repo: string, file: string): Promise<string> {
+  if (!isTauri()) {
+    const name = file.split("/").pop() || file;
+    preview.models.unshift({
+      id: name,
+      name,
+      provider: "local",
+      family: "Qwen",
+      contextLimit: 32768,
+      installed: true,
+      path: `${preview.settings.modelsDir}\\${name}`,
+      loaded: false,
+      keySaved: true,
+      sourceLabel: "App folder",
+      sizeBytes: 4_700_000_000,
+    });
+    return `${preview.settings.modelsDir}\\${name}`;
+  }
+  return invoke("download_model", { repo, file });
 }
 
 export async function onCreateProgress(handler: (event: CreateProgress) => void): Promise<() => void> {
@@ -672,7 +749,12 @@ const preview = {
     llamaServerUrl: "",
     comfyHost: "127.0.0.1",
     comfyPort: 8188,
-    comfyPath: "C:\\Users\\borna\\ComfyUI\\Installs\\ComfyUI\\ComfyUI",
+    comfyPath: "C:\\Users\\borna\\AppData\\Local\\Comfy-Desktop\\ComfyUI-Installs\\ComfyUI\\ComfyUI",
+    imageModelsDir: "",
+    videoModelsDir: "",
+    loraModelsDir: "",
+    ollamaUrl: "http://127.0.0.1:11434",
+    ollamaEnabled: true,
     modelsDir: "C:\\Users\\Johno\\AppData\\Roaming\\app.central-llm-interface\\models",
     outputDir: "C:\\Users\\Johno\\AppData\\Roaming\\app.central-llm-interface\\outputs",
     appearance: "dark",
@@ -692,6 +774,7 @@ const preview = {
       "The bundled llama-server was not found. The Windows installer includes it. You can also paste a server URL below.",
   } as RuntimeStatus,
   providers: [
+    { provider: "ollama-cloud", saved: false },
     { provider: "openai", saved: false },
     { provider: "anthropic", saved: false },
     { provider: "gemini", saved: false },
@@ -713,6 +796,21 @@ const preview = {
       path: "C:\\Users\\Johno\\AppData\\Roaming\\app.central-llm-interface\\models\\Qwen2.5-7B-Instruct-Q4_K_M.gguf",
       loaded: false,
       keySaved: true,
+      sizeBytes: 4_700_000_000,
+      sourceLabel: "App folder",
+    },
+    {
+      id: "qwen2.5:7b",
+      name: "qwen2.5:7b",
+      provider: "ollama",
+      family: "Qwen",
+      contextLimit: 8192,
+      installed: true,
+      path: null,
+      loaded: false,
+      keySaved: true,
+      sourceLabel: "Ollama",
+      sizeBytes: 4_700_000_000,
     },
     {
       id: "Llama-3.1-8B-Instruct-Q4_K_M.gguf",

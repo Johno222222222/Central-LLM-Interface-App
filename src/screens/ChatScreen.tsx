@@ -349,7 +349,6 @@ export function ChatScreen() {
                 />
               </label>
             ) : null}
-            <span className="spacer" />
             <button
               type="button"
               className={chat?.settings.think ? "chip on" : "chip"}
@@ -381,6 +380,9 @@ export function ChatScreen() {
             </button>
             <button type="button" className="chip" disabled title="Coming later">
               Voice
+            </button>
+            <button type="button" className="chip" disabled={!chat} onClick={() => setSampling((value) => !value)}>
+              Sampling
             </button>
           </div>
           {pending.length > 0 ? (
@@ -432,9 +434,6 @@ export function ChatScreen() {
                 }
               }}
             />
-            <button type="button" className="chip" disabled={!chat} onClick={() => setSampling((value) => !value)}>
-              Sampling
-            </button>
             {streamingId ? (
               <button type="button" className="send" onClick={() => chat && void api.stopGeneration(chat.id)}>
                 Stop

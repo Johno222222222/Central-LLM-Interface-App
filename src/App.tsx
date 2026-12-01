@@ -3,6 +3,7 @@ import { api, onAppNavigate, onSettingsChanged } from "./api";
 import { applyTheme } from "./theme";
 import { ChatScreen } from "./screens/ChatScreen";
 import { CreateScreen } from "./screens/CreateScreen";
+import { ModelsScreen } from "./screens/ModelsScreen";
 import { PlaceholderScreen } from "./screens/PlaceholderScreen";
 import { SettingsScreen } from "./screens/SettingsScreen";
 import { NAV, type ScreenId } from "./types";
@@ -61,13 +62,7 @@ export function App() {
             body="Benchmark stays in the menu so the layout does not move. The suite itself comes later."
           />
         ) : null}
-        {screen === "models" ? (
-          <PlaceholderScreen
-            kicker="Later"
-            title="Models"
-            body="The model browser comes later. GGUF files you put in the models folder already appear in the chat picker."
-          />
-        ) : null}
+        {screen === "models" ? <ModelsScreen /> : null}
         {screen === "settings" ? <SettingsScreen focus={focus} /> : null}
       </div>
     </div>

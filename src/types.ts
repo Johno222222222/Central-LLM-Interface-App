@@ -1,5 +1,7 @@
 export type ProviderId =
   | "local"
+  | "ollama"
+  | "ollama-cloud"
   | "openai"
   | "anthropic"
   | "gemini"
@@ -58,6 +60,11 @@ export interface AppSettings {
   comfyHost: string;
   comfyPort: number;
   comfyPath: string;
+  imageModelsDir: string;
+  videoModelsDir: string;
+  loraModelsDir: string;
+  ollamaUrl: string;
+  ollamaEnabled: boolean;
   modelsDir: string;
   outputDir: string;
   appearance: Appearance;
@@ -121,6 +128,7 @@ export interface CatalogModel {
   contextMax?: number;
   contextAuto?: number;
   mmprojPath?: string | null;
+  sizeBytes?: number;
 }
 
 export type CreateKind = "image" | "video" | "music" | "3d";
@@ -228,7 +236,31 @@ export interface SendStarted {
   title: string;
 }
 
+export interface WeightFile {
+  kind: "image" | "video" | "lora" | string;
+  name: string;
+  path: string;
+  sizeBytes: number;
+}
+
+export interface HfFile {
+  name: string;
+  sizeBytes: number;
+  quant: string;
+  vision: boolean;
+}
+
+export interface HfRepo {
+  id: string;
+  downloads: number;
+  pipeline: string;
+  categories: string[];
+  files: HfFile[];
+  defaultFile: string;
+}
+
 export const PROVIDERS: { id: ProviderId; label: string; hint: string }[] = [
+  { id: "ollama-cloud", label: "Ollama Cloud", hint: "ollama.com · key stays in Windows Credential Manager" },
   { id: "openai", label: "OpenAI", hint: "api.openai.com" },
   { id: "anthropic", label: "Anthropic", hint: "api.anthropic.com" },
   { id: "gemini", label: "Gemini", hint: "Google AI Studio" },

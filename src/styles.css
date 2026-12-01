@@ -418,6 +418,15 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   color: var(--accent);
 }
 
+.composer-row .send { margin-left: auto; }
+
+.model-list { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.model-list li { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: baseline; }
+.model-list .fit { color: var(--accent); }
+.linkish { background: none; border: 0; padding: 0; color: inherit; text-align: left; }
+.download-box { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+.check { display: flex; gap: 8px; align-items: center; }
+
 .composer-row textarea {
   flex: 1;
   resize: none;

@@ -1,12 +1,19 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub const COMFY_DEFAULT_PATH: &str = r"C:\Users\borna\ComfyUI\Installs\ComfyUI\ComfyUI";
+pub const COMFY_DEFAULT_PATH: &str =
+    r"C:\Users\borna\AppData\Local\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI";
+/// Path saved by v0.2 before ComfyUI Desktop moved. Migrated when it is still the stored value.
+pub const COMFY_PREVIOUS_PATH: &str = r"C:\Users\borna\ComfyUI\Installs\ComfyUI\ComfyUI";
+pub const OLLAMA_DEFAULT_URL: &str = "http://127.0.0.1:11434";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderId {
     Local,
+    Ollama,
+    #[serde(rename = "ollama-cloud")]
+    OllamaCloud,
     Openai,
     Anthropic,
     Gemini,
@@ -18,6 +25,8 @@ impl ProviderId {
     pub fn slug(self) -> &'static str {
         match self {
             Self::Local => "local",
+            Self::Ollama => "ollama",
+            Self::OllamaCloud => "ollama-cloud",
             Self::Openai => "openai",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
@@ -29,6 +38,8 @@ impl ProviderId {
     pub fn label(self) -> &'static str {
         match self {
             Self::Local => "Local",
+            Self::Ollama => "Ollama",
+            Self::OllamaCloud => "Ollama Cloud",
             Self::Openai => "OpenAI",
             Self::Anthropic => "Anthropic",
             Self::Gemini => "Gemini",
@@ -40,6 +51,8 @@ impl ProviderId {
     pub fn from_slug(slug: &str) -> Option<Self> {
         match slug {
             "local" => Some(Self::Local),
+            "ollama" => Some(Self::Ollama),
+            "ollama-cloud" => Some(Self::OllamaCloud),
             "openai" => Some(Self::Openai),
             "anthropic" => Some(Self::Anthropic),
             "gemini" => Some(Self::Gemini),
@@ -50,11 +63,12 @@ impl ProviderId {
     }
 
     pub fn needs_key(self) -> bool {
-        !matches!(self, Self::Local)
+        !matches!(self, Self::Local | Self::Ollama)
     }
 
     pub fn all_hosted() -> &'static [ProviderId] {
         &[
+            Self::OllamaCloud,
             Self::Openai,
             Self::Anthropic,
             Self::Gemini,
@@ -215,6 +229,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ollama_url() -> String {
+    OLLAMA_DEFAULT_URL.to_string()
+}
+
 impl Default for ChatSettings {
     fn default() -> Self {
         Self {
@@ -242,6 +260,19 @@ pub struct AppSettings {
     pub comfy_host: String,
     pub comfy_port: u32,
     pub comfy_path: String,
+    /// Empty uses `{comfy_path}/models/checkpoints`.
+    #[serde(default)]
+    pub image_models_dir: String,
+    /// Empty uses `{comfy_path}/models/video`.
+    #[serde(default)]
+    pub video_models_dir: String,
+    /// Empty uses `{comfy_path}/models/loras`.
+    #[serde(default)]
+    pub lora_models_dir: String,
+    #[serde(default = "default_ollama_url")]
+    pub ollama_url: String,
+    #[serde(default = "default_true")]
+    pub ollama_enabled: bool,
     pub models_dir: String,
     pub output_dir: String,
     pub appearance: Appearance,
@@ -264,6 +295,11 @@ impl AppSettings {
             comfy_host: "127.0.0.1".into(),
             comfy_port: 8188,
             comfy_path: COMFY_DEFAULT_PATH.into(),
+            image_models_dir: String::new(),
+            video_models_dir: String::new(),
+            lora_models_dir: String::new(),
+            ollama_url: OLLAMA_DEFAULT_URL.into(),
+            ollama_enabled: true,
             models_dir: models_dir.into(),
             output_dir: output_dir.into(),
             appearance: Appearance::Dark,
@@ -366,6 +402,9 @@ pub struct CatalogModel {
     /// Matching vision projector, when one was found beside the model.
     #[serde(default)]
     pub mmproj_path: Option<String>,
+    /// File size in bytes when this row is a file on disk or an Ollama tag.
+    #[serde(default)]
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
