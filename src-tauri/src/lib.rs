@@ -158,6 +158,8 @@ pub fn run() {
             commands::test_web_search,
             commands::list_weight_files,
             commands::search_hub,
+            commands::preview_file,
+            commands::open_in_editor,
             commands::hub_model,
             commands::download_model,
             bench::start_benchmark,

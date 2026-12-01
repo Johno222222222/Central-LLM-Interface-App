@@ -876,7 +876,7 @@ async fn run_stream(
             "Code mode is on, but no workspace folder is chosen yet.".to_string()
         } else {
             format!(
-                "Code mode workspace: {folder}. Use code_list, code_read, and code_search with paths relative to that folder. code_edit proposes a diff and does not write until the user accepts it. shell runs in that folder only after the user approves the command."
+                "Code mode workspace: {folder}. Use code_list, code_read, and code_search with paths relative to that folder. Only call code_edit when the user asked you to create or change a file. Ask first if they did not. code_edit proposes a diff in that workspace and does not write until the user accepts it. Never write under Temp or AppData. shell runs in the workspace folder only after the user approves the command."
             )
         };
         request
@@ -1503,25 +1503,117 @@ fn weight_kind(folder: &str) -> String {
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewBytes {
+    pub mime: String,
+    pub base64: String,
+}
+
+#[tauri::command]
+pub fn preview_file(path: String) -> Result<PreviewBytes, String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("Choose a file to preview.".into());
+    }
+    let file = std::path::Path::new(path);
+    let meta = std::fs::metadata(file).map_err(|_| "That file could not be read.".to_string())?;
+    if meta.len() > 24 * 1024 * 1024 {
+        return Err("That file is too large to preview here.".into());
+    }
+    let bytes = std::fs::read(file).map_err(|_| "That file could not be read.".to_string())?;
+    let mime = match file
+        .extension()
+        .and_then(|item| item.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        _ => "application/octet-stream",
+    };
+    Ok(PreviewBytes {
+        mime: mime.into(),
+        base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
+    })
+}
+
+#[tauri::command]
+pub fn open_in_editor(path: String) -> Result<(), String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("Choose a file first.".into());
+    }
+    let mut command = std::process::Command::new("cmd");
+    command.args(["/C", "code", "--", path]);
+    crate::runtime::spawn_hidden(command).map_err(|_| {
+        "VS Code did not open. Install the `code` command, or open the file from its folder.".to_string()
+    })?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn search_hub(
     state: State<'_, AppState>,
     query: String,
+    categories: Option<Vec<String>>,
+    limit: Option<u32>,
 ) -> Result<Vec<central_llm_core::HfRepo>, String> {
-    let query = query.trim();
-    let search = if query.is_empty() {
-        "gguf".to_string()
-    } else {
-        query.to_string()
-    };
-    let url = format!(
-        "https://huggingface.co/api/models?search={}&filter=gguf&limit=12&sort=downloads&direction=-1",
-        urlencoding(&search)
-    );
-    let text = get_text(&state, &url, "")
-        .await
-        .map_err(|error| format!("Hugging Face search failed. {error}"))?;
-    let mut repos = central_llm_core::parse_hf_repos(&text);
+    let query = query.trim().to_string();
+    let page = limit.unwrap_or(50).clamp(1, 100);
+    let mut terms = Vec::new();
+    for category in categories.unwrap_or_default() {
+        for term in central_llm_core::chip_search_terms(&category) {
+            let combined = if query.is_empty() {
+                term
+            } else {
+                format!("{query} {term}")
+            };
+            if !terms.iter().any(|item: &String| item.eq_ignore_ascii_case(&combined)) {
+                terms.push(combined);
+            }
+        }
+    }
+    if terms.is_empty() {
+        terms.push(if query.is_empty() { "gguf".into() } else { query });
+    }
+    let urls: Vec<String> = terms
+        .into_iter()
+        .map(|term| {
+            format!(
+                "https://huggingface.co/api/models?search={}&filter=gguf&limit={page}&sort=downloads&direction=-1",
+                urlencoding(&term)
+            )
+        })
+        .collect();
+    let pages = futures_util::future::join_all(urls.iter().map(|url| get_text(&state, url, ""))).await;
+    let mut repos = Vec::new();
+    let mut any_ok = false;
+    let mut last_error = String::new();
+    for page in pages {
+        match page {
+            Ok(text) => {
+                any_ok = true;
+                for repo in central_llm_core::parse_hf_repos(&text) {
+                    if !repos.iter().any(|item: &central_llm_core::HfRepo| item.id == repo.id) {
+                        repos.push(repo);
+                    }
+                }
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    if !any_ok {
+        return Err(format!("Hugging Face search failed. {last_error}"));
+    }
+    repos.sort_by(|left, right| right.downloads.cmp(&left.downloads));
+    let mut repos = repos;
     for repo in repos.iter_mut().take(8) {
         if repo.files.iter().any(|file| file.size_bytes > 0) {
             continue;

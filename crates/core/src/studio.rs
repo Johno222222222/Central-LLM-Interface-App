@@ -156,6 +156,26 @@ fn walk_weights(kind: &str, dir: &Path, depth: u32, files: &mut Vec<WeightFile>)
     }
 }
 
+/// Extra Hugging Face queries for a Models filter chip. The chip's own words are included
+/// so a chip never searches less than typing that label.
+pub fn chip_search_terms(category: &str) -> Vec<String> {
+    let mut terms = vec![category.to_string()];
+    let extra: &[&str] = match category {
+        "Agent/tools" => &["tool", "agent", "function-calling", "instruct"],
+        "Sees images" => &["vl", "vision", "llava", "image-text-to-text"],
+        "Coding" => &["coder", "code", "coding"],
+        "Reasoning" => &["reasoning", "thinking", "r1"],
+        "Small and fast" => &["1B", "3B", "4B"],
+        _ => &[],
+    };
+    for term in extra {
+        if !terms.iter().any(|item| item.eq_ignore_ascii_case(term)) {
+            terms.push((*term).to_string());
+        }
+    }
+    terms
+}
+
 pub fn parse_hf_repos(body: &str) -> Vec<HfRepo> {
     let Ok(value) = serde_json::from_str::<Value>(body) else {
         return Vec::new();
@@ -313,6 +333,17 @@ fn path_encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_coding_chip_searches_at_least_as_much_as_the_word_coding() {
+        let terms = chip_search_terms("Coding");
+        assert!(terms.iter().any(|term| term.eq_ignore_ascii_case("coding")));
+        assert!(terms.iter().any(|term| term == "coder"));
+        assert!(terms.len() > 1);
+        let images = chip_search_terms("Sees images");
+        assert!(images.iter().any(|term| term == "Sees images"));
+        assert!(images.iter().any(|term| term == "llava"));
+    }
 
     #[test]
     fn ollama_tags_keep_family_and_empty_list_is_zero() {

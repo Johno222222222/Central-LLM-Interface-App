@@ -185,7 +185,7 @@ pub fn code_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "code_edit".into(),
             title: "Propose edit".into(),
-            description: "Propose a full new version of a workspace file. Does not write. The user accepts or rejects the diff.".into(),
+            description: "Propose a full new version of a file inside the Code workspace. Call this only when the user asked for a code change. Path is relative to that folder, never Temp. Does not write until the user accepts the diff.".into(),
             parameters: object_schema(
                 json!({
                     "path": {"type": "string", "description": "Relative file path"},

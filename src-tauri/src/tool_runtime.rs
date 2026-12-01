@@ -268,6 +268,10 @@ fn shell(command: &str, cwd: Option<&std::path::Path>) -> String {
     if command.trim().is_empty() {
         return "There was no command to run.".into();
     }
+    let lower = command.to_ascii_lowercase();
+    if lower.contains("\\temp\\") || lower.contains("/temp/") || lower.contains("%temp%") {
+        return "Do not write files in Temp. Use code_edit with a path relative to the workspace, and only when the user asked for a code change.".into();
+    }
     let mut process = if cfg!(windows) {
         let mut cmd = Command::new("cmd");
         cmd.args(["/C", command]);

@@ -56,6 +56,7 @@ export function ModelsScreen() {
   const [pendingDelete, setPendingDelete] = useState<CatalogModel | null>(null);
   const [cache, setCache] = useState<HfCacheView | null>(null);
   const [board, setBoard] = useState<BenchBoard>({ winners: [], summaries: [] });
+  const [hubLimit, setHubLimit] = useState(50);
 
   async function reload() {
     try {
@@ -97,10 +98,11 @@ export function ModelsScreen() {
     setBusy(true);
     setNotice("");
     try {
-      const found = await api.searchHub(`${query} ${categories.join(" ")}`.trim());
+      const found = await api.searchHub(query, categories, 50);
       setRepos(found);
+      setHubLimit(50);
       setSelected(null);
-      if (found.length === 0) setNotice("No GGUF models matched that search.");
+      setNotice(found.length === 0 ? "No GGUF models matched that search." : `${found.length} models, sorted by downloads.`);
     } catch (reason) {
       setNotice(reason instanceof Error ? reason.message : "Hugging Face search failed. Earlier results are still listed.");
     } finally {
@@ -199,9 +201,25 @@ export function ModelsScreen() {
   const chosenFile: HfFile | undefined = selected?.files.find((item) => item.name === file);
   const visionFile = selected?.files.find((item) => item.vision);
 
+  async function loadMore() {
+    const next = hubLimit + 50;
+    setBusy(true);
+    try {
+      const found = await api.searchHub(query, categories, next);
+      setRepos(found);
+      setHubLimit(next);
+      setNotice(`${found.length} models, sorted by downloads.`);
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : "Hugging Face search failed. Earlier results are still listed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <main className="page models-page">
       <h1>Models</h1>
+      <div className="models-split">
       <section className="card">
         <h2>Hugging Face / local GGUF</h2>
         <p className="hint">
@@ -223,21 +241,19 @@ export function ModelsScreen() {
               .filter((model) => !model.tags?.includes("Paired projector"))
               .map((model) => (
               <li key={model.id}>
-                <strong>
+                <strong className="model-name">
                   {model.name}
-                  {board.winners.some((winner) => winner.provider === model.provider && winner.modelId === model.id) ? (
-                    <span className="chip">Recommended</span>
-                  ) : null}
+                  {board.winners.some((winner) => winner.provider === model.provider && winner.modelId === model.id) ? " · Recommended" : ""}
                 </strong>
-                <TagList tags={model.tags} />
-                <span>{formatBytes(model.sizeBytes ?? 0)}</span>
-                {fitLabel(model.sizeBytes ?? 0) ? <span className="fit">{fitLabel(model.sizeBytes ?? 0)}</span> : null}
-                {model.mmprojPath ? (
-                  <span className="hint">Vision add-on: {fileName(model.mmprojPath)}</span>
-                ) : null}
-                <button type="button" className="secondary" onClick={() => setPendingDelete(model)}>
-                  Delete
-                </button>
+                <div className="model-meta">
+                  <TagList tags={model.tags} />
+                  <span className="tag-bubble">{formatBytes(model.sizeBytes ?? 0)}</span>
+                  {fitLabel(model.sizeBytes ?? 0) ? <span className="tag-bubble">{fitLabel(model.sizeBytes ?? 0)}</span> : <span className="tag-bubble">Runs on your PC</span>}
+                  {model.mmprojPath ? <span className="tag-bubble">Vision add-on</span> : null}
+                  <button type="button" className="secondary row-btn" onClick={() => setPendingDelete(model)}>
+                    Delete
+                  </button>
+                </div>
                 {model.tags?.includes("Incomplete file") ? (
                   <button
                     type="button"
@@ -368,12 +384,16 @@ export function ModelsScreen() {
         </label>
         <ul className="model-list">
           {visible.map((repo) => (
-            <li key={repo.id}>
+            <li key={repo.id} className="hf-result">
               <button type="button" className="linkish" onClick={() => void openRepo(repo)}>
-                <strong>{repo.id}</strong>
+                <strong className="hf-name">{repo.id}</strong>
               </button>
-              <span>{repo.categories.join(" · ") || repo.pipeline || "GGUF"}</span>
-              <span>{repo.defaultFile ? fitLabel(repo.files.find((item) => item.name === repo.defaultFile)?.sizeBytes ?? 0) : ""}</span>
+              <div className="model-meta">
+                {(repo.categories.length > 0 ? repo.categories : [repo.pipeline || "GGUF"]).map((tag) => (
+                  <span key={tag} className="tag-bubble">{tag}</span>
+                ))}
+                <span className="tag-bubble">{repo.defaultFile ? fitLabel(repo.files.find((item) => item.name === repo.defaultFile)?.sizeBytes ?? 0) || "GGUF" : "GGUF"}</span>
+              </div>
             </li>
           ))}
         </ul>
@@ -402,8 +422,14 @@ export function ModelsScreen() {
             </button>
           </div>
         ) : null}
+        {visible.length > 0 ? (
+          <button type="button" className="secondary" disabled={busy} onClick={() => void loadMore()}>
+            Load more
+          </button>
+        ) : null}
         {notice ? <p className="hint">{notice}</p> : null}
       </section>
+      </div>
     </main>
   );
 }
@@ -423,19 +449,14 @@ function summarizeWeights(files: WeightFile[]) {
 function TagList({ tags }: { tags?: string[] }) {
   if (!tags || tags.length === 0) return null;
   return (
-    <span className="chip-row">
+    <>
       {tags.map((tag) => (
-        <span key={tag} className="chip">
+        <span key={tag} className="tag-bubble">
           {tag}
         </span>
       ))}
-    </span>
+    </>
   );
-}
-
-function fileName(path: string): string {
-  const parts = path.split(/[/\\]/);
-  return parts[parts.length - 1] || path;
 }
 
 function DeleteConfirm({

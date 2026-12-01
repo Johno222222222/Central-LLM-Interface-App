@@ -125,6 +125,12 @@ pub fn read_workspace_file(root: &Path, relative: &str) -> String {
     };
     match fs::read(&path) {
         Ok(bytes) => {
+            if bytes.len() > 1_500_000 {
+                return "This file is too large to show here. Open it in VS Code.".into();
+            }
+            if bytes.iter().take(8_000).any(|byte| *byte == 0) {
+                return "This file is binary. It is not shown as text.".into();
+            }
             let text = String::from_utf8_lossy(&bytes);
             let mut text = text.chars().take(12_000).collect::<String>();
             if bytes.len() > text.len() {

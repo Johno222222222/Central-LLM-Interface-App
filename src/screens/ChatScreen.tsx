@@ -4,6 +4,7 @@ import { contextSteps, MessageView } from "../components/MessageView";
 import { ToolsMenu } from "../components/ToolsMenu";
 import { CodePanel } from "../components/CodePanel";
 import { ModelPicker } from "../components/ModelPicker";
+import { PillSelect } from "../components/PillSelect";
 import { SamplingPopover } from "../components/SamplingPopover";
 import { askDelete, deleteAfterYes } from "../lib/confirm";
 import { assistantErrorText, chatPickerModels, cycleEffort, effortLabel, estimateTokens, formatContext } from "../lib/chatText";
@@ -514,6 +515,9 @@ export function ChatScreen() {
             revision={chat.messages.length}
             onWorkspace={(path) => void saveSettings({ ...chat.settings, workspace: path })}
             onError={setError}
+            onAttach={(path, excerpt) =>
+              setDraft((current) => `${current}${current ? "\n\n" : ""}Look at ${path}:\n${excerpt}`)
+            }
           />
         ) : null}
         </div>
@@ -601,33 +605,26 @@ export function ChatScreen() {
               ) : null}
               {listening ? "Listening" : "Mic"}
             </button>
-            <label className="chip">
-              {appSettings?.ttsVoice.includes("chatterbox") ? "Chatterbox" : "Piper"}
-              <select
-                aria-label="Spoken voice"
-                value={appSettings?.ttsVoice || "en_US-lessac-medium"}
-                disabled={!appSettings}
-                onChange={(event) => {
-                  if (!appSettings) return;
-                  void api.saveSettings({ ...appSettings, ttsVoice: event.target.value }).then((saved) => {
-                    setAppSettings(saved);
-                  });
-                }}
-              >
-                {(voices.length > 0
-                  ? voices
-                  : [
-                      { id: "en_US-lessac-medium", label: "Piper · Lessac (US English)", available: true, note: "" },
-                      { id: "chatterbox-q8_0.gguf", label: "Chatterbox", available: true, note: "" },
-                    ]
-                ).map((voice) => (
-                  <option key={voice.id} value={voice.id} disabled={!voice.available}>
-                    {voice.label}
-                    {voice.available ? "" : " — not installed"}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <PillSelect
+              label="Spoken voice"
+              value={appSettings?.ttsVoice || "en_US-lessac-medium"}
+              disabled={!appSettings}
+              options={(voices.length > 0
+                ? voices
+                : [
+                    { id: "en_US-lessac-medium", label: "Piper · Lessac (US English)", available: true, note: "" },
+                    { id: "chatterbox-q8_0.gguf", label: "Chatterbox", available: true, note: "" },
+                  ]
+              ).map((voice) => ({
+                id: voice.id,
+                label: voice.available ? voice.label : `${voice.label} — not installed`,
+                disabled: !voice.available,
+              }))}
+              onChange={(id) => {
+                if (!appSettings) return;
+                void api.saveSettings({ ...appSettings, ttsVoice: id }).then((saved) => setAppSettings(saved));
+              }}
+            />
             <button
               type="button"
               className={appSettings?.speakReplies ? "chip on" : "chip"}

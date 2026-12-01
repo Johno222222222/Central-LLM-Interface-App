@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { DiffEditor, Editor } from "@monaco-editor/react";
 import { api, isTauri } from "../api";
 import type { Chat, CodeProposal } from "../types";
 
@@ -10,18 +9,19 @@ export function CodePanel({
   revision,
   onWorkspace,
   onError,
+  onAttach,
 }: {
   chat: Chat;
   revision: number;
   onWorkspace: (path: string) => void;
   onError: (message: string) => void;
+  onAttach: (path: string, excerpt: string) => void;
 }) {
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [treeNote, setTreeNote] = useState("");
   const [file, setFile] = useState("");
   const [text, setText] = useState("");
   const [edits, setEdits] = useState<CodeProposal[]>([]);
-  const [picked, setPicked] = useState<Record<string, number[]>>({});
 
   useEffect(() => {
     if (!chat.settings.workspace) {
@@ -31,21 +31,27 @@ export function CodePanel({
       return;
     }
     let cancel = false;
-    setTreeNote("Loading…");
+    setTreeNote("");
+    const slow = window.setTimeout(() => {
+      if (!cancel) setTreeNote("The folder list is taking too long. Open a smaller folder, or try again.");
+    }, 8000);
     void api
       .listCodeTree(chat.id, "")
       .then((entries) => {
         if (cancel) return;
+        window.clearTimeout(slow);
         setTree(entries.map((entry) => ({ ...entry })));
         setTreeNote("");
       })
       .catch((reason: unknown) => {
-        if (!cancel) onError(messageOf(reason));
-        if (!cancel) setTreeNote("");
+        if (cancel) return;
+        window.clearTimeout(slow);
+        setTreeNote(messageOf(reason));
       });
     void api.listCodeEdits(chat.id).then(setEdits).catch((reason: unknown) => onError(messageOf(reason)));
     return () => {
       cancel = true;
+      window.clearTimeout(slow);
     };
   }, [chat.id, chat.settings.workspace, revision, onError]);
 
@@ -97,7 +103,7 @@ export function CodePanel({
   }
 
   async function resolve(edit: CodeProposal, accept: boolean) {
-    const hunks = accept ? picked[edit.id] ?? edit.hunks.map((_, index) => index) : [];
+    const hunks = accept ? edit.hunks.map((_, index) => index) : [];
     try {
       await api.resolveCodeEdit(chat.id, edit.id, accept, hunks);
       setEdits(await api.listCodeEdits(chat.id));
@@ -133,59 +139,58 @@ export function CodePanel({
           ))}
         </ul>
         <div className="code-editor">
-          {active ? (
-            <>
-              <p className="hint">Proposed change to {active.path}</p>
-              <DiffEditor
-                height="280px"
-                theme="vs-dark"
-                original={active.original}
-                modified={active.proposed}
-                options={{ readOnly: true, renderSideBySide: false, minimap: { enabled: false } }}
-              />
-              <ul className="hunk-list">
-                {active.hunks.map((hunk, index) => {
-                  const selected = (picked[active.id] ?? active.hunks.map((_, item) => item)).includes(index);
-                  return (
-                    <li key={`${active.id}-${index}`}>
-                      <label className="check">
-                        <input
-                          type="checkbox"
-                          checked={selected}
-                          onChange={() => {
-                            const current = picked[active.id] ?? active.hunks.map((_, item) => item);
-                            const next = selected ? current.filter((item) => item !== index) : [...current, index];
-                            setPicked((value) => ({ ...value, [active.id]: next }));
-                          }}
-                        />
-                        Hunk {index + 1}
-                      </label>
-                      <pre className="code-block">{hunk.lines.map((line) => `${line.kind === "add" ? "+" : line.kind === "remove" ? "-" : " "}${line.text}`).join("\n")}</pre>
-                    </li>
-                  );
-                })}
-              </ul>
-              <div className="choice-row">
-                <button type="button" className="primary" onClick={() => void resolve(active, true)}>
-                  Accept
-                </button>
-                <button type="button" className="secondary" onClick={() => void resolve(active, false)}>
-                  Reject
-                </button>
-              </div>
-            </>
-          ) : (
-            <Editor
-              height="360px"
-              theme="vs-dark"
-              path={file || "untitled"}
-              value={text}
-              options={{ readOnly: true, minimap: { enabled: false } }}
+          {file ? (
+            <FileView
+              path={file}
+              text={text}
+              proposal={active && active.path === file ? active : null}
+              onOpenIde={() => void api.openInEditor(file).catch((reason: unknown) => onError(messageOf(reason)))}
+              onAttach={() => onAttach(file, text.slice(0, 1500))}
+              onAccept={active && active.path === file ? () => void resolve(active, true) : undefined}
+              onReject={active && active.path === file ? () => void resolve(active, false) : undefined}
             />
+          ) : (
+            <p className="muted">Click a file to read it.</p>
           )}
         </div>
       </div>
     </aside>
+  );
+}
+
+function FileView({
+  path,
+  text,
+  proposal,
+  onOpenIde,
+  onAttach,
+  onAccept,
+  onReject,
+}: {
+  path: string;
+  text: string;
+  proposal: CodeProposal | null;
+  onOpenIde: () => void;
+  onAttach: () => void;
+  onAccept?: () => void;
+  onReject?: () => void;
+}) {
+  const image = /\.(png|jpe?g|gif|webp)$/i.test(path);
+  const notice = text.startsWith("This file is binary") || text.startsWith("This file is too large");
+  return (
+    <>
+      <div className="code-file-head">
+        <strong>{path}</strong>
+        <button type="button" className="secondary row-btn" onClick={onOpenIde}>Open in VS Code</button>
+        <button type="button" className="secondary row-btn" onClick={onAttach}>Attach to chat as context</button>
+        {onAccept ? <button type="button" className="primary row-btn" onClick={onAccept}>Accept</button> : null}
+        {onReject ? <button type="button" className="secondary row-btn" onClick={onReject}>Reject</button> : null}
+      </div>
+      {image ? <p className="hint">This is an image. Open it in VS Code or the Create tab to view it.</p> : null}
+      {notice ? <p className="hint">{text}</p> : null}
+      {!image && !notice ? <pre className="code-view">{text || "This file is empty."}</pre> : null}
+      {proposal ? <pre className="code-view">{proposal.diff}</pre> : null}
+    </>
   );
 }
 
