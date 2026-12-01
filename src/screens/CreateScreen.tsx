@@ -249,8 +249,8 @@ export function CreateScreen() {
               ))}
               {selected.inputs.some((input) => input.advanced) ? (
                 <details>
-                  <summary>Advanced model files</summary>
-                  <p className="hint">These pick the files already installed in ComfyUI. They are not the prompt.</p>
+                  <summary>Advanced</summary>
+                  <p className="hint">Model files, and internal fields such as Expression or Viewport State. They are not the main prompt.</p>
                   {selected.inputs.filter((input) => input.advanced).map((input) => (
                     <InputField
                       key={fieldKey(input)}
@@ -380,10 +380,19 @@ function InputField({ input, value, onChange }: { input: WorkflowInput; value: s
 
 function OutputView({ kind, path, filename }: { kind: string; path: string; filename: string }) {
   const url = isTauri() ? convertFileSrc(path) : path;
+  const lower = filename.toLowerCase();
+  const mesh = lower.endsWith(".glb") || lower.endsWith(".gltf");
+  const splat = lower.endsWith(".spz") || lower.endsWith(".ply");
   return (
     <figure>
-      {kind === "3d" ? <MeshView url={url} /> : null}
-      {kind === "video" ? <video src={url} controls /> : null}
+      {kind === "3d" && mesh ? <MeshView url={url} /> : null}
+      {kind === "3d" && splat ? (
+        <p className="hint">
+          {filename} is a gaussian splat. This view loads GLB meshes. Use Reveal in folder to open the splat.
+        </p>
+      ) : null}
+      {kind === "3d" && !mesh && !splat ? <p className="hint">This 3D file cannot be previewed here. Use Reveal in folder.</p> : null}
+      {kind === "video" ? <VideoView url={url} /> : null}
       {kind === "audio" ? <audio src={url} controls /> : null}
       {kind === "image" ? <img src={url} alt={filename} /> : null}
       <figcaption>
@@ -391,6 +400,20 @@ function OutputView({ kind, path, filename }: { kind: string; path: string; file
         <button type="button" className="secondary" onClick={() => void api.revealInFolder(path)}>Reveal in folder</button>
       </figcaption>
     </figure>
+  );
+}
+
+function VideoView({ url }: { url: string }) {
+  const [problem, setProblem] = useState<string | null>(null);
+  if (problem) return <p className="hint">{problem}</p>;
+  return (
+    <video
+      src={url}
+      controls
+      onError={() =>
+        setProblem("This video did not play. The file may use a codec this view cannot decode. Use Reveal in folder to open it.")
+      }
+    />
   );
 }
 

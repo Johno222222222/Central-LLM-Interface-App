@@ -472,7 +472,9 @@ fn node_fields(node: &Value, links: &[Link], object_info: Option<&Value>, advanc
         .into_iter()
         .filter(|(name, value)| !(class_type.starts_with("LoadImage") && value.as_str() == Some("image") && name != "image"))
         .filter(|(name, _)| !linked.iter().any(|item| item == name))
-        .map(|(name, value)| field_from(&id, &name, &value, spec_named(schema, &name), false, Vec::new(), advanced_models))
+        .map(|(name, value)| {
+            field_from(&id, &name, &value, spec_named(schema, &name), false, Vec::new(), advanced_models, "")
+        })
         .collect()
 }
 
@@ -504,7 +506,8 @@ fn promoted_fields(instance: &Value, def: &Value, object_info: Option<&Value>) -
             let class_type = node.get("type")?.as_str()?;
             spec_named(object_info.and_then(|info| info.get(class_type)), &target.name)
         });
-        let mut field = field_from(&prefix, &name, &value, spec, true, targets, true);
+        let title = instance.get("title").and_then(|item| item.as_str()).unwrap_or("");
+        let mut field = field_from(&prefix, &name, &value, spec, true, targets, true, title);
         if field.kind == "other" {
             field.kind = kind_from_type(input_type, &name, &value);
         }
@@ -536,21 +539,27 @@ fn field_from(
     promoted: bool,
     targets: Vec<InputTarget>,
     allow_advanced: bool,
+    title: &str,
 ) -> WorkflowInput {
     let options = combo_options(spec.as_ref());
     let mut kind = kind_for_field(name, value, spec.as_ref());
-    let advanced = allow_advanced && is_model_field(name, &options);
-    if advanced {
+    let plumbing = is_plumbing_field(name);
+    let advanced = plumbing || (allow_advanced && is_model_field(name, &options));
+    if advanced && !plumbing {
         kind = "model".into();
     }
     if promoted && matches!(kind.as_str(), "text") {
         kind = "text".into();
     }
+    let mut label = label_for(name.rsplit('.').next().unwrap_or(name));
+    if !title.is_empty() {
+        label = format!("{label} · {title}");
+    }
     WorkflowInput {
         node_id: node_id.to_string(),
         name: name.to_string(),
         kind,
-        label: label_for(name),
+        label,
         default_value: value.clone(),
         min: None,
         max: None,
@@ -674,7 +683,13 @@ pub fn form_from_api_prompt(prompt: &Value, object_info: Option<&Value>) -> Vec<
             if is_link(value) {
                 continue;
             }
-            fields.push(field_from(id, name, value, spec_named(schema, name), false, Vec::new(), true));
+            let title = node
+                .get("_meta")
+                .and_then(|item| item.get("title"))
+                .and_then(|item| item.as_str())
+                .filter(|item| !item.is_empty())
+                .unwrap_or(class_type);
+            fields.push(field_from(id, name, value, spec_named(schema, name), false, Vec::new(), true, title));
         }
     }
     fields.sort_by_key(field_rank);
@@ -693,11 +708,24 @@ pub fn apply_prompt_overrides(prompt: &mut Value, overrides: &[crate::comfy::Inp
         else {
             continue;
         };
-        if inputs.get(&change.name).is_some_and(is_link) {
+        if is_blank_override(&change.value) || inputs.get(&change.name).is_some_and(is_link) {
             continue;
         }
         inputs.insert(change.name.clone(), change.value.clone());
     }
+}
+
+fn is_blank_override(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn is_plumbing_field(name: &str) -> bool {
+    let key = name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase();
+    key == "expression" || key.contains("viewport")
 }
 
 fn is_link(value: &Value) -> bool {
@@ -851,7 +879,8 @@ fn skip_node(node: &Value) -> bool {
 }
 
 fn is_ui_only(name: &str) -> bool {
-    is_stripped_class(name)
+    let name = name.to_ascii_lowercase();
+    name.starts_with("primitive") || is_stripped_class(&name)
 }
 
 /// Preview and widget-only nodes. ComfyUI's own graphToPrompt omits these once
@@ -906,8 +935,7 @@ pub fn strip_ui_nodes(prompt: &mut Value) {
 
 fn is_stripped_class(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name.starts_with("primitive")
-        || name.contains("reroute")
+    name.contains("reroute")
         || name == "imagecompare"
         || matches!(name.as_str(), "markdownnote" | "note" | "group")
         || name.ends_with("note")
@@ -925,6 +953,7 @@ fn is_primitive(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::comfy::InputValue;
     use serde_json::json;
 
     fn ace_info() -> Value {
@@ -1066,19 +1095,52 @@ mod tests {
     }
 
     #[test]
-    fn strip_ui_nodes_drops_primitive_and_image_compare() {
+    fn strip_ui_nodes_keeps_primitives_and_drops_preview_nodes() {
         let mut prompt = json!({
             "1": {"class_type": "PrimitiveNode", "inputs": {"value": "hello"}},
             "2": {"class_type": "ImageCompare", "inputs": {"image": ["3", 0]}},
-            "3": {"class_type": "KSampler", "inputs": {"seed": ["1", 0], "steps": 20}},
+            "3": {"class_type": "KSampler", "inputs": {"seed": ["1", 0], "steps": 20, "resize_type.longer_size": 1024}},
             "4": {"class_type": "Note", "inputs": {}}
         });
         strip_ui_nodes(&mut prompt);
-        assert!(prompt.get("1").is_none());
+        assert!(prompt.get("1").is_some());
         assert!(prompt.get("2").is_none());
         assert!(prompt.get("4").is_none());
-        assert_eq!(prompt["3"]["class_type"], "KSampler");
-        assert!(prompt["3"]["inputs"].get("seed").is_none());
-        assert_eq!(prompt["3"]["inputs"]["steps"], 20);
+        assert_eq!(prompt["3"]["inputs"]["seed"], json!(["1", 0]));
+        assert_eq!(prompt["3"]["inputs"]["resize_type.longer_size"], 1024);
+    }
+
+    #[test]
+    fn blank_overrides_do_not_erase_dynamic_combo_values() {
+        let mut prompt = json!({
+            "9": {"class_type": "ResizeImageMaskNode", "inputs": {
+                "resize_type": "longer_size",
+                "resize_type.longer_size": 1280,
+                "seed": 7
+            }}
+        });
+        apply_prompt_overrides(&mut prompt, &[
+            InputValue { node_id: "9".into(), name: "resize_type.longer_size".into(), value: json!("") },
+            InputValue { node_id: "9".into(), name: "seed".into(), value: json!(11) },
+            InputValue { node_id: "9".into(), name: "resize_type".into(), value: json!("width") },
+        ]);
+        assert_eq!(prompt["9"]["inputs"]["resize_type.longer_size"], 1280);
+        assert_eq!(prompt["9"]["inputs"]["seed"], 11);
+        assert_eq!(prompt["9"]["inputs"]["resize_type"], "width");
+    }
+
+    #[test]
+    fn duplicate_fields_are_labeled_with_the_node_and_plumbing_is_advanced() {
+        let prompt = json!({
+            "1": {"class_type": "CLIPLoader", "_meta": {"title": "Text encoder"}, "inputs": {"weight_dtype": "default"}},
+            "2": {"class_type": "VAELoader", "_meta": {"title": "VAE"}, "inputs": {"weight_dtype": "fp8", "expression": "a+b", "viewport_state": {}}}
+        });
+        let fields = form_from_api_prompt(&prompt, None);
+        let labels: Vec<_> = fields.iter().map(|item| item.label.as_str()).collect();
+        assert!(labels.contains(&"Weight Dtype · Text encoder"));
+        assert!(labels.contains(&"Weight Dtype · VAE"));
+        assert!(fields.iter().any(|item| item.name == "expression" && item.advanced));
+        assert!(fields.iter().any(|item| item.name == "viewport_state" && item.advanced));
+        assert!(fields.iter().any(|item| item.name == "weight_dtype" && !item.advanced));
     }
 }

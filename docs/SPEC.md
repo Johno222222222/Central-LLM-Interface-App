@@ -411,7 +411,7 @@ Looking is the screenshot tool from v0.1.1, used on purpose so the model can see
 
 Built-in recipes (Generate, Edit, Animate, and the rest) stay later. This slice is the connection, import, generated controls, a run, and the 3D viewer.
 
-Import skips frontend-only nodes (`MarkdownNote`, `Note`, `PrimitiveNode`, `Reroute`, and groups). Queueing does not convert the workflow itself. A hidden view of the running ComfyUI page calls that page's own `app.graphToPrompt`, the same function the Queue button uses, so PrimitiveNode, Reroute, subgraphs, and V3 widgets are handled by ComfyUI. The form is then built from that API prompt. Prompts and media inputs are shown first. Model file pickers stay under Advanced. A rejected run shows ComfyUI's `node_errors` in plain English.
+Import skips frontend-only nodes (`MarkdownNote`, `Note`, `Reroute`, and groups). Queueing does not convert the workflow itself. A hidden view of the running ComfyUI page follows the Queue button: `loadGraphData`, each widget's `beforeQueued`, the user's values written onto those live widgets, then `app.graphToPrompt`. That keeps dynamic-combo keys such as `resize_type.longer_size`, promoted widgets, and values that primitives feed. Blank form fields do not erase a value the page already produced. The form is built from that API prompt. Each field label includes the node title, so two "Weight Dtype" rows stay distinct. Expression and Viewport State stay under Advanced, with the model file pickers. A rejected run shows ComfyUI's `node_errors` in plain English. GLB previews load through the asset protocol. Gaussian splat files (`.spz`, `.ply`) offer Reveal in folder. A video that cannot decode says so instead of showing an empty box.
 
 ### v0.3 Models
 

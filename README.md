@@ -1,12 +1,12 @@
 # Central LLM Interface App
 
-A personal Windows desktop app for local and hosted chat, ComfyUI Create, and a GGUF model browser. The app version is 0.3.0. Benchmark stays a placeholder. The full plan is in [docs/SPEC.md](docs/SPEC.md).
+A personal Windows desktop app for local and hosted chat, ComfyUI Create, and a GGUF model browser. The app version is 0.3.1. Benchmark stays a placeholder. The full plan is in [docs/SPEC.md](docs/SPEC.md).
 
 ## Install on Windows
 
 1. Open the latest successful run of the **CI** workflow on GitHub.
 2. Download the **windows-installer** artifact.
-3. Run the setup file (`Central LLM Interface App_0.3.0_x64-setup.exe`). It installs for the current user, adds a Start menu shortcut, and includes an uninstaller. You can run it while the app is open. The setup stops the app and the bundled llama-server before it replaces files, so `llama.dll` is not left locked.
+3. Run the setup file (`Central LLM Interface App_0.3.1_x64-setup.exe`). It installs for the current user, adds a Start menu shortcut, and includes an uninstaller. You can run it while the app is open. The setup stops the app and the bundled llama-server before it replaces files, so `llama.dll` is not left locked.
 4. Start **Central LLM Interface App** from the Start menu.
 
 You do not need Rust, Node, or a separate llama.cpp install. The setup includes a CUDA llama-server build (CUDA 13.5) so an RTX 5070 can run GGUF models. That binary comes from [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT). The pinned build is `b12887`. `qwen35` (Qwen3.5) has been supported since llama.cpp b7973; this pin is a current CUDA 13.5 Windows build.

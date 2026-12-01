@@ -1,10 +1,11 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 
 export function MeshView({ url }: { url: string }) {
   const host = useRef<HTMLDivElement>(null);
+  const [problem, setProblem] = useState<string | null>(null);
 
   useEffect(() => {
     const parent = host.current;
@@ -34,13 +35,20 @@ export function MeshView({ url }: { url: string }) {
     };
     resize();
     const loader = new GLTFLoader();
-    loader.load(url, (gltf) => {
-      const box = new THREE.Box3().setFromObject(gltf.scene);
-      const size = box.getSize(new THREE.Vector3()).length() || 1;
-      gltf.scene.position.sub(box.getCenter(new THREE.Vector3()));
-      gltf.scene.scale.setScalar(1.4 / size);
-      scene.add(gltf.scene);
-    });
+    loader.load(
+      url,
+      (gltf) => {
+        const box = new THREE.Box3().setFromObject(gltf.scene);
+        const size = box.getSize(new THREE.Vector3()).length() || 1;
+        gltf.scene.position.sub(box.getCenter(new THREE.Vector3()));
+        gltf.scene.scale.setScalar(1.4 / size);
+        scene.add(gltf.scene);
+      },
+      undefined,
+      () => {
+        setProblem("Could not load this GLB. Use Reveal in folder if the file is there.");
+      },
+    );
     const draw = () => {
       frame = requestAnimationFrame(draw);
       controls.update();
@@ -57,5 +65,10 @@ export function MeshView({ url }: { url: string }) {
     };
   }, [url]);
 
-  return <div ref={host} className="mesh-view" />;
+  return (
+    <div>
+      {problem ? <p className="hint">{problem}</p> : null}
+      <div ref={host} className="mesh-view" />
+    </div>
+  );
 }

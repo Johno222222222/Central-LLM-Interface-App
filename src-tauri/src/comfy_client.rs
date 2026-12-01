@@ -74,7 +74,7 @@ pub async fn import_workflow(app: AppHandle, path: String) -> Result<StoredWorkf
         .map_err(|error| error.to_string())?;
     let origin = comfy_origin(&settings);
     let info = fetch_object_info(&state.client, &origin).await;
-    let prompt = crate::comfy_frontend::convert_with_frontend(&app, &origin, &graph).await?;
+    let prompt = crate::comfy_frontend::convert_with_frontend(&app, &origin, &graph, &[]).await?;
     let inputs = form_from_api_prompt(&prompt, info.as_ref());
     let class_types = class_types_of_prompt(&prompt);
     let missing = info
@@ -267,7 +267,7 @@ pub async fn run_workflow(
         let uploaded = upload_input(&state.client, &origin, Path::new(path)).await?;
         change.value = Value::String(uploaded);
     }
-    let mut prompt = crate::comfy_frontend::convert_with_frontend(&app, &origin, &graph).await?;
+    let mut prompt = crate::comfy_frontend::convert_with_frontend(&app, &origin, &graph, &values).await?;
     apply_prompt_overrides(&mut prompt, &values);
     let client_id = new_id();
     let run_id = new_id();
@@ -576,7 +576,11 @@ fn collect_files(value: &Value, out: &mut Vec<(String, String, String)>) {
 
 fn kind_for_file(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+    if lower.ends_with(".glb")
+        || lower.ends_with(".gltf")
+        || lower.ends_with(".spz")
+        || lower.ends_with(".ply")
+    {
         "3d".into()
     } else if lower.ends_with(".mp4") || lower.ends_with(".webm") || lower.ends_with(".gif") {
         "video".into()
