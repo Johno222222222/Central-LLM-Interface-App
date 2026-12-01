@@ -18,6 +18,8 @@ pub struct LlamaProcess {
     pub running: bool,
     pub detail: String,
     fingerprint: String,
+    /// Model path, mmproj, GPU layers, and port. Code mode does not change this.
+    launch_key: String,
     loaded_model: String,
 }
 
@@ -32,6 +34,7 @@ impl LlamaProcess {
             running: false,
             detail: "The local server has not been started.".into(),
             fingerprint: String::new(),
+            launch_key: String::new(),
             loaded_model: String::new(),
         }
     }
@@ -52,6 +55,7 @@ pub fn stop(process: &mut LlamaProcess) {
 
 pub fn force_restart(process: &mut LlamaProcess) {
     process.fingerprint.clear();
+    process.launch_key.clear();
     stop(process);
 }
 
@@ -176,13 +180,23 @@ pub fn sync_runtime(
     let Some(model_path) = model.path.clone() else {
         return Err("That model has no file to load.".into());
     };
+    let launch_key = format!(
+        "{}|{}|{}|{}",
+        model_path,
+        model.mmproj_path.as_deref().unwrap_or(""),
+        settings.gpu_layers,
+        DEFAULT_PORT
+    );
 
     let alive = process
         .child
         .as_mut()
         .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
-    if alive && process.fingerprint == fingerprint {
+    // Same GGUF, projector, and GPU layers: keep the process. Toggling Code
+    // does not change those args, and a fresh context suggestion must not restart it.
+    if alive && process.launch_key == launch_key {
         process.running = true;
+        process.fingerprint = fingerprint;
         process.loaded_model = model.id.clone();
         process.detail = format!(
             "Bundled llama-server is running {} at {}.",
@@ -235,25 +249,21 @@ pub fn sync_runtime(
             assign_kill_on_close(&child);
             process.child = Some(child);
             process.fingerprint = fingerprint;
+            process.launch_key = launch_key;
             process.loaded_model = model.id.clone();
-            if let Err(reason) =
-                wait_until_listening(&mut process.child, DEFAULT_PORT, Duration::from_secs(180))
-            {
-                stop_child(&mut process.child);
-                process.running = false;
-                let log = server_log_tail(app);
-                process.detail = if log.is_empty() {
-                    reason
-                } else {
-                    format!("{reason}\n{log}")
-                };
-                return Err(process.detail.clone());
+            std::thread::sleep(Duration::from_millis(300));
+            if let Some(child) = process.child.as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    stop_child(&mut process.child);
+                    process.running = false;
+                    process.launch_key.clear();
+                    let log = server_log_tail(app);
+                    process.detail = format!("llama-server exited while loading the model ({status}).\n{log}");
+                    return Err(process.detail.clone());
+                }
             }
             process.running = true;
-            process.detail = format!(
-                "Loaded {} with llama-server at {}.",
-                model.name, process.origin
-            );
+            process.detail = format!("Loading {}…", model.name);
             Ok(())
         }
         Err(error) => {
@@ -261,38 +271,6 @@ pub fn sync_runtime(
             process.detail = format!("Could not start llama-server. {error}");
             Err(process.detail.clone())
         }
-    }
-}
-
-fn wait_until_listening(
-    child: &mut Option<Child>,
-    port: u16,
-    budget: Duration,
-) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + budget;
-    let address = format!("127.0.0.1:{port}");
-    let socket: std::net::SocketAddr = address
-        .parse()
-        .map_err(|_| "The local server port is not valid.".to_string())?;
-    loop {
-        if let Some(child) = child.as_mut() {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    return Err(format!(
-                        "llama-server exited while loading the model ({status})."
-                    ));
-                }
-                Ok(None) => {}
-                Err(error) => return Err(format!("Could not check llama-server. {error}")),
-            }
-        }
-        if std::net::TcpStream::connect_timeout(&socket, Duration::from_millis(200)).is_ok() {
-            return Ok(());
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err("llama-server did not open its port.".into());
-        }
-        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -347,6 +325,35 @@ pub fn apply_health(process: &mut LlamaProcess, origin: &str, healthy: bool) {
             process.origin
         );
     }
+}
+
+/// One `/health` check. A listening port is not enough: llama-server answers
+/// 503 `Loading model` until the GGUF is loaded.
+pub async fn health_ready(client: &reqwest::Client, origin: &str) -> bool {
+    healthy_once(client, origin).await
+}
+
+impl LlamaProcess {
+    /// The bundled process is gone. A custom server URL has no child to watch.
+    pub fn bundled_exited(&mut self) -> bool {
+        if self.mode == "custom" {
+            return false;
+        }
+        match self.child.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+            None => true,
+        }
+    }
+}
+
+async fn healthy_once(client: &reqwest::Client, origin: &str) -> bool {
+    let url = format!("{}/health", origin.trim_end_matches('/'));
+    let Ok(response) = client.get(url).timeout(Duration::from_secs(2)).send().await else {
+        return false;
+    };
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    central_llm_core::health_body_ready(status, &body)
 }
 
 pub async fn probe_origin(client: &reqwest::Client, origin: &str, wait: bool) -> bool {

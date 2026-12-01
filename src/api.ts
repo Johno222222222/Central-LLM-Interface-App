@@ -442,9 +442,16 @@ async function moveWorkflow(id: string, direction: number): Promise<void> {
   await invoke("move_workflow", { id, direction });
 }
 
-async function listCodeTree(chatId: string): Promise<string> {
-  if (!isTauri()) return "src/main.ts\nREADME.md";
-  return invoke("list_code_tree", { chatId });
+async function listCodeTree(chatId: string, path = ""): Promise<{ name: string; path: string; dir: boolean }[]> {
+  if (!isTauri()) {
+    return path
+      ? [{ name: "main.ts", path: "src/main.ts", dir: false }]
+      : [
+          { name: "src", path: "src/", dir: true },
+          { name: "README.md", path: "README.md", dir: false },
+        ];
+  }
+  return invoke("list_code_tree", { chatId, path });
 }
 
 async function readCodeFile(chatId: string, path: string): Promise<string> {

@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use central_llm_core::{
     catalog_from_ids, clamp_context_step, classify_reply, default_context_limit, default_origin,
     estimate_thread_tokens, friendly_http_error, hosted_catalog, huggingface_cache_dir,
-    is_chat_gguf, loaded_ids, looks_like_vision, new_message, parse_model_ids, parse_router_models,
+    is_chat_gguf, is_model_loading_error, loaded_ids, looks_like_vision, new_message, parse_model_ids,
+    parse_router_models,
     path_is_inside, read_hf_cache, redact, resolve_comfy_models_root, scan_weight_dir,
     stream_completion, test_provider, test_url, title_from_message, tool_guidance, AppSettings,
     Attachment, CatalogModel, Chat, ChatMessage, ChatSettings, ChatSummary, CompletionRequest,
@@ -779,6 +780,30 @@ fn title_from_message_if_needed(chat: &Chat, content: &str) -> String {
     }
 }
 
+async fn stream_until_loaded<F>(
+    client: &reqwest::Client,
+    request: &central_llm_core::CompletionRequest,
+    key: &str,
+    flag: &AtomicBool,
+    mut on_piece: F,
+) -> Result<central_llm_core::StreamOutcome, central_llm_core::CoreError>
+where
+    F: FnMut(&StreamPiece),
+{
+    let mut delay = 400u64;
+    let mut attempt = 0u32;
+    loop {
+        match stream_completion(client, request, key, flag, &mut on_piece).await {
+            Err(error) if attempt < 7 && is_model_loading_error(&error.to_string()) => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                delay = (delay * 2).min(4_000);
+            }
+            other => return other,
+        }
+    }
+}
+
 async fn run_stream(
     app: AppHandle,
     client: reqwest::Client,
@@ -885,7 +910,44 @@ async fn run_stream(
     let mut thinking_started_at = String::new();
     let mut thinking_finished_at = String::new();
     let mut thinking_open = false;
+    let mut still_loading = false;
 
+    if request.provider == ProviderId::Local {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut ready = false;
+        let mut stopped = String::new();
+        while Instant::now() < deadline {
+            if runtime::health_ready(&client, &request.origin).await {
+                ready = true;
+                break;
+            }
+            if let Ok(mut process) = app.state::<AppState>().llama.lock() {
+                if process.bundled_exited() {
+                    stopped = explain_model_error(
+                        &app,
+                        request.provider,
+                        "llama-server stopped while loading the model.".into(),
+                    );
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        if !ready {
+            still_loading = true;
+            error = Some(if stopped.is_empty() {
+                explain_model_error(
+                    &app,
+                    request.provider,
+                    "The model is still loading. llama-server did not report healthy in time.".into(),
+                )
+            } else {
+                stopped
+            });
+        }
+    }
+
+    if !still_loading {
     for _ in 0..MAX_TOOL_ROUNDS {
         if flag.load(Ordering::Relaxed) {
             cancelled = true;
@@ -898,7 +960,7 @@ async fn run_stream(
         let save_id = assistant_id.clone();
         let chat_for_delta = chat_id.clone();
         let message_for_delta = assistant_id.clone();
-        let result = stream_completion(&client, &request, &key, &flag, |piece| {
+        let result = stream_until_loaded(&client, &request, &key, &flag, |piece| {
             match piece {
                 StreamPiece::Text(chunk) => {
                     text.push_str(chunk);
@@ -1053,6 +1115,7 @@ async fn run_stream(
                 &steps,
             );
         }
+    }
     }
 
     if thinking_open && thinking_finished_at.is_empty() {

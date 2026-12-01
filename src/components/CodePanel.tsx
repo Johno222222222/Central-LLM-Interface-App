@@ -3,6 +3,8 @@ import { DiffEditor, Editor } from "@monaco-editor/react";
 import { api, isTauri } from "../api";
 import type { Chat, CodeProposal } from "../types";
 
+type TreeNode = { name: string; path: string; dir: boolean; open?: boolean; loading?: boolean; children?: TreeNode[] };
+
 export function CodePanel({
   chat,
   revision,
@@ -14,7 +16,8 @@ export function CodePanel({
   onWorkspace: (path: string) => void;
   onError: (message: string) => void;
 }) {
-  const [tree, setTree] = useState("");
+  const [tree, setTree] = useState<TreeNode[]>([]);
+  const [treeNote, setTreeNote] = useState("");
   const [file, setFile] = useState("");
   const [text, setText] = useState("");
   const [edits, setEdits] = useState<CodeProposal[]>([]);
@@ -22,13 +25,56 @@ export function CodePanel({
 
   useEffect(() => {
     if (!chat.settings.workspace) {
-      setTree("");
+      setTree([]);
+      setTreeNote("");
       setEdits([]);
       return;
     }
-    void api.listCodeTree(chat.id).then(setTree).catch((reason: unknown) => onError(messageOf(reason)));
+    let cancel = false;
+    setTreeNote("Loading…");
+    void api
+      .listCodeTree(chat.id, "")
+      .then((entries) => {
+        if (cancel) return;
+        setTree(entries.map((entry) => ({ ...entry })));
+        setTreeNote("");
+      })
+      .catch((reason: unknown) => {
+        if (!cancel) onError(messageOf(reason));
+        if (!cancel) setTreeNote("");
+      });
     void api.listCodeEdits(chat.id).then(setEdits).catch((reason: unknown) => onError(messageOf(reason)));
+    return () => {
+      cancel = true;
+    };
   }, [chat.id, chat.settings.workspace, revision, onError]);
+
+  async function toggleDir(path: string) {
+    const current = findNode(tree, path);
+    if (!current?.dir) return;
+    if (current.open) {
+      setTree((nodes) => updateNode(nodes, path, { open: false }));
+      return;
+    }
+    if (current.children) {
+      setTree((nodes) => updateNode(nodes, path, { open: true }));
+      return;
+    }
+    setTree((nodes) => updateNode(nodes, path, { open: true, loading: true }));
+    try {
+      const entries = await api.listCodeTree(chat.id, path.replace(/\/$/, ""));
+      setTree((nodes) =>
+        updateNode(nodes, path, {
+          open: true,
+          loading: false,
+          children: entries.map((entry) => ({ ...entry })),
+        }),
+      );
+    } catch (reason) {
+      setTree((nodes) => updateNode(nodes, path, { loading: false, open: false }));
+      onError(messageOf(reason));
+    }
+  }
 
   async function chooseFolder() {
     if (!isTauri()) {
@@ -74,12 +120,16 @@ export function CodePanel({
       <p className="hint">{chat.settings.workspace || "Pick a workspace folder. The model can read it and propose diffs."}</p>
       <div className="code-body">
         <ul className="code-tree">
-          {tree.split("\n").filter(Boolean).map((path) => (
-            <li key={path}>
-              <button type="button" className={path === file ? "linkish on" : "linkish"} onClick={() => void openFile(path)}>
-                {path}
-              </button>
-            </li>
+          {treeNote ? <li className="muted">{treeNote}</li> : null}
+          {tree.map((node) => (
+            <TreeRows
+              key={node.path}
+              node={node}
+              depth={0}
+              selected={file}
+              onOpen={(path) => void openFile(path)}
+              onToggle={(path) => void toggleDir(path)}
+            />
           ))}
         </ul>
         <div className="code-editor">
@@ -137,6 +187,66 @@ export function CodePanel({
       </div>
     </aside>
   );
+}
+
+function TreeRows({
+  node,
+  depth,
+  selected,
+  onOpen,
+  onToggle,
+}: {
+  node: TreeNode;
+  depth: number;
+  selected: string;
+  onOpen: (path: string) => void;
+  onToggle: (path: string) => void;
+}) {
+  return (
+    <>
+      <li>
+        <button
+          type="button"
+          className={node.path === selected ? "linkish on" : "linkish"}
+          style={{ paddingLeft: 6 + depth * 10 }}
+          onClick={() => (node.dir ? onToggle(node.path) : onOpen(node.path))}
+        >
+          {node.dir ? (node.open ? "▾ " : "▸ ") : ""}
+          {node.name}
+        </button>
+      </li>
+      {node.loading ? <li className="muted">Loading…</li> : null}
+      {node.open
+        ? node.children?.map((child) => (
+            <TreeRows
+              key={child.path}
+              node={child}
+              depth={depth + 1}
+              selected={selected}
+              onOpen={onOpen}
+              onToggle={onToggle}
+            />
+          ))
+        : null}
+    </>
+  );
+}
+
+function findNode(nodes: TreeNode[], path: string): TreeNode | undefined {
+  for (const node of nodes) {
+    if (node.path === path) return node;
+    const nested = node.children ? findNode(node.children, path) : undefined;
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
+function updateNode(nodes: TreeNode[], path: string, patch: Partial<TreeNode>): TreeNode[] {
+  return nodes.map((node) => {
+    if (node.path === path) return { ...node, ...patch };
+    if (!node.children) return node;
+    return { ...node, children: updateNode(node.children, path, patch) };
+  });
 }
 
 function messageOf(reason: unknown): string {

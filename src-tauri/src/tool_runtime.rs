@@ -233,7 +233,14 @@ fn code_tool(app: &AppHandle, chat_id: &str, name: &str, args: &Value) -> String
         Err(error) => return error,
     };
     match name {
-        "code_list" => crate::code_workspace::list_tree(&workspace_child(&root, args.get("path").and_then(|item| item.as_str()).unwrap_or(""))),
+        "code_list" => {
+            let relative = args.get("path").and_then(|item| item.as_str()).unwrap_or("");
+            match crate::code_workspace::list_dir(&root, relative) {
+                Ok(entries) if entries.is_empty() => "That folder is empty.".into(),
+                Ok(entries) => entries.into_iter().map(|entry| entry.path).collect::<Vec<_>>().join("\n"),
+                Err(error) => error,
+            }
+        }
         "code_read" => crate::code_workspace::read_workspace_file(
             &root,
             args.get("path").and_then(|item| item.as_str()).unwrap_or(""),

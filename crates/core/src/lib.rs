@@ -64,8 +64,8 @@ pub use models::{
 };
 pub use providers::{
     build_body, build_headers, completion_url, default_origin, friendly_http_error,
-    parse_model_ids, redact, stream_completion, test_provider, test_url, CompletionRequest,
-    ImagePart, OutgoingMessage, StreamOutcome,
+    health_body_ready, is_model_loading_error, parse_model_ids, redact, stream_completion,
+    test_provider, test_url, CompletionRequest, ImagePart, OutgoingMessage, StreamOutcome,
 };
 pub use reply::classify_reply;
 pub use secrets::{require_account, require_hosted, MemorySecretStore, SecretStore};

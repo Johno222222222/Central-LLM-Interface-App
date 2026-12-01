@@ -416,6 +416,21 @@ pub fn redact(secret: &str, text: &str) -> String {
     text.replace(secret, "•••")
 }
 
+/// llama-server returns this while the GGUF is still loading. The TCP port is open before `/health` is ok.
+pub fn is_model_loading_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("503") && lower.contains("loading model")
+}
+
+/// `GET /health` is ready only on HTTP 200 with an ok status, not a loading body.
+pub fn health_body_ready(status: u16, body: &str) -> bool {
+    if status != 200 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("ok") && !lower.contains("loading model")
+}
+
 pub fn friendly_http_error(provider: ProviderId, status: u16, body: &str) -> String {
     if matches!(provider, ProviderId::Ollama | ProviderId::OllamaCloud) {
         if let Some(message) = ollama_http_error(status, body) {
@@ -722,6 +737,17 @@ mod tests {
             origin: "http://127.0.0.1:9".into(),
             tools: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_loading_model_is_a_503_and_health_waits_for_ok() {
+        assert!(is_model_loading_error(
+            "The provider had an internal error (503). Loading model"
+        ));
+        assert!(!is_model_loading_error("The provider had an internal error (500). failed to load"));
+        assert!(health_body_ready(200, r#"{"status":"ok"}"#));
+        assert!(!health_body_ready(503, r#"{"error":{"message":"Loading model"}}"#));
+        assert!(!health_body_ready(200, "Loading model"));
     }
 
     #[test]

@@ -35,7 +35,7 @@ export function MessageView({
   onFeedback: (message: ChatMessage, rating: "up" | "down", note: string) => void;
 }) {
   const user = message.role === "user";
-  const body = message.content || (streaming ? "…" : "");
+  const body = message.content || (streaming ? (message.provider === "local" ? "Loading model…" : "…") : "");
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [note, setNote] = useState("");

@@ -344,7 +344,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .code-panel { width: min(460px, 46%); border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; padding: 8px; gap: 8px; }
 .code-toolbar, .code-body { display: flex; gap: 8px; align-items: center; }
 .code-body { align-items: stretch; min-height: 0; flex: 1; }
-.code-tree { list-style: none; margin: 0; padding: 0; width: 140px; overflow: auto; font-size: 11px; }
+.code-tree { list-style: none; margin: 0; padding: 0; width: 180px; overflow: auto; font-size: 11px; }
+.code-tree .linkish { display: block; width: 100%; text-align: left; }
 .code-editor { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
 .hunk-list { list-style: none; margin: 0; padding: 0; max-height: 140px; overflow: auto; }
 .thread-split.solo .messages { width: 100%; }
