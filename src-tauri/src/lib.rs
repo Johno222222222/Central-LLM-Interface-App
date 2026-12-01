@@ -1,4 +1,5 @@
 mod app_tools;
+mod bench;
 mod comfy_client;
 mod comfy_frontend;
 mod commands;
@@ -30,6 +31,9 @@ pub struct AppState {
     pub cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub approvals: Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
     pub ui: Mutex<UiState>,
+    pub bench_cancel: Arc<AtomicBool>,
+    pub bench_running: Arc<AtomicBool>,
+    pub bench_label: Mutex<String>,
 }
 
 pub fn run() {
@@ -62,6 +66,9 @@ pub fn run() {
                     screen: "chat".into(),
                     focus: String::new(),
                 }),
+                bench_cancel: Arc::new(AtomicBool::new(false)),
+                bench_running: Arc::new(AtomicBool::new(false)),
+                bench_label: Mutex::new(String::new()),
             });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -140,6 +147,12 @@ pub fn run() {
             commands::search_hub,
             commands::hub_model,
             commands::download_model,
+            bench::start_benchmark,
+            bench::cancel_benchmark,
+            bench::benchmark_status,
+            bench::list_benchmark_results,
+            bench::list_benchmark_winners,
+            bench::clear_benchmark_results,
             comfy_client::comfy_status,
             comfy_client::import_workflow,
             comfy_client::list_workflows,

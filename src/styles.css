@@ -430,6 +430,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 
 .composer-row .send { margin-left: auto; }
 
+.check-line { display: flex; align-items: center; gap: 8px; }
+.bench-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.bench-table th, .bench-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.bench-table th button { background: none; border: 0; color: var(--muted); font: inherit; padding: 0; cursor: pointer; }
+.bench-table td:nth-child(n + 3) { font-variant-numeric: tabular-nums; }
+
 .workflow-list { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .workflow-row { display: flex; align-items: center; gap: 4px; }
 .workflow-row .chat-open { flex: 1; font-size: 12px; }

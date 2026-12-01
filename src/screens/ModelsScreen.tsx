@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, isTauri } from "../api";
-import type { AppSettings, CatalogModel, HfCacheView, HfFile, HfRepo, WeightFile } from "../types";
+import type { AppSettings, BenchBoard, CatalogModel, HfCacheView, HfFile, HfRepo, WeightFile } from "../types";
 
 const CATEGORIES = ["Agent/tools", "Sees images", "Coding", "Reasoning", "Small and fast"];
 const BUCKETS = [
@@ -55,17 +55,20 @@ export function ModelsScreen() {
   const [loaded, setLoaded] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<CatalogModel | null>(null);
   const [cache, setCache] = useState<HfCacheView | null>(null);
+  const [board, setBoard] = useState<BenchBoard>({ winners: [], summaries: [] });
 
   async function reload() {
     try {
-      const [nextSettings, nextModels, nextWeights] = await Promise.all([
+      const [nextSettings, nextModels, nextWeights, nextBoard] = await Promise.all([
         api.getSettings(),
         api.listModels(),
         api.listWeightFiles(),
+        api.benchmarkBoard(),
       ]);
       setSettings(nextSettings);
       setModels(nextModels);
       setWeights(nextWeights);
+      setBoard(nextBoard);
     } catch (reason) {
       setNotice(reason instanceof Error ? reason.message : "Could not read the models folder.");
     } finally {
@@ -218,7 +221,12 @@ export function ModelsScreen() {
           <ul className="model-list">
             {local.map((model) => (
               <li key={model.id}>
-                <strong>{model.name}</strong>
+                <strong>
+                  {model.name}
+                  {board.winners.some((winner) => winner.provider === model.provider && winner.modelId === model.id) ? (
+                    <span className="chip">Recommended</span>
+                  ) : null}
+                </strong>
                 <TagList tags={model.tags} />
                 <span>{formatBytes(model.sizeBytes ?? 0)}</span>
                 {fitLabel(model.sizeBytes ?? 0) ? <span className="fit">{fitLabel(model.sizeBytes ?? 0)}</span> : null}
@@ -245,7 +253,12 @@ export function ModelsScreen() {
           <ul className="model-list">
             {ollama.map((model) => (
               <li key={model.id}>
-                <strong>{model.name}</strong>
+                <strong>
+                  {model.name}
+                  {board.winners.some((winner) => winner.provider === model.provider && winner.modelId === model.id) ? (
+                    <span className="chip">Recommended</span>
+                  ) : null}
+                </strong>
                 <TagList tags={model.tags} />
                 <span>{model.family}</span>
                 <span>{formatBytes(model.sizeBytes ?? 0)}</span>

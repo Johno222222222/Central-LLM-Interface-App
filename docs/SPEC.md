@@ -80,7 +80,7 @@ Tauri core (Rust)
 
 ## Screens
 
-The top menu is Chat, Create, Benchmark, Models, and Settings. Benchmark stays visible but is not a working suite until a later milestone. There is no Compare section, and no separate Voice tab. Appearance should feel close to Locally Uncensored, especially in chat. Do not redesign the composer for sport.
+The top menu is Chat, Create, Benchmark, Models, and Settings. Benchmark times local chat models. There is no Compare section, and no separate Voice tab. Appearance should feel close to Locally Uncensored, especially in chat. Do not redesign the composer for sport.
 
 ### Chat
 
@@ -171,9 +171,9 @@ Fit badges are computed for this 12 GB card. Use a simple budget of about 10 GB 
 - Folders: chat GGUFs live in the app's own folder, not in the ComfyUI folder; plus ComfyUI models and output folders, and the app's own data directory.
 - Appearance: system, light, or dark. Dark is the default.
 
-### Benchmark, later
+### Benchmark
 
-Keep the top-level item in the menu so the layout stays stable, and show a short coming-soon state until this milestone. Do not design the benchmark suite in v0.1.
+Times local chat models on the 12 GB card, one model at a time. The suite is short and fixed: chat, coding, reasoning, tool calling, and vision when the model sees images. Non-chat GGUFs are skipped. Ollama Cloud is off unless the user opts in. Each run records generation tokens per second, prompt tokens per second, time to first token, load time, and VRAM when the provider or the GPU reports it. Results stay in `studio.db`, can be re-run, and can be cleared after a confirm. The fastest model for a job gets a Recommended badge in the chat picker. The model is unloaded when its turn ends. Ollama uses `keep_alive: 0`.
 
 ## Data model
 
@@ -421,9 +421,12 @@ Import skips frontend-only nodes (`MarkdownNote`, `Note`, `Reroute`, and groups)
 
 **Ollama, pulled forward from Later.** Settings has a local Ollama section: base URL (default `http://127.0.0.1:11434`), an enable toggle, and Test connection. Installed models come from `/api/tags` and show in the chat picker by family. Chat streams through the OpenAI-compatible `/v1` endpoint. No key. "Ollama is not running" and "no models are pulled yet" are plain messages. Ollama Cloud uses `https://ollama.com`, `Authorization: Bearer`, and the key `OLLAMA_API_KEY` in the OS keychain (never plaintext, never logged, Rust side only). Cloud models come from `https://ollama.com/api/tags`. `glm-5.3-flash` is the suggested default. HTTP 401, 402, 404, and 429 map to a bad key, a need for credits, a wrong model name, and a usage limit. The same Settings note says a signed-in local Ollama app can run cloud models as `:cloud` tags.
 
+### v0.4 Benchmark
+
+**0.4.1 Local suite.** A Benchmark tab that runs Ollama models and chat GGUFs in the app models folder, skipping non-chat files such as chatterbox. Ollama Cloud is optional and off by default. One model at a time. Tasks are chat, coding, reasoning, a valid `add` tool call, and a one-word color question when the model sees images. Record generation and prompt tokens per second, time to first token, load time, and VRAM. Show a sortable history and a line such as "Fastest for coding: gemma4:12b (42 tok/s)." Store every run in `studio.db`. Cancel stops before the next task. Unload the model afterwards. Done when Johno can run a local model, see the table, and find a Recommended badge on the winner in the chat picker.
+
 ### Later
 
-- Benchmark.
 - Voice as an in-chat toggle, including the mic.
 - Code as an in-chat toggle, with file-aware coding help.
 - Agent tools: Web, Files, Shell, Screenshot, and the rest of the Locally Uncensored tools row, with clear permission prompts.

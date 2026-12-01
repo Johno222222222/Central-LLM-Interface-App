@@ -4,6 +4,7 @@
 //! database types defined here; callers keep them in the OS keychain.
 
 mod app_awareness;
+mod benchmark;
 mod comfy;
 mod comfy_convert;
 mod comfy_models;
@@ -30,6 +31,11 @@ pub use comfy_convert::{
 };
 pub use comfy_models::{
     huggingface_cache_dir, is_placeholder_weight, read_hf_cache, resolve_comfy_models_root, HfCacheRepo, HfCacheView,
+};
+pub use benchmark::{
+    bench_summaries, fill_missing_rates, new_bench_id, observe_ollama_payload, observe_openai_payload, tasks_for_model,
+    timings_from_llama, timings_from_ollama, tool_call_is_valid, winners, BenchResult, BenchTask, BenchWinner,
+    ProviderTimings, ProbeSignal, BENCH_TASKS,
 };
 pub use app_awareness::{
     open_tab_name, propose_setting, provider_key_line, quant_label, setting_is_forbidden,
