@@ -26,28 +26,28 @@ pub fn tasks_for_model(sees_images: bool) -> Vec<BenchTask> {
         BenchTask {
             id: "chat",
             prompt: "In one sentence, what is a GPU?",
-            max_tokens: 64,
+            max_tokens: 256,
             tools: false,
             image: false,
         },
         BenchTask {
             id: "coding",
             prompt: "Write a Python function named add that returns the sum of two numbers. Reply with the function only.",
-            max_tokens: 96,
+            max_tokens: 384,
             tools: false,
             image: false,
         },
         BenchTask {
             id: "reasoning",
             prompt: "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost? Reply with the amount only.",
-            max_tokens: 32,
+            max_tokens: 256,
             tools: false,
             image: false,
         },
         BenchTask {
             id: "tools",
             prompt: "Use the add tool to add 2 and 3. Do not answer in prose.",
-            max_tokens: 64,
+            max_tokens: 128,
             tools: true,
             image: false,
         },
@@ -56,7 +56,7 @@ pub fn tasks_for_model(sees_images: bool) -> Vec<BenchTask> {
         tasks.push(BenchTask {
             id: "vision",
             prompt: "What is the dominant color in this image? One word.",
-            max_tokens: 16,
+            max_tokens: 64,
             tools: false,
             image: true,
         });
@@ -148,6 +148,11 @@ pub fn observe_ollama_payload(value: &Value) -> Vec<ProbeSignal> {
                 signals.push(ProbeSignal::Text(text.to_string()));
             }
         }
+        if let Some(text) = message.get("thinking").and_then(|item| item.as_str()) {
+            if !text.is_empty() {
+                signals.push(ProbeSignal::Text(text.to_string()));
+            }
+        }
         if let Some(calls) = message.get("tool_calls").and_then(|item| item.as_array()) {
             for call in calls {
                 let function = call.get("function").unwrap_or(call);
@@ -179,6 +184,13 @@ pub fn observe_openai_payload(value: &Value) -> Vec<ProbeSignal> {
             if let Some(text) = delta.get("content").and_then(|item| item.as_str()) {
                 if !text.is_empty() {
                     signals.push(ProbeSignal::Text(text.to_string()));
+                }
+            }
+            for key in ["reasoning_content", "reasoning"] {
+                if let Some(text) = delta.get(key).and_then(|item| item.as_str()) {
+                    if !text.is_empty() {
+                        signals.push(ProbeSignal::Text(text.to_string()));
+                    }
                 }
             }
             if let Some(calls) = delta.get("tool_calls").and_then(|item| item.as_array()) {
@@ -454,6 +466,20 @@ mod tests {
         assert!(matches!(ollama[1], ProbeSignal::ToolArguments(_)));
         let done = observe_ollama_payload(&json!({"done": true, "eval_count": 4, "eval_duration": 100_000_000u64}));
         assert!(matches!(done[0], ProbeSignal::Done(_)));
+        let thinking = observe_openai_payload(&json!({
+            "choices": [{"delta": {"content": "", "reasoning_content": "the ball costs 5 cents"}}],
+            "timings": {"predicted_n": 12, "predicted_per_second": 33.0}
+        }));
+        assert!(thinking.iter().any(|signal| matches!(signal, ProbeSignal::Text(_))));
+        assert!(thinking.iter().any(|signal| matches!(signal, ProbeSignal::Done(timings) if (timings.gen_tps - 33.0).abs() < 0.01)));
+        let ollama_think = observe_ollama_payload(&json!({
+            "message": {"content": "", "thinking": "5 cents"},
+            "done": true,
+            "eval_count": 8,
+            "eval_duration": 100_000_000u64
+        }));
+        assert!(ollama_think.iter().any(|signal| matches!(signal, ProbeSignal::Text(_))));
+        assert!(ollama_think.iter().any(|signal| matches!(signal, ProbeSignal::Done(timings) if timings.completion_tokens == 8)));
         let openai = observe_openai_payload(&json!({
             "choices": [{"delta": {"tool_calls": [{"function": {"name": "add", "arguments": "{\"a\":2}"}}]}}]
         }));

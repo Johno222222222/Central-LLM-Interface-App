@@ -30,7 +30,7 @@ pub fn classify_reply(
                 reason: "context limit".into(),
             };
         }
-        let mut reason = message.to_string();
+        let mut reason = message.lines().next().unwrap_or(message).trim().to_string();
         if reason.len() > 180 {
             reason.truncate(180);
         }

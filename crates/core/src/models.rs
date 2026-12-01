@@ -3,7 +3,47 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::gguf::read_gguf_meta;
+use crate::gguf::{gguf_file_is_truncated, read_gguf_meta};
+
+pub const INCOMPLETE_MODEL: &str = "This model file is incomplete or corrupted. Re-download it.";
+
+/// The llama.cpp load error for a GGUF whose tensor data is past the end of the file.
+pub fn incomplete_model_error(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("not within the file bounds")
+        || lower.contains("corrupted or incomplete")
+        || (lower.contains("llama_model_load")
+            && (lower.contains("corrupt") || lower.contains("incomplete") || lower.contains("bounds")))
+}
+
+/// Short sentence for the chat bubble. The original text follows a marker the bubble can hide.
+pub fn model_error_text(raw: &str) -> String {
+    let summary = if incomplete_model_error(raw) {
+        INCOMPLETE_MODEL.to_string()
+    } else {
+        raw.lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("The model failed.")
+            .trim()
+            .chars()
+            .take(240)
+            .collect()
+    };
+    let detail = raw.trim();
+    if detail.is_empty() || detail == summary {
+        summary
+    } else {
+        format!("{summary}\n\n<details-log>\n{detail}")
+    }
+}
+
+pub fn model_error_summary(raw: &str) -> String {
+    model_error_text(raw)
+        .split("\n\n<details-log>\n")
+        .next()
+        .unwrap_or(raw)
+        .to_string()
+}
 use crate::{CatalogModel, CoreError, LoadedModel, ProviderId};
 
 const EASY_FIT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -313,6 +353,9 @@ fn walk_gguf(dir: &Path, label: &str, depth: u32, models: &mut Vec<CatalogModel>
         let mut tags = model_tags(name, size_bytes, &[], false);
         if !chat_capable {
             tags.push("Not a chat model".into());
+        }
+        if gguf_file_is_truncated(&path) {
+            tags.push("Incomplete file".into());
         }
         models.push(CatalogModel {
             id: name.to_string(),
@@ -948,6 +991,12 @@ mod tests {
         let chatter = models.iter().find(|model| model.name.contains("chatterbox")).unwrap();
         assert!(!chatter.chat_capable);
         assert!(chatter.tags.iter().any(|tag| tag == "Not a chat model"));
+        let raw = "llama_model_load: error loading model: tensor blk.7.ffn_gate.weight data is not within the file bounds, model is corrupted or incomplete\ntensor([[1, 2]])";
+        assert!(incomplete_model_error(raw));
+        let shown = model_error_text(raw);
+        assert!(shown.starts_with(INCOMPLETE_MODEL));
+        assert!(shown.contains("<details-log>"));
+        assert!(!model_error_summary(raw).contains("tensor"));
         let qwen = models.iter().find(|model| model.name.contains("Qwen")).unwrap();
         assert!(qwen.chat_capable);
         let preset = root.join("preset.ini");

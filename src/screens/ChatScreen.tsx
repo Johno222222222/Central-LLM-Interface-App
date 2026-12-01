@@ -107,7 +107,9 @@ export function ChatScreen() {
               : item,
           ),
         );
-        if (event.status === "error" && event.error) setError(event.error);
+        if (event.status === "error" && event.error) {
+          setError(event.error.split("\n\n<details-log>\n")[0] ?? event.error);
+        }
         const finished = buffers.current.get(event.messageId)?.text ?? "";
         for (const sentence of takeSentences(spoken, finished, true)) sayRef.current(sentence);
       },

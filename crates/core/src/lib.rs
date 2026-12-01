@@ -50,12 +50,13 @@ pub use comfy_run::{
     speech_sentences, RunFailure,
 };
 pub use db::{new_message, now_stamp, Store};
-pub use gguf::{read_gguf_meta, GgufMeta};
+pub use gguf::{gguf_file_is_truncated, gguf_is_truncated, read_gguf_meta, GgufMeta};
 pub use llama::{bundled_origin, llama_command_args, LlamaLaunch, DEFAULT_PORT, VRAM_MARGIN_MIB};
 pub use models::{
     catalog_from_ids, clamp_context_step, collect_projectors, context_ceiling,
     default_context_limit, detect_lu_model_folder, family_for_model_id, family_from_filename,
-    fit_local_models, hosted_catalog, is_chat_gguf, loaded_ids, looks_like_vision, model_tags,
+    fit_local_models, hosted_catalog, incomplete_model_error, is_chat_gguf, loaded_ids, looks_like_vision,
+    model_error_summary, model_error_text, model_tags, INCOMPLETE_MODEL,
     pair_mmproj, parse_model_list, parse_router_models, scan_all_model_dirs, scan_gguf_dir,
     select_model_ids, suggest_context, write_models_preset, CONTEXT_STEPS, DEFAULT_VRAM_BYTES,
 };

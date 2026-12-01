@@ -980,6 +980,11 @@ async fn run_stream(
     if thinking_open && thinking_finished_at.is_empty() {
         thinking_finished_at = central_llm_core::now_stamp();
     }
+    if final_text.trim().is_empty() {
+        if let Some(message) = error.clone() {
+            final_text = message;
+        }
+    }
     if error.is_none()
         && !cancelled
         && final_text.trim().is_empty()
@@ -1053,14 +1058,20 @@ async fn run_stream(
 }
 
 fn explain_model_error(app: &AppHandle, provider: ProviderId, message: String) -> String {
+    let summary = central_llm_core::model_error_summary(&message);
     if provider != ProviderId::Local {
-        return message;
+        return summary;
     }
     let excerpt = llama_log_excerpt(app);
-    if excerpt.is_empty() || message.contains(excerpt.trim()) {
+    let detail = if excerpt.is_empty() || message.contains(excerpt.trim()) {
         message
     } else {
         format!("{message}\n{excerpt}")
+    };
+    if detail.trim().is_empty() || detail.trim() == summary {
+        summary
+    } else {
+        format!("{summary}\n\n<details-log>\n{detail}")
     }
 }
 

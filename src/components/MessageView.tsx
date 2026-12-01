@@ -188,12 +188,25 @@ export function MessageView({
           <p className="muted">{message.attachments.map((file) => file.name).join(", ")}</p>
         ) : null}
         <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ code: CodeBlock }}>
-          {body}
+          {splitServerLog(body).summary}
         </ReactMarkdown>
+        {splitServerLog(body).log ? (
+          <details>
+            <summary>Server log</summary>
+            <pre className="code-block">{splitServerLog(body).log}</pre>
+          </details>
+        ) : null}
         {!user ? <ReplyStatus message={message} streaming={streaming} now={now} /> : null}
       </div>
     </article>
   );
+}
+
+function splitServerLog(body: string): { summary: string; log: string } {
+  const marker = "\n\n<details-log>\n";
+  const index = body.indexOf(marker);
+  if (index < 0) return { summary: body, log: "" };
+  return { summary: body.slice(0, index), log: body.slice(index + marker.length) };
 }
 
 function ReplyStatus({ message, streaming, now }: { message: ChatMessage; streaming: boolean; now: number }) {
