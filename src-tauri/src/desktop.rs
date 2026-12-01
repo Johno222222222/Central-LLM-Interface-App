@@ -675,8 +675,10 @@ fn key_from_name(name: &str) -> Result<enigo::Key, String> {
 
 #[cfg(windows)]
 fn hotkey_thread() {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_ESCAPE};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, RegisterHotKey, MSG, WM_HOTKEY};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_ESCAPE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
     unsafe {
         let ok = RegisterHotKey(
             std::ptr::null_mut(),
