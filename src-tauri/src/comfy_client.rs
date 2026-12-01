@@ -81,6 +81,7 @@ pub async fn import_workflow(state: State<'_, AppState>, path: String) -> Result
         .as_ref()
         .map(|item| missing_class_types(&parsed.class_types, item))
         .unwrap_or_default();
+    let missing_files = central_llm_core::missing_model_files(&parsed.inputs);
     let id = new_id();
     let dir = state.data_dir.join("workflows");
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
@@ -100,8 +101,15 @@ pub async fn import_workflow(state: State<'_, AppState>, path: String) -> Result
         inputs: parsed.inputs,
         outputs: parsed.outputs,
         missing_nodes: missing,
+        missing_files,
         graph_path: graph_path.display().to_string(),
         created_at: central_llm_core::now_stamp(),
+        sort_order: state
+            .store
+            .lock()
+            .map_err(|_| "The app is busy.")?
+            .next_workflow_order()
+            .unwrap_or(0),
     };
     state
         .store
@@ -129,6 +137,37 @@ pub fn set_workflow_tags(state: State<AppState>, id: String, tags: Vec<String>) 
         .lock()
         .map_err(|_| "The app is busy.")?
         .set_workflow_tags(&id, &tags)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn import_workflow_folder(state: State<'_, AppState>, path: String) -> Result<Vec<StoredWorkflow>, String> {
+    let mut imported = Vec::new();
+    let entries = std::fs::read_dir(&path).map_err(|_| "Could not read that folder.".to_string())?;
+    for entry in entries.flatten() {
+        let file = entry.path();
+        let is_json = file.extension().and_then(|item| item.to_str()).is_some_and(|item| item.eq_ignore_ascii_case("json"));
+        if !is_json {
+            continue;
+        }
+        match import_workflow(state.clone(), file.display().to_string()).await {
+            Ok(workflow) => imported.push(workflow),
+            Err(_) => continue,
+        }
+    }
+    if imported.is_empty() {
+        return Err("That folder has no ComfyUI workflow JSON files.".into());
+    }
+    Ok(imported)
+}
+
+#[tauri::command]
+pub fn move_workflow(state: State<AppState>, id: String, direction: i64) -> Result<(), String> {
+    state
+        .store
+        .lock()
+        .map_err(|_| "The app is busy.")?
+        .move_workflow(&id, direction)
         .map_err(|error| error.to_string())
 }
 
@@ -357,13 +396,8 @@ async fn queue_prompt(client: &reqwest::Client, origin: &str, prompt: &Value, cl
         .map_err(|error| format!("Could not queue the workflow. {error}"))?;
     let status = response.status();
     let body: Value = response.json().await.unwrap_or(json!({}));
-    if !status.is_success() {
-        let detail = body
-            .pointer("/error/message")
-            .or_else(|| body.get("error"))
-            .map(|item| item.to_string())
-            .unwrap_or_else(|| format!("HTTP {status}"));
-        return Err(format!("ComfyUI did not queue the prompt. {detail}"));
+    if !status.is_success() || body.get("node_errors").and_then(|item| item.as_object()).is_some_and(|item| !item.is_empty()) {
+        return Err(central_llm_core::explain_queue_error(&body));
     }
     body.get("prompt_id")
         .and_then(|item| item.as_str())

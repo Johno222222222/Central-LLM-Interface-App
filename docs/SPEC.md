@@ -410,11 +410,11 @@ Looking is the screenshot tool from v0.1.1, used on purpose so the model can see
 
 Built-in recipes (Generate, Edit, Animate, and the rest) stay later. This slice is the connection, import, generated controls, a run, and the 3D viewer.
 
-Import skips frontend-only nodes (`MarkdownNote`, `Note`, `PrimitiveNode`, `Reroute`, and groups) and subgraph or component UUIDs. A UUID that matches `definitions.subgraphs` is expanded for the missing-node check instead of being reported as a missing custom node. Widget values follow the connected ComfyUI node's `object_info` input order, and a seed's `control_after_generate` value is not treated as the next input.
+Import skips frontend-only nodes (`MarkdownNote`, `Note`, `PrimitiveNode`, `Reroute`, and groups). A subgraph instance is expanded into the API prompt: inner nodes are named `{instance}:{inner}`, and a value typed on the subgraph is written to every interior input that input feeds, including a socket that is not a widget. Widget values follow `input_order` from the connected ComfyUI, and a seed's `control_after_generate` value is not treated as the next input. Prompts and media inputs are shown first. Model file pickers stay under Advanced. A rejected run shows ComfyUI's `node_errors` in plain English.
 
 ### v0.3 Models
 
-**0.3.1 Installed list.** List installed chat GGUFs and, when folders are configured, Image, Video, and LoRA files, with size, quant, and source path. Chat GGUFs get a fit badge for 12 GB. Local Ollama models are listed read-only. Blank Image, Video, and LoRA folders use the ComfyUI install's `models\checkpoints`, `models\video`, and `models\loras`. Done when an installed local chat model shows up here and in the chat picker.
+**0.3.1 Installed list.** List installed chat GGUFs and, when folders are configured, Image, Video, and LoRA files, with size, quant, and source path. Chat GGUFs get a fit badge for 12 GB. Local Ollama models are listed read-only. The model-file lists recurse ComfyUI's `models` subfolders (checkpoints, diffusion_models, vae, text_encoders, clip, unet, loras, upscale_models) and, when Desktop is connected, also read `/models/<folder>`. These lists are model files, not workflows. Done when an installed local chat model shows up here and in the chat picker.
 
 **0.3.2 Get new, from Hugging Face.** Search GGUF chat models, with size buckets, the category filters listed above, a quant picker, and an optional vision mmproj add-on. Show Runs on your PC or Tight fit for 12 GB. Do not default to IQ2. Done when Johno can search, see a fit badge, download a small GGUF into the app's models folder (`%APPDATA%\app.central-llm-interface\models`, not the ComfyUI folder), and pick it in chat.
 

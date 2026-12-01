@@ -66,92 +66,81 @@ export function MessageView({
             Edit
           </button>
         ) : (
-          <div className="overflow">
-            <button type="button" aria-label="Message actions" onClick={() => setOpen((value) => !value)}>
-              ···
+          <>
+            <button
+              type="button"
+              className={rating === "up" ? "choice on" : "choice"}
+              onClick={() => {
+                setRating("up");
+                onFeedback(message, "up", note);
+              }}
+            >
+              Thumbs up
             </button>
-            {open ? (
-              <div className="overflow-menu">
-                <button
-                  type="button"
-                  disabled={busy || streaming}
-                  onClick={() => {
-                    setOpen(false);
-                    onRetry(message);
-                  }}
-                >
-                  Retry
-                </button>
-                <label className="menu-field">
-                  Retry with
-                  <select value={retryModel} onChange={(event) => setRetryModel(event.target.value)}>
-                    <option value="">Current model</option>
-                    {choices.map((model) => (
-                      <option key={`${model.provider}:${model.id}`} value={model.id}>
-                        {model.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <button
-                  type="button"
-                  disabled={busy || streaming || !retryModel}
-                  onClick={() => {
-                    setOpen(false);
-                    onRetry(message, retryModel);
-                  }}
-                >
-                  Regenerate
-                </button>
-                <button
-                  type="button"
-                  disabled={busy || streaming}
-                  onClick={() => {
-                    setOpen(false);
-                    onBranch(message);
-                  }}
-                >
-                  Branch
-                </button>
-                <div className="thumb-row">
+            <button
+              type="button"
+              className={rating === "down" ? "choice on" : "choice"}
+              onClick={() => setRating("down")}
+            >
+              Thumbs down
+            </button>
+            <button type="button" disabled={busy || streaming} onClick={() => onRetry(message)}>
+              Retry
+            </button>
+            <div className="overflow">
+              <button type="button" aria-label="Retry with another model" onClick={() => setOpen((value) => !value)}>
+                Retry with
+              </button>
+              {open ? (
+                <div className="overflow-menu">
+                  <label className="menu-field">
+                    Retry with another model
+                    <select value={retryModel} onChange={(event) => setRetryModel(event.target.value)}>
+                      <option value="">Pick a model</option>
+                      {choices.map((model) => (
+                        <option key={`${model.provider}:${model.id}`} value={model.id}>
+                          {model.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                   <button
                     type="button"
-                    className={rating === "up" ? "choice on" : "choice"}
+                    disabled={busy || streaming || !retryModel}
                     onClick={() => {
-                      setRating("up");
-                      onFeedback(message, "up", note);
+                      setOpen(false);
+                      onRetry(message, retryModel);
                     }}
                   >
-                    Up
+                    Retry with another model
                   </button>
                   <button
                     type="button"
-                    className={rating === "down" ? "choice on" : "choice"}
-                    onClick={() => setRating("down")}
-                  >
-                    Down
-                  </button>
-                </div>
-                {rating === "down" ? (
-                  <form
-                    className="menu-note"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      onFeedback(message, "down", note);
+                    disabled={busy || streaming}
+                    onClick={() => {
                       setOpen(false);
+                      onBranch(message);
                     }}
                   >
-                    <input
-                      value={note}
-                      placeholder="Optional note"
-                      onChange={(event) => setNote(event.target.value)}
-                    />
-                    <button type="submit">Save</button>
-                  </form>
-                ) : null}
-              </div>
-            ) : null}
-          </div>
+                    Branch
+                  </button>
+                  {rating === "down" ? (
+                    <form
+                      className="menu-note"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        onFeedback(message, "down", note);
+                        setOpen(false);
+                      }}
+                    >
+                      <input value={note} placeholder="Optional note" onChange={(event) => setNote(event.target.value)} />
+                      <button type="submit">Save</button>
+                    </form>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          </>
         )}
       </div>
       <div className="bubble">

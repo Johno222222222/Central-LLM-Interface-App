@@ -85,12 +85,12 @@ export function ModelsScreen() {
     setBusy(true);
     setNotice("");
     try {
-      const found = await api.searchHub(query);
+      const found = await api.searchHub(`${query} ${categories.join(" ")}`.trim());
       setRepos(found);
       setSelected(null);
       if (found.length === 0) setNotice("No GGUF models matched that search.");
     } catch (reason) {
-      setNotice(reason instanceof Error ? reason.message : "Hugging Face search failed.");
+      setNotice(reason instanceof Error ? reason.message : "Hugging Face search failed. Earlier results are still listed.");
     } finally {
       setBusy(false);
     }
@@ -145,7 +145,10 @@ export function ModelsScreen() {
       <h1>Models</h1>
       <section className="card">
         <h2>Installed</h2>
-        <p className="hint">Chat GGUFs live in this app's models folder. Image, video, and LoRA files stay where ComfyUI already keeps them.</p>
+        <p className="hint">
+          Chat GGUFs live in this app's models folder. The lists below are model files ComfyUI already has on disk.
+          They are not workflows. Subfolders are included, and a connected ComfyUI also reports the files it can load.
+        </p>
         <ModelGroup title="Chat" models={chat} />
         <h3>Ollama</h3>
         {ollama.length === 0 ? (
@@ -162,27 +165,14 @@ export function ModelsScreen() {
             ))}
           </ul>
         )}
-        <FolderList
-          title="Image"
-          files={weightsBy("image")}
-          value={settings?.imageModelsDir ?? ""}
-          placeholder="ComfyUI models\\checkpoints"
-          onSave={(value) => void saveFolder("imageModelsDir", value)}
-        />
-        <FolderList
-          title="Video"
-          files={weightsBy("video")}
-          value={settings?.videoModelsDir ?? ""}
-          placeholder="ComfyUI models\\video"
-          onSave={(value) => void saveFolder("videoModelsDir", value)}
-        />
-        <FolderList
-          title="LoRA"
-          files={weightsBy("lora")}
-          value={settings?.loraModelsDir ?? ""}
-          placeholder="ComfyUI models\\loras"
-          onSave={(value) => void saveFolder("loraModelsDir", value)}
-        />
+        <FolderList title="Checkpoints" files={weightsBy("checkpoints")} value={settings?.imageModelsDir ?? ""} placeholder="models\\checkpoints" onSave={(value) => void saveFolder("imageModelsDir", value)} />
+        <FolderList title="Diffusion models" files={weightsBy("diffusion")} value={settings?.videoModelsDir ?? ""} placeholder="models\\diffusion_models" onSave={(value) => void saveFolder("videoModelsDir", value)} />
+        <FolderList title="VAE" files={weightsBy("vae")} value="" placeholder="models\\vae" onSave={() => undefined} />
+        <FolderList title="Text encoders" files={weightsBy("text_encoders")} value="" placeholder="models\\text_encoders" onSave={() => undefined} />
+        <FolderList title="CLIP" files={weightsBy("clip")} value="" placeholder="models\\clip" onSave={() => undefined} />
+        <FolderList title="UNET" files={weightsBy("unet")} value="" placeholder="models\\unet" onSave={() => undefined} />
+        <FolderList title="LoRA" files={weightsBy("lora")} value={settings?.loraModelsDir ?? ""} placeholder="models\\loras" onSave={(value) => void saveFolder("loraModelsDir", value)} />
+        <FolderList title="Upscale models" files={weightsBy("upscale")} value="" placeholder="models\\upscale_models" onSave={() => undefined} />
       </section>
 
       <section className="card">

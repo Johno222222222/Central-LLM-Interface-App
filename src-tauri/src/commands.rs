@@ -1046,37 +1046,106 @@ async fn get_text(state: &AppState, url: &str, api_key: &str) -> Result<String, 
 }
 
 #[tauri::command]
-pub fn list_weight_files(state: State<'_, AppState>) -> Result<Vec<central_llm_core::WeightFile>, String> {
+pub async fn list_weight_files(state: State<'_, AppState>) -> Result<Vec<central_llm_core::WeightFile>, String> {
     let settings = guard(&state.store)?
         .get_settings()
         .map_err(|error| error.to_string())?;
     let mut files = Vec::new();
-    for (kind, folder, configured) in [
-        ("image", "checkpoints", settings.image_models_dir.as_str()),
-        ("video", "video", settings.video_models_dir.as_str()),
+    let rows = [
+        ("checkpoints", "checkpoints", settings.image_models_dir.as_str()),
+        ("diffusion", "diffusion_models", settings.video_models_dir.as_str()),
+        ("vae", "vae", ""),
+        ("text_encoders", "text_encoders", ""),
+        ("clip", "clip", ""),
+        ("unet", "unet", ""),
         ("lora", "loras", settings.lora_models_dir.as_str()),
-    ] {
+        ("upscale", "upscale_models", ""),
+    ];
+    for (kind, folder, configured) in rows {
         let dir = central_llm_core::media_dir(&settings.comfy_path, configured, folder);
-        if dir.is_empty() {
-            continue;
+        if !dir.is_empty() {
+            files.extend(central_llm_core::scan_weight_dir(kind, Path::new(&dir)));
         }
-        files.extend(central_llm_core::scan_weight_dir(kind, Path::new(&dir)));
+        let origin = format!("http://{}:{}", settings.comfy_host.trim(), settings.comfy_port);
+        if let Ok(names) = comfy_model_names(&state, &origin, folder).await {
+            for name in names {
+                if files.iter().any(|file| file.kind == kind && file.name == name) {
+                    continue;
+                }
+                files.push(central_llm_core::WeightFile {
+                    kind: kind.to_string(),
+                    name: name.clone(),
+                    path: format!("{dir}\\{name}"),
+                    size_bytes: 0,
+                });
+            }
+        }
     }
     Ok(files)
+}
+
+async fn comfy_model_names(state: &AppState, origin: &str, folder: &str) -> Result<Vec<String>, String> {
+    let text = get_text(state, &format!("{origin}/models/{folder}"), "").await?;
+    let value: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    let items = value.as_array().cloned().unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect())
 }
 
 #[tauri::command]
 pub async fn search_hub(state: State<'_, AppState>, query: String) -> Result<Vec<central_llm_core::HfRepo>, String> {
     let query = query.trim();
-    if query.is_empty() {
-        return Err("Type a model name to search.".into());
-    }
+    let search = if query.is_empty() { "gguf".to_string() } else { query.to_string() };
     let url = format!(
         "https://huggingface.co/api/models?search={}&filter=gguf&limit=12&sort=downloads&direction=-1",
-        urlencoding(&query)
+        urlencoding(&search)
     );
-    let text = get_text(&state, &url, "").await?;
-    Ok(central_llm_core::parse_hf_repos(&text))
+    let text = get_text(&state, &url, "").await.map_err(|error| format!("Hugging Face search failed. {error}"))?;
+    let mut repos = central_llm_core::parse_hf_repos(&text);
+    for repo in repos.iter_mut().take(8) {
+        if repo.files.iter().any(|file| file.size_bytes > 0) {
+            continue;
+        }
+        let tree = format!(
+            "https://huggingface.co/api/models/{}/tree/main?recursive=1",
+            repo.id.split('/').map(urlencoding).collect::<Vec<_>>().join("/")
+        );
+        if let Ok(body) = get_text(&state, &tree, "").await {
+            if let Ok(rows) = serde_json::from_str::<Vec<Value>>(&body) {
+                for file in &mut repo.files {
+                    if let Some(size) = rows.iter().find(|row| row.get("path").and_then(|item| item.as_str()) == Some(file.name.as_str()))
+                        .and_then(|row| row.get("size"))
+                        .and_then(|item| item.as_u64())
+                    {
+                        file.size_bytes = size;
+                    }
+                }
+                if repo.files.is_empty() {
+                    repo.files = rows
+                        .iter()
+                        .filter_map(|row| {
+                            let path = row.get("path").and_then(|item| item.as_str())?;
+                            if !path.to_ascii_lowercase().ends_with(".gguf") {
+                                return None;
+                            }
+                            Some(central_llm_core::HfFile {
+                                name: path.to_string(),
+                                size_bytes: row.get("size").and_then(|item| item.as_u64()).unwrap_or(0),
+                                quant: central_llm_core::quant_label(path),
+                                vision: path.to_ascii_lowercase().contains("mmproj"),
+                            })
+                        })
+                        .collect();
+                    if let Some(name) = central_llm_core::prefer_quant(&repo.files) {
+                        repo.default_file = name;
+                    }
+                }
+            }
+        }
+    }
+    Ok(repos)
 }
 
 #[tauri::command]

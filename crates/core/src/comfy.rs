@@ -14,6 +14,19 @@ pub struct WorkflowInput {
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub options: Vec<String>,
+    /// Model file pickers and other loader settings, shown behind Advanced.
+    #[serde(default)]
+    pub advanced: bool,
+    /// Every expanded node input this field writes, when it comes from a subgraph.
+    #[serde(default)]
+    pub targets: Vec<InputTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputTarget {
+    pub node_id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -43,8 +56,12 @@ pub struct StoredWorkflow {
     pub inputs: Vec<WorkflowInput>,
     pub outputs: Vec<WorkflowOutput>,
     pub missing_nodes: Vec<String>,
+    #[serde(default)]
+    pub missing_files: Vec<String>,
     pub graph_path: String,
     pub created_at: String,
+    #[serde(default)]
+    pub sort_order: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -118,7 +135,7 @@ pub fn build_prompt(graph: &Value, object_info: Option<&Value>, overrides: &[Inp
     let mut prompt = if is_api_graph(&graph) {
         graph
     } else {
-        ui_to_api(&graph, object_info)?
+        crate::comfy_convert::ui_workflow_to_api(&graph, object_info)?
     };
     let Some(nodes) = prompt.as_object_mut() else {
         return Err("The workflow has no nodes to run.".into());
@@ -233,7 +250,7 @@ fn parse_ui(graph: &Value, object_info: Option<&Value>) -> Result<ParsedWorkflow
         .and_then(|item| item.as_array())
         .map(|nodes| visible_class_types(nodes, graph))
         .unwrap_or_default();
-    let prompt = ui_to_api(graph, object_info);
+    let prompt = crate::comfy_convert::ui_workflow_to_api(graph, object_info).map_err(|error| error);
     let mut parsed = match prompt {
         Ok(prompt) => parse_api(&prompt)?,
         Err(error) => {
@@ -252,6 +269,10 @@ fn parse_ui(graph: &Value, object_info: Option<&Value>) -> Result<ParsedWorkflow
     parsed.format = "ui".into();
     if !class_types.is_empty() {
         parsed.class_types = class_types;
+    }
+    let form = crate::comfy_convert::form_inputs(graph, object_info);
+    if !form.is_empty() {
+        parsed.inputs = form;
     }
     Ok(parsed)
 }
@@ -435,6 +456,8 @@ fn input_from_value(node_id: &str, name: &str, value: &Value) -> WorkflowInput {
         min,
         max,
         options,
+        advanced: false,
+        targets: Vec::new(),
     }
 }
 

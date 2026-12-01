@@ -111,12 +111,21 @@ pub fn media_dir(comfy_path: &str, configured: &str, folder: &str) -> String {
 
 pub fn scan_weight_dir(kind: &str, dir: &Path) -> Vec<WeightFile> {
     let mut files = Vec::new();
+    walk_weights(kind, dir, 6, &mut files);
+    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    files
+}
+
+fn walk_weights(kind: &str, dir: &Path, depth: u32, files: &mut Vec<WeightFile>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return files;
+        return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if path.is_dir() {
+            if depth > 0 {
+                walk_weights(kind, &path, depth - 1, files);
+            }
             continue;
         }
         let Some(name) = path.file_name().and_then(|item| item.to_str()) else {
@@ -139,8 +148,6 @@ pub fn scan_weight_dir(kind: &str, dir: &Path) -> Vec<WeightFile> {
             size_bytes: entry.metadata().map(|meta| meta.len()).unwrap_or(0),
         });
     }
-    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    files
 }
 
 pub fn parse_hf_repos(body: &str) -> Vec<HfRepo> {

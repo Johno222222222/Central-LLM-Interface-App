@@ -109,6 +109,8 @@ export const api = {
   runWorkflow,
   installNodePack,
   revealInFolder,
+  importWorkflowFolder,
+  moveWorkflow,
   listWeightFiles,
   searchHub,
   hubModel,
@@ -374,11 +376,21 @@ async function revealInFolder(path: string): Promise<void> {
   await invoke("reveal_in_folder", { path });
 }
 
+async function importWorkflowFolder(path: string): Promise<StoredWorkflow[]> {
+  if (!isTauri()) throw new Error("Import runs in the Windows app.");
+  return invoke("import_workflow_folder", { path });
+}
+
+async function moveWorkflow(id: string, direction: number): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("move_workflow", { id, direction });
+}
+
 async function listWeightFiles(): Promise<WeightFile[]> {
   if (!isTauri()) {
     return [
       {
-        kind: "image",
+        kind: "checkpoints",
         name: "qwen_image_2.1_bf16.safetensors",
         path: "C:\\Users\\borna\\AppData\\Local\\Comfy-Desktop\\ComfyUI-Installs\\ComfyUI\\ComfyUI\\models\\checkpoints\\qwen_image_2.1_bf16.safetensors",
         sizeBytes: 6_400_000_000,

@@ -141,6 +141,8 @@ pub fn run() {
             comfy_client::list_workflows,
             comfy_client::set_workflow_tags,
             comfy_client::delete_workflow,
+            comfy_client::import_workflow_folder,
+            comfy_client::move_workflow,
             comfy_client::list_create_runs,
             comfy_client::run_workflow,
             comfy_client::install_node_pack,

@@ -91,14 +91,12 @@ export function CreateScreen() {
     setNotice(null);
     setProgress("Sending the workflow to ComfyUI.");
     try {
-      const result = await api.runWorkflow(
-        selected.id,
-        selected.inputs.map((input) => ({
-          nodeId: input.nodeId,
-          name: input.name,
-          value: typedValue(input, values[fieldKey(input)] ?? ""),
-        })),
-      );
+      const payload = selected.inputs.flatMap((input) => {
+        const value = typedValue(input, values[fieldKey(input)] ?? "");
+        const targets = input.targets?.length ? input.targets : [{ nodeId: input.nodeId, name: input.name }];
+        return targets.map((target) => ({ nodeId: target.nodeId, name: target.name, value }));
+      });
+      const result = await api.runWorkflow(selected.id, payload);
       setRuns((list) => [result, ...list]);
       setProgress("Create finished.");
     } catch (reason) {
@@ -115,6 +113,50 @@ export function CreateScreen() {
     const next = tags.split(",").map((item) => item.trim()).filter(Boolean);
     await api.setWorkflowTags(selected.id, next);
     setWorkflows((list) => list.map((item) => (item.id === selected.id ? { ...item, tags: next } : item)));
+  }
+
+  async function importFolder() {
+    if (!isTauri()) {
+      setNotice("Import runs in the Windows app.");
+      return;
+    }
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({ directory: true, multiple: false });
+    if (typeof picked !== "string") return;
+    try {
+      const imported = await api.importWorkflowFolder(picked);
+      setWorkflows(await api.listWorkflows());
+      setNotice(`Imported ${imported.length} workflow${imported.length === 1 ? "" : "s"}.`);
+      if (imported[0]) {
+        setKind((imported[0].kind as CreateKind) || "image");
+        choose(imported[0]);
+      }
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : String(reason));
+    }
+  }
+
+  async function importComfyFolder() {
+    const settings = await api.getSettings();
+    const folder = `${settings.comfyPath.replace(/[\\/]+$/, "")}\\user\\default\\workflows`;
+    try {
+      const imported = await api.importWorkflowFolder(folder);
+      setWorkflows(await api.listWorkflows());
+      setNotice(`Imported ${imported.length} workflow${imported.length === 1 ? "" : "s"} from ComfyUI.`);
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : `No workflows in ${folder}.`);
+    }
+  }
+
+  async function shift(id: string, direction: number) {
+    await api.moveWorkflow(id, direction);
+    setWorkflows(await api.listWorkflows());
+  }
+
+  async function remove(id: string) {
+    await api.deleteWorkflow(id);
+    if (selectedId === id) setSelectedId(null);
+    setWorkflows(await api.listWorkflows());
   }
 
   async function install() {
@@ -142,21 +184,35 @@ export function CreateScreen() {
       <div className="create-layout">
         <section className="card">
           <h2>Workflows</h2>
-          <button type="button" className="secondary" onClick={() => void importFile()}>
-            Import workflow
+          <div className="button-row">
+            <button type="button" className="secondary" onClick={() => void importFile()}>
+              Import workflow
+            </button>
+            <button type="button" className="secondary" onClick={() => void importFolder()}>
+              Import folder
+            </button>
+          </div>
+          <button type="button" className="secondary" onClick={() => void importComfyFolder()}>
+            Import ComfyUI workflows
           </button>
           {visible.length === 0 ? <p className="muted">No {header.label.toLowerCase()} workflows yet.</p> : null}
-          {visible.map((workflow) => (
-            <button
-              key={workflow.id}
-              type="button"
-              className={workflow.id === selectedId ? "chat-open on" : "chat-open"}
-              onClick={() => choose(workflow)}
-            >
-              <strong>{workflow.name}</strong>
-              <span>{workflow.kind} · {workflow.format}</span>
-            </button>
-          ))}
+          <div className="workflow-list">
+            {visible.map((workflow, index) => (
+              <div key={workflow.id} className="workflow-row">
+                <button
+                  type="button"
+                  className={workflow.id === selectedId ? "chat-open on" : "chat-open"}
+                  onClick={() => choose(workflow)}
+                >
+                  <strong>{workflow.name}</strong>
+                  <span>{workflow.kind}</span>
+                </button>
+                <button type="button" className="secondary" disabled={index === 0} onClick={() => void shift(workflow.id, -1)} aria-label="Move up">↑</button>
+                <button type="button" className="secondary" disabled={index === visible.length - 1} onClick={() => void shift(workflow.id, 1)} aria-label="Move down">↓</button>
+                <button type="button" className="secondary" onClick={() => void remove(workflow.id)}>Remove</button>
+              </div>
+            ))}
+          </div>
         </section>
         <section className="card">
           {selected ? (
@@ -166,6 +222,11 @@ export function CreateScreen() {
                 Tags
                 <input value={tags} onChange={(event) => setTags(event.target.value)} onBlur={() => void saveTags()} />
               </label>
+              {selected.missingFiles && selected.missingFiles.length > 0 ? (
+                <div className="banner">
+                  These model files are not in the list ComfyUI reported: {selected.missingFiles.join(", ")}.
+                </div>
+              ) : null}
               {selected.missingNodes.length > 0 ? (
                 <div className="banner">
                   ComfyUI is missing {selected.missingNodes.join(", ")}. Paste a git URL for that pack if you want it installed into custom_nodes.
@@ -178,7 +239,7 @@ export function CreateScreen() {
                   </button>
                 </div>
               ) : null}
-              {selected.inputs.map((input) => (
+              {selected.inputs.filter((input) => !input.advanced).map((input) => (
                 <InputField
                   key={fieldKey(input)}
                   input={input}
@@ -186,6 +247,20 @@ export function CreateScreen() {
                   onChange={(value) => setValues((current) => ({ ...current, [fieldKey(input)]: value }))}
                 />
               ))}
+              {selected.inputs.some((input) => input.advanced) ? (
+                <details>
+                  <summary>Advanced model files</summary>
+                  <p className="hint">These pick the files already installed in ComfyUI. They are not the prompt.</p>
+                  {selected.inputs.filter((input) => input.advanced).map((input) => (
+                    <InputField
+                      key={fieldKey(input)}
+                      input={input}
+                      value={values[fieldKey(input)] ?? ""}
+                      onChange={(value) => setValues((current) => ({ ...current, [fieldKey(input)]: value }))}
+                    />
+                  ))}
+                </details>
+              ) : null}
               <button type="button" className="primary" disabled={busy} onClick={() => void create(false)}>
                 {busy ? "Working…" : "Create"}
               </button>
@@ -258,11 +333,19 @@ function InputField({ input, value, onChange }: { input: WorkflowInput; value: s
     return (
       <label className="field">
         {input.label}
-        <textarea rows={3} value={value} onChange={(event) => onChange(event.target.value)} />
+        <textarea rows={input.name.toLowerCase().includes("prompt") || input.name.toLowerCase().includes("lyric") ? 6 : 3} value={value} onChange={(event) => onChange(event.target.value)} />
       </label>
     );
   }
-  if (input.kind === "sampler" && input.options.length > 0) {
+  if (input.kind === "boolean") {
+    return (
+      <label className="check">
+        <input type="checkbox" checked={value === "true"} onChange={(event) => onChange(event.target.checked ? "true" : "false")} />
+        {input.label}
+      </label>
+    );
+  }
+  if ((input.kind === "sampler" || input.kind === "model") && input.options.length > 0) {
     return (
       <label className="field">
         {input.label}
@@ -321,6 +404,7 @@ function stringify(value: unknown) {
 }
 
 function typedValue(input: WorkflowInput, raw: string) {
+  if (input.kind === "boolean") return raw === "true";
   if (input.kind === "number" || input.kind === "seed") {
     const number = Number(raw);
     return Number.isFinite(number) ? number : 0;

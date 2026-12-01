@@ -142,6 +142,8 @@ export interface WorkflowInput {
   min?: number | null;
   max?: number | null;
   options: string[];
+  advanced?: boolean;
+  targets?: { nodeId: string; name: string }[];
 }
 
 export interface WorkflowOutput {
@@ -158,6 +160,7 @@ export interface StoredWorkflow {
   inputs: WorkflowInput[];
   outputs: WorkflowOutput[];
   missingNodes: string[];
+  missingFiles?: string[];
   graphPath: string;
   createdAt: string;
 }

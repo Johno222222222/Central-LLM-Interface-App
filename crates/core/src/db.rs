@@ -185,6 +185,16 @@ impl Store {
         let count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM settings", [], |row| row.get(0))?;
+        self.ensure_column(
+            "workflows",
+            "missing_files",
+            "missing_files TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        self.ensure_column(
+            "workflows",
+            "sort_order",
+            "sort_order INTEGER NOT NULL DEFAULT 0",
+        )?;
         if count == 0 {
             self.save_settings(defaults)?;
         }
@@ -640,8 +650,8 @@ impl Store {
 impl Store {
     pub fn insert_workflow(&self, workflow: &StoredWorkflow) -> Result<(), CoreError> {
         self.conn.execute(
-            "INSERT INTO workflows (id, name, format, kind, tags_json, inputs_json, outputs_json, missing_json, graph_path, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO workflows (id, name, format, kind, tags_json, inputs_json, outputs_json, missing_json, graph_path, created_at, missing_files, sort_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 workflow.id,
                 workflow.name,
@@ -653,6 +663,8 @@ impl Store {
                 serde_json::to_string(&workflow.missing_nodes)?,
                 workflow.graph_path,
                 workflow.created_at,
+                serde_json::to_string(&workflow.missing_files)?,
+                workflow.sort_order,
             ],
         )?;
         Ok(())
@@ -660,8 +672,8 @@ impl Store {
 
     pub fn list_workflows(&self) -> Result<Vec<StoredWorkflow>, CoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, format, kind, tags_json, inputs_json, outputs_json, missing_json, graph_path, created_at
-             FROM workflows ORDER BY created_at DESC",
+            "SELECT id, name, format, kind, tags_json, inputs_json, outputs_json, missing_json, graph_path, created_at, missing_files, sort_order
+             FROM workflows ORDER BY sort_order ASC, created_at ASC",
         )?;
         let rows = stmt.query_map([], workflow_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
@@ -673,6 +685,27 @@ impl Store {
             params![serde_json::to_string(tags)?, id],
         )?;
         Ok(())
+    }
+
+    pub fn move_workflow(&self, id: &str, direction: i64) -> Result<(), CoreError> {
+        let workflows = self.list_workflows()?;
+        let Some(index) = workflows.iter().position(|item| item.id == id) else {
+            return Ok(());
+        };
+        let other = if direction < 0 { index.checked_sub(1) } else { index.checked_add(1).filter(|item| *item < workflows.len()) };
+        let Some(other) = other else { return Ok(()) };
+        let left = &workflows[index];
+        let right = &workflows[other];
+        let left_order = if left.sort_order == right.sort_order { other as i64 } else { right.sort_order };
+        let right_order = if left.sort_order == right.sort_order { index as i64 } else { left.sort_order };
+        self.conn.execute("UPDATE workflows SET sort_order = ?1 WHERE id = ?2", params![left_order, left.id])?;
+        self.conn.execute("UPDATE workflows SET sort_order = ?1 WHERE id = ?2", params![right_order, right.id])?;
+        Ok(())
+    }
+
+    pub fn next_workflow_order(&self) -> Result<i64, CoreError> {
+        let value: i64 = self.conn.query_row("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM workflows", [], |row| row.get(0))?;
+        Ok(value)
     }
 
     pub fn delete_workflow(&self, id: &str) -> Result<(), CoreError> {
@@ -729,6 +762,7 @@ fn workflow_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredWorkflow> {
     let inputs: String = row.get(5)?;
     let outputs: String = row.get(6)?;
     let missing: String = row.get(7)?;
+    let files: String = row.get(10).unwrap_or_else(|_| "[]".into());
     Ok(StoredWorkflow {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -738,8 +772,10 @@ fn workflow_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredWorkflow> {
         inputs: serde_json::from_str(&inputs).unwrap_or_default(),
         outputs: serde_json::from_str(&outputs).unwrap_or_default(),
         missing_nodes: serde_json::from_str(&missing).unwrap_or_default(),
+        missing_files: serde_json::from_str(&files).unwrap_or_default(),
         graph_path: row.get(8)?,
         created_at: row.get(9)?,
+        sort_order: row.get(11).unwrap_or(0),
     })
 }
 
