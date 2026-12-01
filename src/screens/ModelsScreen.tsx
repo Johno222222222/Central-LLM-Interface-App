@@ -233,6 +233,15 @@ export function ModelsScreen() {
                 <button type="button" className="secondary" onClick={() => setPendingDelete(model)}>
                   Delete
                 </button>
+                {model.tags?.includes("Incomplete file") ? (
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => setQuery(model.name.replace(/\.gguf$/i, ""))}
+                  >
+                    Re-download
+                  </button>
+                ) : null}
               </li>
             ))}
           </ul>

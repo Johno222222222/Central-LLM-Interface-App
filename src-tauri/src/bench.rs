@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use central_llm_core::{
-    fill_missing_rates, new_bench_id, now_stamp, observe_ollama_payload, observe_openai_payload, tasks_for_model,
-    tool_call_is_valid, BenchResult, BenchWinner, ProbeSignal, ProviderId, SecretStore,
+    fill_missing_rates, model_error_summary, new_bench_id, now_stamp, observe_ollama_payload, observe_openai_payload,
+    tasks_for_model, tool_call_is_valid, BenchResult, BenchWinner, ProbeSignal, ProviderId, SecretStore,
 };
 use futures_util::StreamExt;
 use serde::Serialize;
@@ -37,6 +37,7 @@ pub struct BenchStatus {
     pub label: String,
 }
 
+#[derive(Clone)]
 struct Target {
     provider: ProviderId,
     model_id: String,
@@ -222,6 +223,9 @@ async fn run_targets(app: AppHandle, targets: Vec<Target>, batch_id: String, can
         if cancel.load(Ordering::SeqCst) {
             break;
         }
+        unload_model(&state, target).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let baseline = runtime::detect_vram_used_mib().unwrap_or(0);
         let tasks = tasks_for_model(target.sees_images);
         for task in tasks {
             index += 1;
@@ -238,7 +242,7 @@ async fn run_targets(app: AppHandle, targets: Vec<Target>, batch_id: String, can
                 total,
                 "running",
             );
-            let row = probe_task(&state, target, &task, &batch_id, &cancel).await;
+            let row = probe_task(&state, target, &task, &batch_id, &cancel, baseline).await;
             if let Ok(store) = state.store.lock() {
                 let _ = store.insert_benchmark(&row);
             }
@@ -286,6 +290,7 @@ async fn probe_task(
     task: &central_llm_core::BenchTask,
     batch_id: &str,
     cancel: &AtomicBool,
+    baseline_mib: u32,
 ) -> BenchResult {
     let started = now_stamp();
     let mut row = BenchResult {
@@ -320,7 +325,7 @@ async fn probe_task(
             row.completion_tokens = sample.completion_tokens;
             row.prompt_tps = sample.prompt_tps;
             row.gen_tps = sample.gen_tps;
-            row.vram_mib = sample_vram(state, target).await;
+            row.vram_mib = sample_vram(state, target, baseline_mib).await;
             if task.tools {
                 row.tool_ok = Some(tool_call_is_valid(&sample.tool_name, &sample.tool_arguments));
             }
@@ -335,7 +340,8 @@ async fn probe_task(
         }
         Err(error) => {
             row.status = if cancel.load(Ordering::SeqCst) { "cancelled" } else { "error" }.into();
-            row.error = error;
+            row.error = model_error_summary(&error);
+            row.vram_mib = sample_vram(state, target, baseline_mib).await;
         }
     }
     row
@@ -411,10 +417,11 @@ async fn run_probe(state: &AppState, target: &Target, task: &central_llm_core::B
     let total_ms = started.elapsed().as_millis() as u64;
     let ttft_ms = ttft.map(|item| item.as_millis() as u64).unwrap_or(0);
     fill_missing_rates(&mut timings, ttft_ms, total_ms);
-    let error = if text.is_empty() && tool_name.is_empty() && !cancelled {
-        "The model returned an empty reply.".into()
-    } else {
+    let produced = !text.trim().is_empty() || !tool_name.is_empty() || timings.completion_tokens > 0 || timings.gen_tps > 0.0;
+    let error = if produced || cancelled {
         String::new()
+    } else {
+        "The model returned an empty reply.".into()
     };
     Ok(Sample {
         load_ms: timings.load_ms,
@@ -506,6 +513,7 @@ fn request_body(target: &Target, task: &central_llm_core::BenchTask, ollama: boo
             "model": target.model_id,
             "messages": [user],
             "stream": true,
+            "think": false,
             "keep_alive": "10m",
             "options": {"temperature": 0, "num_predict": task.max_tokens}
         });
@@ -519,7 +527,8 @@ fn request_body(target: &Target, task: &central_llm_core::BenchTask, ollama: boo
             "messages": [user],
             "stream": true,
             "temperature": 0,
-            "max_tokens": task.max_tokens
+            "max_tokens": task.max_tokens,
+            "chat_template_kwargs": {"enable_thinking": false}
         });
         if task.tools {
             body["tools"] = tools;
@@ -529,24 +538,46 @@ fn request_body(target: &Target, task: &central_llm_core::BenchTask, ollama: boo
     }
 }
 
-async fn sample_vram(state: &AppState, target: &Target) -> u32 {
-    if target.provider == ProviderId::Ollama {
-        if let Ok(response) = state.client.get(format!("{}/api/ps", target.origin.trim_end_matches('/'))).send().await {
-            if let Ok(value) = response.json::<Value>().await {
-                if let Some(models) = value.get("models").and_then(|item| item.as_array()) {
-                    if let Some(bytes) = models.iter().find(|item| {
-                        item.get("name").and_then(|name| name.as_str()) == Some(target.model_id.as_str())
-                            || item.get("model").and_then(|name| name.as_str()) == Some(target.model_id.as_str())
-                    }).and_then(|item| item.get("size_vram")).and_then(|item| item.as_u64()) {
-                        if bytes > 0 {
-                            return (bytes / (1024 * 1024)) as u32;
-                        }
-                    }
-                }
-            }
-        }
+async fn sample_vram(state: &AppState, target: &Target, baseline_mib: u32) -> u32 {
+    if target.provider == ProviderId::Ollama || target.provider == ProviderId::OllamaCloud {
+        return ollama_vram_mib(state, target).await.unwrap_or(0);
     }
-    runtime::detect_vram_used_mib().unwrap_or(0)
+    let used = runtime::detect_vram_used_mib().unwrap_or(0);
+    used.saturating_sub(baseline_mib)
+}
+
+async fn ollama_vram_mib(state: &AppState, target: &Target) -> Option<u32> {
+    let response = state
+        .client
+        .get(format!("{}/api/ps", target.origin.trim_end_matches('/')))
+        .send()
+        .await
+        .ok()?;
+    let value = response.json::<Value>().await.ok()?;
+    let models = value.get("models").and_then(|item| item.as_array())?;
+    let wanted = target.model_id.to_ascii_lowercase();
+    let matched = models.iter().find(|item| ollama_name_matches(item, &wanted));
+    let chosen = matched.or_else(|| (models.len() == 1).then(|| &models[0]))?;
+    let bytes = chosen.get("size_vram").and_then(json_bytes).filter(|bytes| *bytes > 0)?;
+    Some((bytes / (1024 * 1024)) as u32)
+}
+
+fn ollama_name_matches(item: &Value, wanted: &str) -> bool {
+    ["name", "model"].iter().any(|key| {
+        item.get(*key)
+            .and_then(|name| name.as_str())
+            .map(|name| {
+                let name = name.to_ascii_lowercase();
+                name == wanted || name.starts_with(&format!("{wanted}:")) || wanted.starts_with(&name)
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn json_bytes(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_f64().map(|item| item as u64))
 }
 
 async fn unload_model(state: &AppState, target: &Target) {

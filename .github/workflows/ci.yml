@@ -41,11 +41,20 @@ jobs:
       - name: Bundle CUDA llama-server
         shell: pwsh
         run: ./scripts/fetch-llama-server.ps1
+      - name: Bundle Whisper and Piper
+        shell: pwsh
+        run: ./scripts/fetch-voice.ps1
       - name: Confirm llama-server.exe
         shell: pwsh
         run: |
           if (-not (Test-Path "src-tauri/resources/llama/llama-server.exe")) {
             throw "cuda-13.5 llama-server.exe is missing"
+          }
+          if (-not (Test-Path "src-tauri/resources/whisper/whisper-cli.exe")) {
+            throw "whisper-cli.exe is missing"
+          }
+          if (-not (Test-Path "src-tauri/resources/piper/piper.exe")) {
+            throw "piper.exe is missing"
           }
       - run: npm run tauri build
       - uses: actions/upload-artifact@v4

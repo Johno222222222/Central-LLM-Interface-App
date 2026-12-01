@@ -22,6 +22,12 @@ function vram(mib: number): string {
   return gb >= 1 ? `${gb.toFixed(1)} GB` : `${mib} MB`;
 }
 
+function loadLabel(value: number): string {
+  const text = ms(value);
+  if (text === "—") return "—";
+  return `${text} ${value >= 500 ? "cold" : "warm"}`;
+}
+
 function eligible(model: CatalogModel, includeCloud: boolean): boolean {
   if (model.chatCapable === false) return false;
   if (model.provider === "local" || model.provider === "ollama") return true;
@@ -202,10 +208,10 @@ export function BenchmarkScreen() {
                 <tr key={row.id}>
                   <td>{row.modelName}</td>
                   <td>{row.task}</td>
-                  <td>{row.status === "done" ? rate(row.genTps) : row.status}</td>
+                  <td title={row.error || undefined}>{row.genTps > 0 ? rate(row.genTps) : "—"}</td>
                   <td>{rate(row.promptTps)}</td>
                   <td>{ms(row.ttftMs)}</td>
-                  <td>{ms(row.loadMs)}</td>
+                  <td>{loadLabel(row.loadMs)}</td>
                   <td>{vram(row.vramMib)}</td>
                   <td>{row.task === "tools" ? (row.toolOk ? "Yes" : "No") : "—"}</td>
                   <td>{row.createdAt.slice(0, 16).replace("T", " ")}</td>

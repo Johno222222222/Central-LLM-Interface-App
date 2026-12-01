@@ -116,6 +116,9 @@ export const api = {
   createDebugLog,
   listLibrary,
   deleteLibraryFile,
+  listVoices,
+  transcribeWav,
+  speakText,
   importWorkflowFolder,
   moveWorkflow,
   listWeightFiles,
@@ -395,6 +398,23 @@ async function createDebugLog(): Promise<string> {
 async function listLibrary(kind: string): Promise<LibraryItem[]> {
   if (!isTauri()) return [];
   return invoke("list_library", { kind });
+}
+
+async function listVoices(): Promise<{ id: string; label: string; available: boolean; note: string }[]> {
+  if (!isTauri()) {
+    return [{ id: "en_US-lessac-medium", label: "Piper · Lessac (US English)", available: false, note: "Windows installer" }];
+  }
+  return invoke("list_voices");
+}
+
+async function transcribeWav(wavBase64: string): Promise<string> {
+  if (!isTauri()) return "This is a preview transcript.";
+  return invoke("transcribe_wav", { wavBase64 });
+}
+
+async function speakText(text: string): Promise<string> {
+  if (!isTauri()) throw new Error("Spoken replies run in the Windows app.");
+  return invoke("speak_text", { text });
 }
 
 async function deleteLibraryFile(path: string): Promise<void> {
@@ -904,6 +924,11 @@ const preview = {
     extraModelDirs: [],
     approvedFolders: [],
     mcpServers: [],
+    speakReplies: false,
+    voiceAutoSend: true,
+    sttModel: "base.en",
+    ttsVoice: "en_US-lessac-medium",
+    micDevice: "",
   } as AppSettings,
   runtime: {
     mode: "bundled",

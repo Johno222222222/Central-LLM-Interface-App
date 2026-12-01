@@ -94,7 +94,7 @@ Chat models come from three sources, shown in one picker: local GGUF files run b
 | Sandbox toggle | Later, with tools |
 | Context meter, e.g. 118.8K/256K | v0.1 |
 | Attach files or images | v0.1 for images; docs later |
-| Mic | Later, with Voice |
+| Mic | v0.5, push-to-talk in chat |
 | Think toggle | Later |
 | Reasoning effort: Default, Low, Medium, High | Later |
 | Docs side panel for PDF, DOCX, and TXT | Later |
@@ -105,7 +105,7 @@ Chat models come from three sources, shown in one picker: local GGUF files run b
 | Phone button | Later |
 | Small-Model toggle | Later |
 | Code toggle, inside chat | Later |
-| Voice toggle, inside chat | Later |
+| Voice toggle, inside chat | v0.5 |
 
 Features marked later may appear in the composer as disabled controls so the layout stays close to Locally Uncensored, but they must not be fake-working. v0.1 needs a real streaming reply, persisted threads, the context meter, the sampling popover, and a picker that can reach local and hosted models.
 
@@ -423,11 +423,16 @@ Import skips frontend-only nodes (`MarkdownNote`, `Note`, `Reroute`, and groups)
 
 ### v0.4 Benchmark
 
-**0.4.1 Local suite.** A Benchmark tab that runs Ollama models and chat GGUFs in the app models folder, skipping non-chat files such as chatterbox. Ollama Cloud is optional and off by default. One model at a time. Tasks are chat, coding, reasoning, a valid `add` tool call, and a one-word color question when the model sees images. Record generation and prompt tokens per second, time to first token, load time, and VRAM. Show a sortable history and a line such as "Fastest for coding: gemma4:12b (42 tok/s)." Store every run in `studio.db`. Cancel stops before the next task. Unload the model afterwards. Done when Johno can run a local model, see the table, and find a Recommended badge on the winner in the chat picker.
+**0.4.1 Local suite.** A Benchmark tab that runs Ollama models and chat GGUFs in the app models folder, skipping non-chat files such as chatterbox. Ollama Cloud is optional and off by default. One model at a time. Tasks are chat, coding, reasoning, a valid `add` tool call, and a one-word color question when the model sees images. Record generation and prompt tokens per second, time to first token, load time, and VRAM. Generation speed counts reasoning tokens and prefers llama-server `predicted_per_second` or Ollama `eval_count` / `eval_duration`. Thinking is off for the run, with a budget large enough that a thinking model can still answer. The load column says cold or warm. Ollama VRAM is `/api/ps` `size_vram`. GGUF VRAM is the nvidia-smi change after the previous model is unloaded. A failed row shows the real error in a tooltip. An incomplete GGUF (`llama_model_load` tensor bounds) says to re-download it in Chat, Benchmark, and Models. Show a sortable history and a line such as "Fastest for coding: gemma4:12b (42 tok/s)." Store every run in `studio.db`. Cancel stops before the next task. Unload the model afterwards. Done when Johno can run a local model, see the table, and find a Recommended badge on the winner in the chat picker.
+
+### v0.5 Voice
+
+**0.5.1 Speech in chat.** Hold Mic in the composer. Whisper (whisper.cpp, CPU) writes the transcript into the box and sends it when auto-send is on. Speak replies uses Piper on the CPU, sentence by sentence, with a Stop button. Settings picks the microphone, the Whisper model, and the Piper voice. Chatterbox Q8 stays listed when `chatterbox-q8_0.gguf` is in the models folder and is not sent to llama-server. Speech stays off the GPU so it does not sit beside llama-server and ComfyUI. Done when a held mic fills the box and a spoken reply can be stopped.
+
+**Create runs.** A finished ComfyUI job is detected from history and from websocket `executed` events, including temp previews and nested node ids such as `167:49`. A run that stays on one node with no file for 8 minutes stops with that node id. An execution error is one line in the form (node, exception, and an Out of VRAM hint). The traceback stays in `create-debug.log`. Before a run, the app asks ComfyUI to free GPU memory and unloads a loaded llama-server model. If ComfyUI closes mid-run, the form says it crashed or restarted. Done when Video-SAM3 can finish or time out with a named node, and an out-of-memory run does not paste a tensor dump into the form.
 
 ### Later
 
-- Voice as an in-chat toggle, including the mic.
 - Code as an in-chat toggle, with file-aware coding help.
 - Agent tools: Web, Files, Shell, Screenshot, and the rest of the Locally Uncensored tools row, with clear permission prompts.
 - Docs side panel for PDF, DOCX, and TXT.

@@ -8,6 +8,7 @@ mod benchmark;
 mod comfy;
 mod comfy_convert;
 mod comfy_models;
+mod comfy_run;
 mod db;
 mod gguf;
 mod llama;
@@ -21,48 +22,55 @@ mod tokens;
 mod tools;
 mod types;
 
-pub use comfy::{
-    batch_warning, build_prompt, kind_from_class_types, missing_class_types, parse_workflow, parse_workflow_with_info,
-    CreateOutput, CreateRun, InputTarget, InputValue, ParsedWorkflow, StoredWorkflow, WorkflowInput, WorkflowOutput,
-};
-pub use comfy_convert::{
-    apply_prompt_overrides, class_types_of_prompt, explain_queue_error, form_from_api_prompt, inline_primitives,
-    missing_model_files, strip_ui_nodes,
-};
-pub use comfy_models::{
-    huggingface_cache_dir, is_placeholder_weight, read_hf_cache, resolve_comfy_models_root, HfCacheRepo, HfCacheView,
-};
-pub use benchmark::{
-    bench_summaries, fill_missing_rates, new_bench_id, observe_ollama_payload, observe_openai_payload, tasks_for_model,
-    timings_from_llama, timings_from_ollama, tool_call_is_valid, winners, BenchResult, BenchTask, BenchWinner,
-    ProviderTimings, ProbeSignal, BENCH_TASKS,
-};
 pub use app_awareness::{
     open_tab_name, propose_setting, provider_key_line, quant_label, setting_is_forbidden,
     settings_report, SettingProposal, SettingSnapshot, SettingValue,
 };
+pub use benchmark::{
+    bench_summaries, fill_missing_rates, new_bench_id, observe_ollama_payload,
+    observe_openai_payload, tasks_for_model, timings_from_llama, timings_from_ollama,
+    tool_call_is_valid, winners, BenchResult, BenchTask, BenchWinner, ProbeSignal, ProviderTimings,
+    BENCH_TASKS,
+};
+pub use comfy::{
+    batch_warning, build_prompt, kind_from_class_types, missing_class_types, parse_workflow,
+    parse_workflow_with_info, CreateOutput, CreateRun, InputTarget, InputValue, ParsedWorkflow,
+    StoredWorkflow, WorkflowInput, WorkflowOutput,
+};
+pub use comfy_convert::{
+    apply_prompt_overrides, class_types_of_prompt, explain_queue_error, form_from_api_prompt,
+    inline_primitives, missing_model_files, strip_ui_nodes,
+};
+pub use comfy_models::{
+    huggingface_cache_dir, is_placeholder_weight, read_hf_cache, resolve_comfy_models_root,
+    HfCacheRepo, HfCacheView,
+};
+pub use comfy_run::{
+    failure_from_history, friendly_execution_error, history_failed, history_finished, output_files,
+    speech_sentences, RunFailure,
+};
 pub use db::{new_message, now_stamp, Store};
-pub use gguf::{read_gguf_meta, GgufMeta};
+pub use gguf::{gguf_file_is_truncated, gguf_is_truncated, read_gguf_meta, GgufMeta};
 pub use llama::{bundled_origin, llama_command_args, LlamaLaunch, DEFAULT_PORT, VRAM_MARGIN_MIB};
 pub use models::{
-    catalog_from_ids, clamp_context_step, collect_projectors, context_ceiling, default_context_limit,
-    detect_lu_model_folder, family_for_model_id, family_from_filename, fit_local_models,
-    hosted_catalog, is_chat_gguf, loaded_ids, looks_like_vision, model_tags, pair_mmproj, parse_model_list,
-    parse_router_models,
-    scan_all_model_dirs, scan_gguf_dir, select_model_ids, suggest_context, write_models_preset,
-    CONTEXT_STEPS, DEFAULT_VRAM_BYTES,
+    catalog_from_ids, clamp_context_step, collect_projectors, context_ceiling,
+    default_context_limit, detect_lu_model_folder, family_for_model_id, family_from_filename,
+    fit_local_models, hosted_catalog, incomplete_model_error, is_chat_gguf, loaded_ids, looks_like_vision,
+    model_error_summary, model_error_text, model_tags, INCOMPLETE_MODEL,
+    pair_mmproj, parse_model_list, parse_router_models, scan_all_model_dirs, scan_gguf_dir,
+    select_model_ids, suggest_context, write_models_preset, CONTEXT_STEPS, DEFAULT_VRAM_BYTES,
 };
-pub use reply::classify_reply;
 pub use providers::{
     build_body, build_headers, completion_url, default_origin, friendly_http_error,
     parse_model_ids, redact, stream_completion, test_provider, test_url, CompletionRequest,
     ImagePart, OutgoingMessage, StreamOutcome,
 };
+pub use reply::classify_reply;
 pub use secrets::{require_account, require_hosted, MemorySecretStore, SecretStore};
 pub use sse::{parse_sse_block, SseBuffer, StreamPiece};
 pub use studio::{
-    download_destination, fit_for_12gb, hf_resolve_url, media_dir, ollama_model_count, ollama_models,
-    parse_hf_repos, prefer_quant, scan_weight_dir, HfFile, HfRepo, WeightFile,
+    download_destination, fit_for_12gb, hf_resolve_url, media_dir, ollama_model_count,
+    ollama_models, parse_hf_repos, prefer_quant, scan_weight_dir, HfFile, HfRepo, WeightFile,
 };
 pub use tokens::{estimate_thread_tokens, estimate_tokens, format_context, title_from_message};
 pub use tools::{
@@ -70,8 +78,7 @@ pub use tools::{
     gemini_tools, html_to_text, mcp_initialize, mcp_initialized_notification, mcp_tool_name,
     mcp_tools_call, mcp_tools_list, needs_command_approval, openai_tools, parse_mcp_tool_list,
     path_is_inside, paths_contain, public_http_url, tool_enabled, tool_guidance, McpBuffer,
-    ToolSpec, BRAVE_SEARCH_ACCOUNT,
-    MAX_TOOL_ROUNDS,
+    ToolSpec, BRAVE_SEARCH_ACCOUNT, MAX_TOOL_ROUNDS,
 };
 pub use types::*;
 
