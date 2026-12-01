@@ -9,7 +9,10 @@ use serde_json::{json, Value};
 use crate::ToolToggles;
 
 pub const BRAVE_SEARCH_ACCOUNT: &str = "web-search";
-pub const MAX_TOOL_ROUNDS: u32 = 5;
+pub const MAX_TOOL_ROUNDS: u32 = 12;
+pub const MAX_TOOL_STEPS: usize = 12;
+pub const ALREADY_READ: &str = "You already read this; its content is above. Answer now or read a different file.";
+pub const STEP_LIMIT_REACHED: &str = "Tool step limit reached. Answer now from what you already have. Do not call another tool.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolSpec {
@@ -442,6 +445,198 @@ fn is_drive_root(normalized: &str) -> bool {
         && normalized.as_bytes()[0].is_ascii_alphabetic()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatDecision {
+    Run,
+    AlreadySeen,
+    StopTools,
+}
+
+/// Remembers tool name + arguments for one assistant turn.
+#[derive(Debug, Default)]
+pub struct RepeatGuard {
+    seen: Vec<(String, String)>,
+    repeats: u32,
+}
+
+impl RepeatGuard {
+    pub fn decide(&mut self, name: &str, arguments: &str) -> RepeatDecision {
+        let key = (name.trim().to_string(), canonical_args(arguments));
+        let repeated = self.seen.iter().any(|item| item == &key);
+        self.seen.push(key);
+        if !repeated {
+            return RepeatDecision::Run;
+        }
+        self.repeats += 1;
+        if self.repeats >= 3 {
+            RepeatDecision::StopTools
+        } else {
+            RepeatDecision::AlreadySeen
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedToolCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextTools {
+    pub calls: Vec<ParsedToolCall>,
+    pub cleaned: String,
+}
+
+const TEXT_TOOL_NAMES: &[&str] = &[
+    "code_list",
+    "code_read",
+    "code_search",
+    "code_edit",
+    "files",
+    "shell",
+    "web_search",
+    "web_fetch",
+];
+
+/// Gemma and other local models sometimes write tool calls as JSON in the reply
+/// instead of the tool channel. Pull those out so the result can be sent back.
+pub fn extract_text_tool_calls(text: &str) -> TextTools {
+    let mut calls = Vec::new();
+    let mut cleaned = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('{') {
+        cleaned.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let Some(end) = matching_brace(tail) else {
+            cleaned.push_str(tail);
+            rest = "";
+            break;
+        };
+        let raw = &tail[..=end];
+        if let Some(call) = parse_tool_object(raw) {
+            calls.push(call);
+            let after = &tail[end + 1..];
+            rest = after.trim_start_matches(['\r', '\n']);
+            if cleaned.ends_with("```json") || cleaned.ends_with("```") {
+                if let Some(fence) = cleaned.rfind("```") {
+                    cleaned.truncate(fence);
+                }
+            }
+            if rest.starts_with("```") {
+                rest = rest.trim_start_matches('`');
+                rest = rest.trim_start_matches(['\r', '\n']);
+            }
+        } else {
+            cleaned.push('{');
+            rest = &tail[1..];
+        }
+    }
+    cleaned.push_str(rest);
+    let cleaned = cleaned
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            trimmed != "```" && trimmed != "```json" && trimmed != "```JSON"
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let cleaned = cleaned.trim().to_string();
+    TextTools { calls, cleaned }
+}
+
+fn matching_brace(text: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape = false;
+    for (index, ch) in text.char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_tool_object(raw: &str) -> Option<ParsedToolCall> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let name = value
+        .get("action")
+        .or_else(|| value.get("name"))
+        .or_else(|| value.get("tool"))
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !TEXT_TOOL_NAMES.contains(&name.as_str()) {
+        return None;
+    }
+    let arguments = if let Some(args) = value.get("arguments").or_else(|| value.get("args")) {
+        match args {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        }
+    } else {
+        let mut object = serde_json::Map::new();
+        for key in ["path", "query", "command", "url", "action_input"] {
+            if let Some(item) = value.get(key) {
+                let name = if key == "action_input" { "path" } else { key };
+                object.insert(name.to_string(), item.clone());
+            }
+        }
+        if object.is_empty() {
+            "{}".into()
+        } else {
+            Value::Object(object).to_string()
+        }
+    };
+    Some(ParsedToolCall { name, arguments })
+}
+
+fn canonical_args(arguments: &str) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(arguments) else {
+        return arguments.split_whitespace().collect::<Vec<_>>().join(" ").replace('\\', "/").to_ascii_lowercase();
+    };
+    canonical_value(&value)
+}
+
+fn canonical_value(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<_> = map.keys().cloned().collect();
+            keys.sort();
+            let parts: Vec<_> = keys
+                .iter()
+                .map(|key| format!("{key}:{}", canonical_value(&map[key])))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(items) => {
+            let parts: Vec<_> = items.iter().map(canonical_value).collect();
+            format!("[{}]", parts.join(","))
+        }
+        Value::String(text) => text.replace('\\', "/").trim().to_ascii_lowercase(),
+        other => other.to_string(),
+    }
+}
+
 pub fn tool_guidance(approved_folders: &[String], include_app: bool) -> String {
     let folders = if approved_folders.is_empty() {
         "none approved yet".to_string()
@@ -449,7 +644,7 @@ pub fn tool_guidance(approved_folders: &[String], include_app: bool) -> String {
         approved_folders.join(", ")
     };
     let mut text = format!(
-        "Tools are available. The files tool can only read these approved folders: {folders}. Do not invent paths outside them. Keep listings short."
+        "Tools are available. The files tool can only read these approved folders: {folders}. Do not invent paths outside them. In Code mode, read each path once, then answer. Do not call the same tool with the same arguments again. Keep listings short."
     );
     if include_app {
         text.push_str(" You can inspect this app with get_app_state, list_settings, list_models, list_threads, and get_server_status.");
@@ -693,6 +888,28 @@ mod tests {
             r"\\?\C:\Users\Public",
             r"C:/Users/Public/ComfyUI"
         ));
+    }
+
+    #[test]
+    fn a_repeated_tool_call_is_not_run_again_and_three_repeats_stop_tools() {
+        let mut guard = RepeatGuard::default();
+        let header = r#"{"path":"GameModes/WorldSettings.h"}"#;
+        let source = r#"{"path":"GameModes/WorldSettings.cpp"}"#;
+        assert_eq!(guard.decide("code_read", header), RepeatDecision::Run);
+        assert_eq!(guard.decide("code_read", source), RepeatDecision::Run);
+        assert_eq!(
+            guard.decide("code_read", r#"{"path":"GameModes\\WorldSettings.h"}"#),
+            RepeatDecision::AlreadySeen
+        );
+        assert_eq!(guard.decide("code_read", source), RepeatDecision::AlreadySeen);
+        assert_eq!(guard.decide("code_read", header), RepeatDecision::StopTools);
+        let text = "Let me look.\n```json\n{\"action\":\"code_read\",\"path\":\"GameModes/GameModeBase.cpp\"}\n```\n";
+        let extracted = extract_text_tool_calls(text);
+        assert_eq!(extracted.calls.len(), 1);
+        assert_eq!(extracted.calls[0].name, "code_read");
+        assert!(extracted.calls[0].arguments.contains("GameModeBase.cpp"));
+        assert!(extracted.cleaned.contains("Let me look"));
+        assert!(!extracted.cleaned.contains("code_read"));
     }
 
     #[test]

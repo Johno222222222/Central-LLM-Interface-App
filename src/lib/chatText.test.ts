@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { NAV } from "../types";
-import { assistantErrorText, chatPickerModels, cycleEffort, formatContext, formatElapsed, groupModels } from "./chatText";
+import { assistantErrorText, chatPickerModels, cycleEffort, formatContext, formatElapsed, groupModels, splitToolJson } from "./chatText";
 import type { CatalogModel } from "../types";
 
 describe("context meter", () => {
@@ -23,6 +23,23 @@ describe("reasoning effort", () => {
     expect(cycleEffort("low")).toBe("medium");
     expect(cycleEffort("medium")).toBe("high");
     expect(cycleEffort("high")).toBe("default");
+  });
+});
+
+describe("tool call collapse", () => {
+  it("groups consecutive code_read json blocks into one row", () => {
+    const text = [
+      "Let me look.",
+      "```json",
+      '{"action":"code_read","path":"GameModes/WorldSettings.h"}',
+      "```",
+      "```json",
+      '{"action":"code_read","path":"GameModes/WorldSettings.cpp"}',
+      "```",
+    ].join("\n");
+    const parts = splitToolJson(text);
+    expect(parts[0]).toEqual({ kind: "text", text: "Let me look." });
+    expect(parts[1]).toMatchObject({ kind: "reads", title: "Read 2 files" });
   });
 });
 

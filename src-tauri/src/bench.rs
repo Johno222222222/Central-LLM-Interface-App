@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use central_llm_core::{
-    fill_missing_rates, model_error_summary, new_bench_id, now_stamp, observe_ollama_payload, observe_openai_payload,
+    fill_missing_rates, load_failure_line, model_error_summary, new_bench_id, now_stamp, observe_ollama_payload,
+    observe_openai_payload,
     tasks_for_model, tool_call_is_valid, BenchResult, BenchWinner, ProbeSignal, ProviderId, SecretStore,
 };
 use futures_util::StreamExt;
@@ -219,47 +220,169 @@ async fn run_targets(app: AppHandle, targets: Vec<Target>, batch_id: String, can
     let total = targets.iter().map(|target| tasks_for_model(target.sees_images).len()).sum::<usize>() as u32;
     let mut index = 0u32;
     let state = app.state::<AppState>();
+    let ollama_origin = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|store| store.get_settings().ok())
+        .map(|settings| settings.ollama_url)
+        .unwrap_or_default();
     for target in &targets {
         if cancel.load(Ordering::SeqCst) {
             break;
         }
-        unload_model(&state, target).await;
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        let baseline = runtime::detect_vram_used_mib().unwrap_or(0);
         let tasks = tasks_for_model(target.sees_images);
+        if target.provider == ProviderId::Local {
+            free_ollama(&state, &ollama_origin).await;
+            set_label(&app, &format!("Loading model · {}", target.model_name));
+            match prepare_local(&app, target).await {
+                Ok(vram) => {
+                    for task in tasks {
+                        index += 1;
+                        if cancel.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        set_label(&app, &format!("{} · {}", target.model_name, task.id));
+                        emit(&app, &batch_id, &target.model_name, task.id, index, total, "running");
+                        let mut row = probe_task(&state, target, &task, &batch_id, &cancel, 0).await;
+                        if row.vram_mib < 128 {
+                            row.vram_mib = vram;
+                        }
+                        if let Ok(store) = state.store.lock() {
+                            let _ = store.insert_benchmark(&row);
+                        }
+                        emit(&app, &batch_id, &target.model_name, task.id, index, total, &row.status);
+                    }
+                }
+                Err(reason) => {
+                    for task in tasks {
+                        index += 1;
+                        let row = failed_row(target, &task, &batch_id, &reason);
+                        if let Ok(store) = state.store.lock() {
+                            let _ = store.insert_benchmark(&row);
+                        }
+                        emit(&app, &batch_id, &target.model_name, task.id, index, total, "failed");
+                    }
+                }
+            }
+            continue;
+        }
+        if let Ok(mut process) = state.llama.lock() {
+            runtime::release_for_other_model(&mut process);
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let baseline = runtime::detect_vram_used_mib().unwrap_or(0);
         for task in tasks {
             index += 1;
             if cancel.load(Ordering::SeqCst) {
                 break;
             }
             set_label(&app, &format!("{} · {}", target.model_name, task.id));
-            emit(
-                &app,
-                &batch_id,
-                &target.model_name,
-                task.id,
-                index,
-                total,
-                "running",
-            );
+            emit(&app, &batch_id, &target.model_name, task.id, index, total, "running");
             let row = probe_task(&state, target, &task, &batch_id, &cancel, baseline).await;
             if let Ok(store) = state.store.lock() {
                 let _ = store.insert_benchmark(&row);
             }
-            emit(
-                &app,
-                &batch_id,
-                &target.model_name,
-                task.id,
-                index,
-                total,
-                &row.status,
-            );
+            emit(&app, &batch_id, &target.model_name, task.id, index, total, &row.status);
         }
         unload_model(&state, target).await;
     }
     set_label(&app, "");
     emit(&app, &batch_id, "", "", index, total, "finished");
+}
+
+async fn prepare_local(app: &AppHandle, target: &Target) -> Result<u32, String> {
+    let state = app.state::<AppState>();
+    let (settings, overrides) = {
+        let store = state.store.lock().map_err(|_| "The app is busy.".to_string())?;
+        let settings = store.get_settings().map_err(|error| error.to_string())?;
+        let overrides = store.model_context_overrides().unwrap_or_default();
+        (settings, overrides)
+    };
+    let before = runtime::detect_vram_used_mib().unwrap_or(0);
+    {
+        let mut process = state.llama.lock().map_err(|_| "The app is busy.".to_string())?;
+        runtime::sync_runtime(app, &mut process, &settings, &overrides, Some(&target.model_id))?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if runtime::health_ready(&state.client, &target.origin).await {
+            ready = true;
+            break;
+        }
+        if let Ok(mut process) = state.llama.lock() {
+            if process.bundled_exited() {
+                let log = runtime::server_log_tail(app);
+                return Err(load_failure_line(&format!("{}\n{log}", process.detail)));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    if !ready {
+        let log = runtime::server_log_tail(app);
+        return Err(load_failure_line(&format!(
+            "The model is still loading. llama-server did not report healthy in time.\n{log}"
+        )));
+    }
+    let pid = state.llama.lock().ok().and_then(|process| runtime::child_pid(&process));
+    let measured = pid.and_then(runtime::vram_for_pid).filter(|mib| *mib >= 128);
+    Ok(measured.unwrap_or_else(|| {
+        runtime::detect_vram_used_mib().unwrap_or(0).saturating_sub(before)
+    }))
+}
+
+fn failed_row(target: &Target, task: &central_llm_core::BenchTask, batch_id: &str, reason: &str) -> BenchResult {
+    BenchResult {
+        id: new_bench_id(),
+        created_at: now_stamp(),
+        batch_id: batch_id.to_string(),
+        provider: target.provider.slug().to_string(),
+        model_id: target.model_id.clone(),
+        model_name: target.model_name.clone(),
+        task: task.id.to_string(),
+        status: "failed".into(),
+        load_ms: 0,
+        ttft_ms: 0,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        prompt_tps: 0.0,
+        gen_tps: 0.0,
+        vram_mib: 0,
+        tool_ok: None,
+        error: reason.to_string(),
+    }
+}
+
+async fn free_ollama(state: &AppState, origin: &str) {
+    let origin = origin.trim().trim_end_matches('/');
+    if origin.is_empty() {
+        return;
+    }
+    let Ok(response) = state.client.get(format!("{origin}/api/ps")).send().await else {
+        return;
+    };
+    let Ok(value) = response.json::<Value>().await else {
+        return;
+    };
+    let Some(models) = value.get("models").and_then(|item| item.as_array()) else {
+        return;
+    };
+    for model in models {
+        let Some(name) = model
+            .get("name")
+            .or_else(|| model.get("model"))
+            .and_then(|item| item.as_str())
+        else {
+            continue;
+        };
+        let _ = state
+            .client
+            .post(format!("{origin}/api/generate"))
+            .json(&json!({ "model": name, "keep_alive": 0 }))
+            .send()
+            .await;
+    }
 }
 
 fn set_label(app: &AppHandle, label: &str) {
@@ -334,13 +457,13 @@ async fn probe_task(
             } else if sample.error.is_empty() {
                 row.status = "done".into();
             } else {
-                row.status = "error".into();
+                row.status = "failed".into();
                 row.error = sample.error;
             }
         }
         Err(error) => {
-            row.status = if cancel.load(Ordering::SeqCst) { "cancelled" } else { "error" }.into();
-            row.error = model_error_summary(&error);
+            row.status = if cancel.load(Ordering::SeqCst) { "cancelled" } else { "failed" }.into();
+            row.error = load_failure_line(&model_error_summary(&error));
             row.vram_mib = sample_vram(state, target, baseline_mib).await;
         }
     }
@@ -360,6 +483,42 @@ struct Sample {
     error: String,
 }
 
+async fn send_probe(
+    state: &AppState,
+    target: &Target,
+    url: &str,
+    body: &Value,
+    cancel: &AtomicBool,
+) -> Result<reqwest::Response, String> {
+    let mut last_error = String::new();
+    for try_index in 0..6 {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Cancelled.".into());
+        }
+        let mut builder = state.client.post(url).json(body);
+        if !target.key.is_empty() {
+            builder = builder.header("authorization", format!("Bearer {}", target.key));
+        }
+        match tokio::time::timeout(Duration::from_secs(90), builder.send()).await {
+            Ok(Ok(response)) if response.status().as_u16() == 503 => {
+                last_error = response.text().await.unwrap_or_else(|_| "Loading model".into());
+                tokio::time::sleep(Duration::from_millis(400 * (try_index as u64 + 1))).await;
+            }
+            Ok(Ok(response)) => return Ok(response),
+            Ok(Err(error)) => {
+                last_error = format!("Could not reach the model. {error}");
+                tokio::time::sleep(Duration::from_millis(400 * (try_index as u64 + 1))).await;
+            }
+            Err(_) => return Err("The model did not answer in time.".into()),
+        }
+    }
+    Err(if last_error.is_empty() {
+        "The model did not answer in time.".into()
+    } else {
+        last_error
+    })
+}
+
 async fn run_probe(state: &AppState, target: &Target, task: &central_llm_core::BenchTask, cancel: &AtomicBool) -> Result<Sample, String> {
     let ollama = matches!(target.provider, ProviderId::Ollama | ProviderId::OllamaCloud);
     let url = if ollama {
@@ -368,15 +527,8 @@ async fn run_probe(state: &AppState, target: &Target, task: &central_llm_core::B
         format!("{}/v1/chat/completions", target.origin.trim_end_matches('/'))
     };
     let body = request_body(target, task, ollama);
-    let mut builder = state.client.post(&url).json(&body);
-    if !target.key.is_empty() {
-        builder = builder.header("authorization", format!("Bearer {}", target.key));
-    }
     let started = Instant::now();
-    let response = tokio::time::timeout(Duration::from_secs(30), builder.send())
-        .await
-        .map_err(|_| "The model did not answer in time.".to_string())?
-        .map_err(|error| format!("Could not reach the model. {error}"))?;
+    let response = send_probe(state, target, &url, &body, cancel).await?;
     if !response.status().is_success() {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();

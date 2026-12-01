@@ -53,6 +53,54 @@ pub fn stop(process: &mut LlamaProcess) {
     process.running = false;
 }
 
+/// Stop the bundled server and forget which GGUF it had, so Ollama can use the GPU.
+pub fn release_for_other_model(process: &mut LlamaProcess) {
+    process.loaded_model.clear();
+    process.launch_key.clear();
+    process.fingerprint.clear();
+    stop(process);
+    process.detail = "llama-server is stopped so another model can use the GPU.".into();
+}
+
+pub fn child_pid(process: &LlamaProcess) -> Option<u32> {
+    process.child.as_ref().map(|child| child.id())
+}
+
+pub fn parse_process_vram(csv: &str, pid: u32) -> Option<u32> {
+    csv.lines().find_map(|line| {
+        let mut parts = line.split(',');
+        let got = parts.next()?.trim().parse::<u32>().ok()?;
+        let mib = parts.next()?.trim().parse::<u32>().ok()?;
+        (got == pid && mib > 0).then_some(mib)
+    })
+}
+
+#[cfg(test)]
+mod vram_tests {
+    use super::parse_process_vram;
+
+    #[test]
+    fn process_vram_matches_the_llama_server_pid() {
+        let csv = "111, 45\n222, 8192\n";
+        assert_eq!(parse_process_vram(csv, 222), Some(8192));
+        assert_eq!(parse_process_vram(csv, 111), Some(45));
+        assert_eq!(parse_process_vram(csv, 9), None);
+    }
+}
+
+pub fn vram_for_pid(pid: u32) -> Option<u32> {
+    let mut command = Command::new("nvidia-smi");
+    command.args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let output = command.output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_process_vram(&text, pid)
+}
+
 pub fn force_restart(process: &mut LlamaProcess) {
     process.fingerprint.clear();
     process.launch_key.clear();
@@ -274,7 +322,7 @@ pub fn sync_runtime(
     }
 }
 
-fn server_log_tail(app: &AppHandle) -> String {
+pub fn server_log_tail(app: &AppHandle) -> String {
     let Some(path) = app
         .path()
         .app_data_dir()

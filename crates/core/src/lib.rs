@@ -28,7 +28,7 @@ pub use app_awareness::{
     settings_report, SettingProposal, SettingSnapshot, SettingValue,
 };
 pub use benchmark::{
-    bench_summaries, fill_missing_rates, new_bench_id, observe_ollama_payload,
+    bench_summaries, fill_missing_rates, load_failure_line, new_bench_id, observe_ollama_payload,
     observe_openai_payload, tasks_for_model, timings_from_llama, timings_from_ollama,
     tool_call_is_valid, winners, BenchResult, BenchTask, BenchWinner, ProbeSignal, ProviderTimings,
     BENCH_TASKS,
@@ -65,7 +65,7 @@ pub use models::{
 pub use providers::{
     build_body, build_headers, completion_url, default_origin, friendly_http_error,
     health_body_ready, is_model_loading_error, parse_model_ids, redact, stream_completion,
-    test_provider, test_url, CompletionRequest, ImagePart, OutgoingMessage, StreamOutcome,
+    test_provider, test_url, CompletionRequest, ImagePart, OutgoingMessage, StreamOutcome, ToolCall,
 };
 pub use reply::classify_reply;
 pub use secrets::{require_account, require_hosted, MemorySecretStore, SecretStore};
@@ -80,8 +80,9 @@ pub use tools::{
     anthropic_tools, brave_search_url, builtin_tools, code_tools, enabled_builtin, encode_mcp_message,
     gemini_tools, html_to_text, mcp_initialize, mcp_initialized_notification, mcp_tool_name,
     mcp_tools_call, mcp_tools_list, needs_command_approval, openai_tools, parse_mcp_tool_list,
-    path_is_inside, paths_contain, public_http_url, tool_enabled, tool_guidance, McpBuffer,
-    ToolSpec, BRAVE_SEARCH_ACCOUNT, MAX_TOOL_ROUNDS,
+    path_is_inside, paths_contain, public_http_url, tool_enabled, tool_guidance, extract_text_tool_calls,
+    McpBuffer, ParsedToolCall, RepeatDecision, RepeatGuard, TextTools, ToolSpec, ALREADY_READ,
+    BRAVE_SEARCH_ACCOUNT, MAX_TOOL_ROUNDS, MAX_TOOL_STEPS, STEP_LIMIT_REACHED,
 };
 pub use types::*;
 

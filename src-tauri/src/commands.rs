@@ -15,8 +15,9 @@ use central_llm_core::{
     path_is_inside, read_hf_cache, redact, resolve_comfy_models_root, scan_weight_dir,
     stream_completion, test_provider, test_url, title_from_message, tool_guidance, AppSettings,
     Attachment, CatalogModel, Chat, ChatMessage, ChatSettings, ChatSummary, CompletionRequest,
-    HfCacheView, ImagePart, OutgoingMessage, ProviderId, ProviderStatus, StreamPiece, ToolStep,
-    WeightFile, BRAVE_SEARCH_ACCOUNT, MAX_TOOL_ROUNDS,
+    HfCacheView, ImagePart, OutgoingMessage, ProviderId, ProviderStatus, RepeatDecision, RepeatGuard,
+    StreamPiece, ToolCall, ToolStep, WeightFile, ALREADY_READ, BRAVE_SEARCH_ACCOUNT, MAX_TOOL_STEPS,
+    STEP_LIMIT_REACHED,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -876,7 +877,7 @@ async fn run_stream(
             "Code mode is on, but no workspace folder is chosen yet.".to_string()
         } else {
             format!(
-                "Code mode workspace: {folder}. Use code_list, code_read, and code_search with paths relative to that folder. Only call code_edit when the user asked you to create or change a file. Ask first if they did not. code_edit proposes a diff in that workspace and does not write until the user accepts it. Never write under Temp or AppData. shell runs in the workspace folder only after the user approves the command."
+                "Code mode workspace: {folder}. Use code_list first and only read paths it returns. Do not invent paths. Read each file once, then answer. Only call code_edit when the user asked you to create or change a file. Ask first if they did not. code_edit proposes a diff in that workspace and does not write until the user accepts it. Never write under Temp or AppData. shell runs in the workspace folder only after the user approves the command."
             )
         };
         request
@@ -948,10 +949,20 @@ async fn run_stream(
     }
 
     if !still_loading {
-    for _ in 0..MAX_TOOL_ROUNDS {
+    let mut repeats = RepeatGuard::default();
+    let mut steps_used = 0usize;
+    let mut force_answer = false;
+    for _ in 0..MAX_TOOL_STEPS {
         if flag.load(Ordering::Relaxed) {
             cancelled = true;
             break;
+        }
+        if force_answer {
+            request.tools.clear();
+            request.messages.push(OutgoingMessage::text(
+                "user",
+                "Stop calling tools. Answer the user now from the files you already read.",
+            ));
         }
         let mut text = String::new();
         let mut thinking = String::new();
@@ -1040,13 +1051,20 @@ async fn run_stream(
             thinking_finished_at = central_llm_core::now_stamp();
             thinking_open = false;
         }
-        if outcome.tool_calls.is_empty() || cancelled {
+        if cancelled || force_answer {
             break;
         }
+        let (calls, cleaned) = calls_from_outcome(&outcome.tool_calls, &final_text);
+        if calls.is_empty() {
+            break;
+        }
+        final_text = cleaned;
+        let from_text = outcome.tool_calls.is_empty();
         let mut assistant_turn = OutgoingMessage::text("assistant", final_text.clone());
-        assistant_turn.tool_calls = outcome.tool_calls.clone();
+        assistant_turn.tool_calls = calls.clone();
         request.messages.push(assistant_turn);
-        for call in outcome.tool_calls {
+        let mut recap = String::from("Tool results. Use these and do not read the same path again.\n");
+        for call in calls {
             let mut step = ToolStep {
                 id: call.id.clone(),
                 name: call.name.clone(),
@@ -1091,17 +1109,43 @@ async fn run_stream(
                     continue;
                 }
             }
-            let result_text =
-                run_tool(&app, &call.name, &call.arguments, &settings, &chat_id).await;
+            steps_used += 1;
+            let decision = if steps_used > MAX_TOOL_STEPS {
+                RepeatDecision::StopTools
+            } else {
+                repeats.decide(&call.name, &call.arguments)
+            };
+            if matches!(decision, RepeatDecision::StopTools) || steps_used >= MAX_TOOL_STEPS {
+                force_answer = true;
+            }
+            let result_text = match decision {
+                RepeatDecision::Run => run_tool(&app, &call.name, &call.arguments, &settings, &chat_id).await,
+                RepeatDecision::AlreadySeen => ALREADY_READ.to_string(),
+                RepeatDecision::StopTools => {
+                    if steps_used > MAX_TOOL_STEPS {
+                        STEP_LIMIT_REACHED.to_string()
+                    } else {
+                        ALREADY_READ.to_string()
+                    }
+                }
+            };
             step.finished_at = Some(central_llm_core::now_stamp());
             step.status = "done".into();
             step.result = Some(result_text.clone());
             steps.push(step.clone());
             emit_step(&app, &chat_id, &assistant_id, &step);
+            let excerpt: String = result_text.chars().take(6_000).collect();
             let mut tool_message = OutgoingMessage::text("tool", result_text);
-            tool_message.tool_call_id = Some(call.id);
+            tool_message.tool_call_id = Some(call.id.clone());
             tool_message.tool_name = Some(call.name.clone());
             request.messages.push(tool_message);
+            recap.push_str(&format!("\n{} {}\n{excerpt}\n", call.name, call.arguments));
+            if force_answer {
+                break;
+            }
+        }
+        if from_text {
+            request.messages.push(OutgoingMessage::text("user", recap));
         }
         if let Ok(store) = app.state::<AppState>().store.lock() {
             let _ = store.save_tool_steps(
@@ -1198,6 +1242,28 @@ async fn run_stream(
             thinking_finished_at,
         },
     );
+}
+
+fn calls_from_outcome(native: &[ToolCall], text: &str) -> (Vec<ToolCall>, String) {
+    if !native.is_empty() {
+        return (native.to_vec(), text.to_string());
+    }
+    let extracted = central_llm_core::extract_text_tool_calls(text);
+    if extracted.calls.is_empty() {
+        return (Vec::new(), text.to_string());
+    }
+    let calls = extracted
+        .calls
+        .into_iter()
+        .enumerate()
+        .map(|(index, call)| ToolCall {
+            index: index as u32,
+            id: format!("text-{index}-{}", call.name),
+            name: call.name,
+            arguments: call.arguments,
+        })
+        .collect();
+    (calls, extracted.cleaned)
 }
 
 fn explain_model_error(app: &AppHandle, provider: ProviderId, message: String) -> String {

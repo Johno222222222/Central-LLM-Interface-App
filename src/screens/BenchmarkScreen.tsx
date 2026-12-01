@@ -206,14 +206,17 @@ export function BenchmarkScreen() {
             <tbody>
               {sorted.map((row) => (
                 <tr key={row.id}>
-                  <td>{row.modelName}</td>
+                  <td>
+                    {row.modelName}
+                    {row.status === "failed" || row.status === "error" ? <div className="hint">Failed · {row.error || "the model did not answer"}</div> : null}
+                  </td>
                   <td>{row.task}</td>
-                  <td title={row.error || undefined}>{row.genTps > 0 ? rate(row.genTps) : "—"}</td>
-                  <td>{rate(row.promptTps)}</td>
-                  <td>{ms(row.ttftMs)}</td>
-                  <td>{loadLabel(row.loadMs)}</td>
+                  <td title={row.error || undefined}>{row.status === "failed" || row.status === "error" ? "Failed" : row.genTps > 0 ? rate(row.genTps) : "—"}</td>
+                  <td>{row.status === "failed" || row.status === "error" ? "Failed" : rate(row.promptTps)}</td>
+                  <td>{row.status === "failed" || row.status === "error" ? "Failed" : ms(row.ttftMs)}</td>
+                  <td>{row.status === "failed" || row.status === "error" ? "Failed" : loadLabel(row.loadMs)}</td>
                   <td>{vram(row.vramMib)}</td>
-                  <td>{row.task === "tools" ? (row.toolOk ? "Yes" : "No") : "—"}</td>
+                  <td>{row.task === "tools" ? (row.status === "failed" || row.status === "error" ? "Failed" : row.toolOk ? "Yes" : "No") : "—"}</td>
                   <td>{row.createdAt.slice(0, 16).replace("T", " ")}</td>
                 </tr>
               ))}

@@ -569,6 +569,21 @@ fn field_from(
     }
 }
 
+fn filename_media_kind(value: &Value) -> Option<&'static str> {
+    let text = value.as_str()?.trim();
+    if text.is_empty() || text.contains(' ') {
+        return None;
+    }
+    let lower = text.rsplit(['/', '\\']).next().unwrap_or(text).to_ascii_lowercase();
+    if lower.ends_with(".mp4") || lower.ends_with(".webm") || lower.ends_with(".mov") || lower.ends_with(".mkv") {
+        Some("video")
+    } else if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".webp") || lower.ends_with(".gif") {
+        Some("image")
+    } else {
+        None
+    }
+}
+
 fn kind_for_field(name: &str, value: &Value, spec: Option<&Value>) -> String {
     let spec_type = spec.and_then(|item| item.as_array()).and_then(|items| items.first()).and_then(|item| item.as_str()).unwrap_or("");
     let key = name.to_ascii_lowercase();
@@ -583,6 +598,11 @@ fn kind_for_field(name: &str, value: &Value, spec: Option<&Value>) -> String {
     }
     if is_model_field(name, &combo_options(spec)) {
         return "model".into();
+    }
+    if let Some(kind) = filename_media_kind(value) {
+        if key == "file" || key == "upload" || key == "mask" || key.contains("video") || key.contains("image") {
+            return kind.into();
+        }
     }
     if key.contains("video") {
         return "video".into();

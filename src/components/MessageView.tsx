@@ -2,9 +2,9 @@ import { useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api } from "../api";
+import { formatElapsed, providerLabel, splitToolJson, stripToolJson } from "../lib/chatText";
+import type { CatalogModel, ChatMessage, ToolStep } from "../types";
 import { PillSelect } from "./PillSelect";
-import { formatElapsed, providerLabel } from "../lib/chatText";
-import type { CatalogModel, ChatMessage } from "../types";
 
 const CONTEXT_STEPS = [2048, 4096, 8192, 16384, 32768, 65536, 131072];
 
@@ -148,31 +148,21 @@ export function MessageView({
       <div className="bubble">
         {message.toolSteps?.length ? (
           <div className="tool-steps">
-            {message.toolSteps.map((step) => (
-              <details key={step.id} className="thinking" open={step.status === "running" || step.status === "approval"}>
-                <summary>
-                  {step.name} · {step.status}
-                  {stepDuration(step, now) ? ` · ${stepDuration(step, now)}` : ""}
-                </summary>
-                {step.name === "update_settings" && step.status === "approval" ? (
-                  <div className="approval-card">
-                    <strong>Change setting</strong>
-                    <p>{step.arguments}</p>
-                    <div className="choice-row">
-                      <button type="button" className="primary" onClick={() => void api.resolveToolApproval(step.id, true)}>
-                        Approve
-                      </button>
-                      <button type="button" className="secondary" onClick={() => void api.resolveToolApproval(step.id, false)}>
-                        Deny
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <pre className="code-block">{step.arguments}</pre>
-                )}
-                {step.result ? <p>{step.result}</p> : null}
-              </details>
-            ))}
+            {groupToolSteps(message.toolSteps).map((group) =>
+              group.kind === "reads" ? (
+                <details key={group.steps.map((step) => step.id).join("-")} className="thinking">
+                  <summary>Read {group.steps.length} {group.steps.length === 1 ? "file" : "files"}</summary>
+                  {group.steps.map((step) => (
+                    <p key={step.id}>
+                      <strong>{pathOf(step)}</strong>
+                      {step.result ? ` — ${step.result.slice(0, 180)}` : ` · ${step.status}`}
+                    </p>
+                  ))}
+                </details>
+              ) : (
+                <ToolStepCard key={group.step.id} step={group.step} now={now} />
+              ),
+            )}
           </div>
         ) : null}
         {message.thinking ? (
@@ -189,9 +179,24 @@ export function MessageView({
         {message.attachments.length > 0 ? (
           <p className="muted">{message.attachments.map((file) => file.name).join(", ")}</p>
         ) : null}
-        <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ code: CodeBlock }}>
-          {splitServerLog(body).summary}
-        </ReactMarkdown>
+        {message.toolSteps?.some((step) => step.name === "code_read" || step.name === "code_list") ? (
+          <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ code: CodeBlock }}>
+            {stripToolJson(splitServerLog(body).summary)}
+          </ReactMarkdown>
+        ) : (
+          splitToolJson(splitServerLog(body).summary).map((part, index) =>
+            part.kind === "reads" ? (
+              <details key={`reads-${index}`} className="thinking">
+                <summary>{part.title}</summary>
+                <pre className="code-block">{part.raw}</pre>
+              </details>
+            ) : (
+              <ReactMarkdown key={`text-${index}`} remarkPlugins={[remarkGfm]} components={{ code: CodeBlock }}>
+                {part.text}
+              </ReactMarkdown>
+            ),
+          )
+        )}
         {splitServerLog(body).log ? (
           <details>
             <summary>Server log</summary>
@@ -201,6 +206,62 @@ export function MessageView({
         {!user ? <ReplyStatus message={message} streaming={streaming} now={now} /> : null}
       </div>
     </article>
+  );
+}
+
+function groupToolSteps(steps: ToolStep[]): Array<{ kind: "reads"; steps: ToolStep[] } | { kind: "one"; step: ToolStep }> {
+  const groups: Array<{ kind: "reads"; steps: ToolStep[] } | { kind: "one"; step: ToolStep }> = [];
+  let reads: ToolStep[] = [];
+  const flush = () => {
+    if (reads.length === 0) return;
+    groups.push({ kind: "reads", steps: reads });
+    reads = [];
+  };
+  for (const step of steps) {
+    if (step.name === "code_read" || step.name === "code_list") reads.push(step);
+    else {
+      flush();
+      groups.push({ kind: "one", step });
+    }
+  }
+  flush();
+  return groups;
+}
+
+function pathOf(step: ToolStep): string {
+  try {
+    const value = JSON.parse(step.arguments) as { path?: string; query?: string };
+    return value.path || value.query || step.name;
+  } catch {
+    return step.name;
+  }
+}
+
+function ToolStepCard({ step, now }: { step: ToolStep; now: number }) {
+  return (
+    <details className="thinking" open={step.status === "running" || step.status === "approval"}>
+      <summary>
+        {step.name} · {step.status}
+        {stepDuration(step, now) ? ` · ${stepDuration(step, now)}` : ""}
+      </summary>
+      {step.name === "update_settings" && step.status === "approval" ? (
+        <div className="approval-card">
+          <strong>Change setting</strong>
+          <p>{step.arguments}</p>
+          <div className="choice-row">
+            <button type="button" className="primary" onClick={() => void api.resolveToolApproval(step.id, true)}>
+              Approve
+            </button>
+            <button type="button" className="secondary" onClick={() => void api.resolveToolApproval(step.id, false)}>
+              Deny
+            </button>
+          </div>
+        </div>
+      ) : (
+        <pre className="code-block">{step.arguments}</pre>
+      )}
+      {step.result ? <p>{step.result}</p> : null}
+    </details>
   );
 }
 

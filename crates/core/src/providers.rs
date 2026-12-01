@@ -740,6 +740,30 @@ mod tests {
     }
 
     #[test]
+    fn a_local_tool_result_stays_in_the_next_request() {
+        let mut request = text_request(ProviderId::Local);
+        let mut assistant = OutgoingMessage::text("assistant", "Looking.");
+        assistant.tool_calls.push(ToolCall {
+            index: 0,
+            id: "call-1".into(),
+            name: "code_read".into(),
+            arguments: r#"{"path":"GameModes/WorldSettings.h"}"#.into(),
+        });
+        let mut tool = OutgoingMessage::text("tool", "class WorldSettings {};");
+        tool.tool_call_id = Some("call-1".into());
+        tool.tool_name = Some("code_read".into());
+        request.messages.push(assistant);
+        request.messages.push(tool);
+        let body = build_body(&request);
+        let messages = body["messages"].as_array().unwrap();
+        let tool_message = messages.iter().find(|item| item["role"] == "tool").unwrap();
+        assert_eq!(tool_message["tool_call_id"], "call-1");
+        assert!(tool_message["content"].as_str().unwrap().contains("WorldSettings"));
+        let assistant_message = messages.iter().find(|item| item["role"] == "assistant").unwrap();
+        assert_eq!(assistant_message["tool_calls"][0]["function"]["name"], "code_read");
+    }
+
+    #[test]
     fn a_loading_model_is_a_503_and_health_waits_for_ok() {
         assert!(is_model_loading_error(
             "The provider had an internal error (503). Loading model"

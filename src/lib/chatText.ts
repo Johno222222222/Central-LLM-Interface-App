@@ -68,6 +68,69 @@ export function chatPickerModels(models: CatalogModel[]): CatalogModel[] {
   return models.filter((model) => model.chatCapable !== false);
 }
 
+export type ToolBodyPart = { kind: "text"; text: string } | { kind: "reads"; title: string; raw: string };
+
+const TOOL_JSON = /```(?:json)?\s*(\{[\s\S]*?\})\s*```/gi;
+
+function toolPath(block: string): string | null {
+  try {
+    const value = JSON.parse(block) as { action?: string; name?: string; path?: string };
+    const name = value.action || value.name || "";
+    if (name !== "code_read" && name !== "code_list") return null;
+    return value.path || name;
+  } catch {
+    return null;
+  }
+}
+
+export function splitToolJson(markdown: string): ToolBodyPart[] {
+  const parts: ToolBodyPart[] = [];
+  let cursor = 0;
+  let pending: string[] = [];
+  let raw = "";
+  const flush = () => {
+    if (pending.length === 0) return;
+    parts.push({
+      kind: "reads",
+      title: pending.length === 1 ? "Read 1 file" : `Read ${pending.length} files`,
+      raw,
+    });
+    pending = [];
+    raw = "";
+  };
+  for (const match of markdown.matchAll(TOOL_JSON)) {
+    const path = toolPath(match[1]);
+    const index = match.index ?? 0;
+    if (!path) continue;
+    if (pending.length === 0) {
+      const before = markdown.slice(cursor, index).trim();
+      if (before) parts.push({ kind: "text", text: before });
+    } else {
+      const between = markdown.slice(cursor, index).trim();
+      if (between && between !== "```") {
+        flush();
+        parts.push({ kind: "text", text: between });
+      }
+    }
+    pending.push(path);
+    raw = raw ? `${raw}\n${match[0]}` : match[0];
+    cursor = index + match[0].length;
+  }
+  flush();
+  const rest = markdown.slice(cursor).trim();
+  if (rest) parts.push({ kind: "text", text: rest });
+  if (parts.length === 0) parts.push({ kind: "text", text: markdown });
+  return parts;
+}
+
+export function stripToolJson(markdown: string): string {
+  return splitToolJson(markdown)
+    .filter((part) => part.kind === "text")
+    .map((part) => (part.kind === "text" ? part.text : ""))
+    .join("\n\n")
+    .trim();
+}
+
 export function assistantErrorText(content: string, status: string, error?: string | null): string {
   const problem = error?.trim() ?? "";
   if (status !== "error" || !problem) return content;

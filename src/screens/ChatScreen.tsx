@@ -98,7 +98,7 @@ export function ChatScreen() {
               message.id === event.messageId
                 ? {
                     ...message,
-                    content: assistantErrorText(message.content, event.status || "", event.error),
+                    content: assistantErrorText(event.text?.trim() ? event.text : message.content, event.status || "", event.error),
                     status: event.status || (event.cancelled ? "stopped" : "done"),
                     stopReason: event.stopReason || "",
                     finishedAt: event.finishedAt || new Date().toISOString(),

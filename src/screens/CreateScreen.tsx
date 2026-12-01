@@ -5,6 +5,7 @@ import { MeshView } from "../components/MeshView";
 import { PillSelect } from "../components/PillSelect";
 import { SplatView } from "../components/SplatView";
 import { askConfirm, deleteAfterYes } from "../lib/confirm";
+import { isSourceField, resolveSource, type SourceKind } from "../lib/mediaSource";
 import type { ComfyStatus, CreateKind, CreateOutput, CreateRun, LibraryItem, StoredWorkflow, WorkflowInput } from "../types";
 
 const HEADERS: { id: CreateKind; label: string }[] = [
@@ -36,6 +37,7 @@ export function CreateScreen() {
   const [library, setLibrary] = useState<LibraryItem[]>([]);
   const [viewport, setViewport] = useState<CreateOutput | null>(null);
   const [inputDir, setInputDir] = useState("");
+  const [comfyOrigin, setComfyOrigin] = useState("http://127.0.0.1:8188");
   const [compare, setCompare] = useState(false);
   const selected = workflows.find((item) => item.id === selectedId) ?? null;
   const header = HEADERS.find((item) => item.id === kind) ?? HEADERS[0];
@@ -67,6 +69,8 @@ export function CreateScreen() {
     setWorkflows(nextWorkflows);
     const root = settings.comfyPath.replace(/[\\/]+$/, "");
     setInputDir(root ? `${root}\\input` : "");
+    const host = settings.comfyHost.trim() || "127.0.0.1";
+    setComfyOrigin(`http://${host}:${settings.comfyPort || 8188}`);
   }
 
   function choose(workflow: StoredWorkflow) {
@@ -207,7 +211,7 @@ export function CreateScreen() {
     }
   }
 
-  const source = sourceMedia(selected, values, inputDir);
+  const source = sourceMedia(selected, values, inputDir, comfyOrigin);
 
   return (
     <main className="page create-page">
@@ -235,7 +239,7 @@ export function CreateScreen() {
         <div className={compare && source?.path && viewport ? "viewport-compare" : "viewport-stage"}>
           {compare && source?.path ? (
             <figure>
-              <SafeMedia path={source.path} kind={source.kind} busy={false} alt={source.name} />
+              <SafeMedia path={source.path} fallbackPath={source.localPath} kind={source.kind} busy={false} alt={source.name} compact />
               <figcaption>Source · {source.name}</figcaption>
             </figure>
           ) : null}
@@ -483,24 +487,31 @@ function sourceMedia(
   workflow: StoredWorkflow | null,
   form: Record<string, string>,
   inputDir: string,
-): { path: string; kind: "image" | "video"; name: string } | null {
+  comfyOrigin: string,
+): { path: string; kind: SourceKind; name: string; localPath: string } | null {
   if (!workflow) return null;
-  const media = workflow.inputs.filter((input) => input.kind === "image" || input.kind === "video");
+  const media = workflow.inputs.filter((input) => isSourceField(input, form[fieldKey(input)] || stringify(input.defaultValue)));
   if (media.length === 0) return null;
   const filled = media.find((input) => form[fieldKey(input)]?.trim()) ?? media[0];
   const raw = (form[fieldKey(filled)] ?? "").trim();
+  const hint = isSourceField(filled, raw || stringify(filled.defaultValue)) || "image";
+  const resolved = resolveSource(raw, comfyOrigin, hint);
+  if (resolved.mode === "empty") {
+    return { path: "", kind: hint, name: filled.label, localPath: "" };
+  }
+  const localPath = resolved.mode === "file" ? resolved.path : joinInput(inputDir, raw);
+  const path = resolved.mode === "url" ? resolved.url : resolved.path;
   return {
-    path: resolveMediaPath(raw, inputDir),
-    kind: filled.kind === "video" ? "video" : "image",
+    path,
+    kind: resolved.kind,
     name: raw ? fileName(raw) : filled.label,
+    localPath,
   };
 }
 
-function resolveMediaPath(raw: string, inputDir: string): string {
-  if (!raw) return "";
-  if (raw.startsWith("data:") || raw.startsWith("blob:") || raw.startsWith("http")) return raw;
-  if (/^[a-zA-Z]:[\\/]/.test(raw) || raw.startsWith("/") || raw.startsWith("\\\\")) return raw;
-  if (!inputDir) return "";
+function joinInput(inputDir: string, raw: string): string {
+  if (!raw || !inputDir) return "";
+  if (/^[a-zA-Z]:[\\/]/.test(raw) || raw.startsWith("/") || raw.startsWith("\\\\") || raw.startsWith("http")) return "";
   return `${inputDir}\\${raw.replace(/^.*[\\/]/, "")}`;
 }
 
@@ -514,7 +525,7 @@ function SourcePreview({
   compare,
   onCompare,
 }: {
-  source: { path: string; kind: "image" | "video"; name: string } | null;
+  source: { path: string; kind: SourceKind; name: string; localPath: string } | null;
   compare: boolean;
   onCompare: () => void;
 }) {
@@ -529,7 +540,11 @@ function SourcePreview({
       title={ready ? "Show this source beside the output" : undefined}
     >
       <span>Source</span>
-      {ready && source ? <SafeMedia path={source.path} kind={source.kind} busy={false} alt={source.name} /> : <em>{source ? "Choose a file" : "No source file"}</em>}
+      {ready && source ? (
+        <SafeMedia path={source.path} fallbackPath={source.localPath} kind={source.kind} busy={false} alt={source.name} compact />
+      ) : (
+        <em>{source ? "Choose a file" : "No source file"}</em>
+      )}
     </button>
   );
 }
@@ -563,7 +578,7 @@ function ItemRow({
   );
 }
 
-function useMediaUrl(path: string) {
+function useMediaUrl(path: string, fallbackPath = "") {
   const [url, setUrl] = useState(path.startsWith("data:") || path.startsWith("blob:") || path.startsWith("http") ? path : "");
   const [failed, setFailed] = useState(false);
   const tried = useState({ current: false })[0];
@@ -585,6 +600,11 @@ function useMediaUrl(path: string) {
     }
     setUrl(convertFileSrc(path));
   }, [path, tried]);
+  async function blobFromFile(filePath: string) {
+    const file = await api.previewFile(filePath);
+    const bytes = Uint8Array.from(atob(file.base64), (char) => char.charCodeAt(0));
+    return URL.createObjectURL(new Blob([bytes], { type: file.mime }));
+  }
   async function onError() {
     if (tried.current || !path || path.startsWith("data:") || path.startsWith("blob:")) {
       setFailed(true);
@@ -593,12 +613,26 @@ function useMediaUrl(path: string) {
     }
     tried.current = true;
     try {
-      const file = await api.previewFile(path);
-      const bytes = Uint8Array.from(atob(file.base64), (char) => char.charCodeAt(0));
-      const blob = new Blob([bytes], { type: file.mime });
-      setUrl(URL.createObjectURL(blob));
+      if (path.startsWith("http")) {
+        const response = await fetch(path);
+        if (!response.ok) throw new Error(String(response.status));
+        const blob = await response.blob();
+        setUrl(URL.createObjectURL(blob));
+        setFailed(false);
+        return;
+      }
+      setUrl(await blobFromFile(path));
       setFailed(false);
     } catch {
+      if (fallbackPath && fallbackPath !== path) {
+        try {
+          setUrl(await blobFromFile(fallbackPath));
+          setFailed(false);
+          return;
+        } catch {
+          /* The Comfy view URL and the local input folder both missed. */
+        }
+      }
       setFailed(true);
       setUrl("");
     }
@@ -608,20 +642,24 @@ function useMediaUrl(path: string) {
 
 function SafeMedia({
   path,
+  fallbackPath = "",
   kind,
   busy,
   alt,
   mesh,
   filename,
+  compact = false,
 }: {
   path: string;
+  fallbackPath?: string;
   kind: "image" | "video";
   busy: boolean;
   alt: string;
   mesh?: boolean;
   filename?: string;
+  compact?: boolean;
 }) {
-  const media = useMediaUrl(path);
+  const media = useMediaUrl(path, fallbackPath);
   const lower = (filename || path).toLowerCase();
   if (mesh && (lower.endsWith(".glb") || lower.endsWith(".gltf")) && media.url) return <MeshView url={media.url} />;
   if (mesh && (lower.endsWith(".spz") || lower.endsWith(".ply")) && media.url) return <SplatView url={media.url} />;
@@ -630,6 +668,9 @@ function SafeMedia({
   }
   if (!media.url || media.failed) {
     return <div className="media-placeholder">{busy ? "Working…" : "Preview is not ready yet."}</div>;
+  }
+  if (kind === "video" && compact) {
+    return <video src={media.url} muted loop autoPlay playsInline onError={() => void media.onError()} />;
   }
   if (kind === "video") return <video src={media.url} controls onError={() => void media.onError()} />;
   return <img src={media.url} alt={alt} onError={() => void media.onError()} />;

@@ -123,23 +123,40 @@ pub fn read_workspace_file(root: &Path, relative: &str) -> String {
         Ok(path) => path,
         Err(error) => return error,
     };
+    if !path.is_file() {
+        return missing_file(root, relative);
+    }
     match fs::read(&path) {
         Ok(bytes) => {
             if bytes.len() > 1_500_000 {
-                return "This file is too large to show here. Open it in VS Code.".into();
+                return "This file is too large to show here. Open it in VS Code. Do not read it again.".into();
             }
             if bytes.iter().take(8_000).any(|byte| *byte == 0) {
-                return "This file is binary. It is not shown as text.".into();
+                return "This file is binary. It is not shown as text. Do not read it again.".into();
             }
             let text = String::from_utf8_lossy(&bytes);
             let mut text = text.chars().take(12_000).collect::<String>();
             if bytes.len() > text.len() {
-                text.push_str("\n…file truncated");
+                text.push_str("\n…file truncated. Do not read this file again. Answer from this excerpt.");
             }
             text
         }
-        Err(error) => format!("Could not read that file. {error}"),
+        Err(_) => missing_file(root, relative),
     }
+}
+
+fn missing_file(root: &Path, relative: &str) -> String {
+    let display = relative.trim().trim_start_matches(['/', '\\']).replace('\\', "/");
+    let parent = Path::new(&display).parent().map(|path| path.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    let nearby = list_dir(root, &parent).unwrap_or_default();
+    let names = if nearby.is_empty() {
+        "That folder has no readable files.".to_string()
+    } else {
+        nearby.into_iter().map(|entry| entry.path).collect::<Vec<_>>().join("\n")
+    };
+    format!(
+        "Could not read \"{display}\". That file is not in the workspace.\nNearby files:\n{names}\nDo not invent a path. Read one of these or answer now."
+    )
 }
 
 pub fn search_workspace(root: &Path, query: &str) -> String {
@@ -402,6 +419,21 @@ mod tests {
         assert!(root.iter().any(|entry| entry.name == "Source"));
         assert!(!root.iter().any(|entry| entry.name.eq_ignore_ascii_case("Intermediate")));
         assert!(root.len() < 10);
+    }
+
+    #[test]
+    fn a_missing_file_names_the_real_neighbors() {
+        let dir = std::env::temp_dir().join(format!("cllm-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("GameModes")).unwrap();
+        fs::write(dir.join("GameModes").join("WorldSettings.h"), "class World {}\n").unwrap();
+        fs::write(dir.join("GameModes").join("WorldSettings.cpp"), "void tick() {}\n").unwrap();
+        let text = read_workspace_file(&dir, "GameModes/GameModeBase.cpp");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(text.contains("not in the workspace"));
+        assert!(text.contains("GameModes/WorldSettings.h"));
+        assert!(text.contains("GameModes/WorldSettings.cpp"));
+        assert!(!text.contains("GameModeBase.cpp\n"));
     }
 }
 

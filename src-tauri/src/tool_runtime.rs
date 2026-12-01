@@ -236,8 +236,18 @@ fn code_tool(app: &AppHandle, chat_id: &str, name: &str, args: &Value) -> String
         "code_list" => {
             let relative = args.get("path").and_then(|item| item.as_str()).unwrap_or("");
             match crate::code_workspace::list_dir(&root, relative) {
-                Ok(entries) if entries.is_empty() => "That folder is empty.".into(),
-                Ok(entries) => entries.into_iter().map(|entry| entry.path).collect::<Vec<_>>().join("\n"),
+                Ok(entries) if entries.is_empty() => format!(
+                    "Folder {} is empty. Do not invent files inside it.",
+                    root.join(relative.trim()).display()
+                ),
+                Ok(entries) => {
+                    let mut lines = vec![format!("Workspace {}.", root.display())];
+                    lines.push("Use only these relative paths. Do not invent others:".into());
+                    for entry in entries {
+                        lines.push(entry.path);
+                    }
+                    lines.join("\n")
+                }
                 Err(error) => error,
             }
         }
