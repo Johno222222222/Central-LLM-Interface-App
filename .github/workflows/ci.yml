@@ -25,6 +25,17 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: cargo test --workspace
+      - name: Desktop Notepad smoke
+        shell: pwsh
+        run: cargo test -p central-llm-interface --lib desktop::e2e::notepad_hello_uses_the_real_input_path -- --nocapture
+        env:
+          DESKTOP_E2E: "1"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-e2e
+          path: target/desktop-e2e/**
+          if-no-files-found: warn
 
   installer:
     name: Windows installer

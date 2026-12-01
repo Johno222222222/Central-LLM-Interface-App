@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type Dispatch, type PointerEvent, type RefObject, type SetStateAction } from "react";
-import { api, isTauri, onSettingsChanged, subscribe } from "../api";
+import { api, isTauri, onDesktopSession, onSettingsChanged, subscribe } from "../api";
+import { DESKTOP_PREVIEW_SHOT, DesktopApproval, DesktopBanner } from "../components/DesktopApproval";
 import { contextSteps, MessageView } from "../components/MessageView";
 import { ToolsMenu } from "../components/ToolsMenu";
 import { CodePanel } from "../components/CodePanel";
@@ -37,6 +38,8 @@ export function ChatScreen() {
   const speakOn = useRef(false);
   const stopSpeech = useRef(false);
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
+  const desktopPreview = !isTauri() && window.location.hash === "#desktop-preview";
+  const [desktopActive, setDesktopActive] = useState(desktopPreview);
   const buffers = useRef(new Map<string, { text: string; thinking: string }>());
   const fileRef = useRef<HTMLInputElement>(null);
   const chatId = chat?.id;
@@ -131,6 +134,45 @@ export function ChatScreen() {
       stop();
     };
   }, []);
+
+  useEffect(() => {
+    let stop = () => {};
+    void onDesktopSession(setDesktopActive).then((unlisten) => {
+      stop = unlisten;
+    });
+    return () => stop();
+  }, []);
+
+  useEffect(() => {
+    if (!desktopPreview || !chat) return;
+    setChat((existing) => {
+      if (!existing || existing.messages.some((message) => message.id === "desktop-preview")) return existing;
+      return {
+        ...existing,
+        settings: { ...existing.settings, desktop: true },
+        messages: [
+          ...existing.messages,
+          {
+            id: "desktop-preview",
+            role: "assistant",
+            content: "Looking at the screen.",
+            attachments: [],
+            createdAt: new Date().toISOString(),
+            toolSteps: [
+              {
+                id: "desktop-preview",
+                name: "desktop",
+                arguments: 'Click "Save" at (812, 440)',
+                status: "approval",
+                preview: DESKTOP_PREVIEW_SHOT,
+              },
+            ],
+          },
+        ],
+      };
+    });
+    setPendingApproval("desktop-preview");
+  }, [desktopPreview, chat]);
 
   useEffect(() => {
     let stop = () => {};
@@ -458,8 +500,10 @@ export function ChatScreen() {
   const used = (chat?.contextUsed ?? 0) + estimateTokens(draft);
   const limit = (selected?.provider === "local" ? selected.contextLimit : chat?.contextLimit) || chat?.contextLimit || 8192;
 
+  const approvalStep = pendingApproval ? pendingStep(chat, pendingApproval) : undefined;
   return (
     <div className="chat-shell">
+      {desktopActive ? <DesktopBanner onStop={() => void api.stopDesktop()} /> : null}
       <aside className="sidebar">
         <button type="button" className="new-chat" onClick={() => void newChat()}>
           New chat
@@ -593,6 +637,14 @@ export function ChatScreen() {
             </button>
             <button
               type="button"
+              className={chat?.settings.desktop || desktopPreview ? "chip on" : "chip"}
+              disabled={!chat}
+              onClick={() => chat && void saveSettings({ ...chat.settings, desktop: !chat.settings.desktop })}
+            >
+              Desktop
+            </button>
+            <button
+              type="button"
               className={listening ? "chip on listening" : "chip"}
               disabled={!chat || Boolean(streamingId)}
               onPointerDown={pressMic}
@@ -702,13 +754,15 @@ export function ChatScreen() {
               </button>
             )}
           </div>
-          {pendingApproval ? (
+          {pendingApproval && approvalStep?.name === "desktop" ? (
+            <DesktopApproval callId={pendingApproval} label={approvalStep.arguments} preview={approvalStep.preview} />
+          ) : pendingApproval ? (
             <div className="approval-card">
-              <strong>{pendingStep(chat, pendingApproval)?.name === "update_settings" ? "Change setting" : "Allow this action?"}</strong>
-              <p>{pendingStep(chat, pendingApproval)?.arguments}</p>
+              <strong>{approvalStep?.name === "update_settings" ? "Change setting" : "Allow this action?"}</strong>
+              <p>{approvalStep?.arguments}</p>
               <div className="choice-row">
                 <button type="button" className="primary" onClick={() => void api.resolveToolApproval(pendingApproval, true)}>
-                  {pendingStep(chat, pendingApproval)?.name === "update_settings" ? "Approve" : "Allow"}
+                  {approvalStep?.name === "update_settings" ? "Approve" : "Allow"}
                 </button>
                 <button type="button" className="secondary" onClick={() => void api.resolveToolApproval(pendingApproval, false)}>
                   Deny

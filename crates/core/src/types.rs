@@ -152,6 +152,9 @@ pub struct ChatSettings {
     pub sandbox: bool,
     #[serde(default)]
     pub code: bool,
+    /// See the screen and act, one approved action at a time.
+    #[serde(default)]
+    pub desktop: bool,
     /// Folder Code mode may read and edit.
     #[serde(default)]
     pub workspace: String,
@@ -214,6 +217,9 @@ pub struct ToolStep {
     pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
+    /// Small image for a desktop approval card. A data URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -247,6 +253,7 @@ impl Default for ChatSettings {
             agent: false,
             sandbox: false,
             code: false,
+            desktop: false,
             workspace: String::new(),
             voice: false,
             think: false,
@@ -308,6 +315,13 @@ pub struct AppSettings {
     /// Empty uses the system default microphone.
     #[serde(default)]
     pub mic_device: String,
+    /// How many desktop actions one message may run. Allow-all still stops here.
+    #[serde(default = "default_desktop_cap")]
+    pub desktop_step_cap: u32,
+}
+
+fn default_desktop_cap() -> u32 {
+    crate::DEFAULT_STEP_CAP
 }
 
 fn default_stt_model() -> String {
@@ -344,6 +358,7 @@ impl AppSettings {
             stt_model: default_stt_model(),
             tts_voice: default_tts_voice(),
             mic_device: String::new(),
+            desktop_step_cap: crate::DEFAULT_STEP_CAP,
         }
     }
 }

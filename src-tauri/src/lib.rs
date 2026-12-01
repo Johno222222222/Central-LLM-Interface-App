@@ -1,4 +1,5 @@
 mod app_tools;
+mod desktop;
 mod bench;
 mod code_workspace;
 mod comfy_client;
@@ -14,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use central_llm_core::{AppSettings, Store};
+use central_llm_core::{AppSettings, ApprovalReply, Store};
 use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::Manager;
 
@@ -32,7 +33,9 @@ pub struct AppState {
     pub llama: Mutex<runtime::LlamaProcess>,
     pub data_dir: PathBuf,
     pub cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    pub approvals: Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
+    pub approvals: Mutex<HashMap<String, tokio::sync::oneshot::Sender<ApprovalReply>>>,
+    pub desktop_stop: Arc<AtomicBool>,
+    pub desktop_chat: Mutex<Option<String>>,
     pub ui: Mutex<UiState>,
     pub bench_cancel: Arc<AtomicBool>,
     pub bench_running: Arc<AtomicBool>,
@@ -69,6 +72,8 @@ pub fn run() {
                 data_dir: data,
                 cancels: Mutex::new(HashMap::new()),
                 approvals: Mutex::new(HashMap::new()),
+                desktop_stop: Arc::new(AtomicBool::new(false)),
+                desktop_chat: Mutex::new(None),
                 ui: Mutex::new(UiState {
                     screen: "chat".into(),
                     focus: String::new(),
@@ -110,6 +115,7 @@ pub fn run() {
                     }
                 }
             });
+            crate::desktop::install(app.handle());
             #[cfg(windows)]
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.with_webview(|webview| {
@@ -151,6 +157,7 @@ pub fn run() {
             commands::set_ui_state,
             commands::stop_generation,
             commands::resolve_tool_approval,
+            desktop::stop_desktop,
             commands::detect_lu_folder,
             commands::web_search_status,
             commands::save_web_search_key,

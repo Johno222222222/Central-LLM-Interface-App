@@ -175,6 +175,11 @@ impl Store {
             "mic_device",
             "mic_device TEXT NOT NULL DEFAULT ''",
         )?;
+        self.ensure_column(
+            "settings",
+            "desktop_step_cap",
+            "desktop_step_cap INTEGER NOT NULL DEFAULT 25",
+        )?;
         self.conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS model_prefs (
@@ -256,7 +261,7 @@ impl Store {
 
     pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
         self.conn.query_row(
-            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device FROM settings WHERE id = 1",
+            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap FROM settings WHERE id = 1",
             [],
             |row| {
                 let appearance: String = row.get(6)?;
@@ -290,6 +295,7 @@ impl Store {
                     stt_model: row.get(20)?,
                     tts_voice: row.get(21)?,
                     mic_device: row.get(22)?,
+                    desktop_step_cap: row.get::<_, u32>(23)?.clamp(1, 100),
                 })
             },
         ).map_err(CoreError::from)
@@ -297,8 +303,8 @@ impl Store {
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
         self.conn.execute(
-            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
              ON CONFLICT(id) DO UPDATE SET
                 llama_server_url = excluded.llama_server_url,
                 comfy_host = excluded.comfy_host,
@@ -322,7 +328,8 @@ impl Store {
                 voice_auto_send = excluded.voice_auto_send,
                 stt_model = excluded.stt_model,
                 tts_voice = excluded.tts_voice,
-                mic_device = excluded.mic_device",
+                mic_device = excluded.mic_device,
+                desktop_step_cap = excluded.desktop_step_cap",
             params![
                 settings.llama_server_url,
                 settings.comfy_host,
@@ -347,6 +354,7 @@ impl Store {
                 settings.stt_model,
                 settings.tts_voice,
                 settings.mic_device,
+                settings.desktop_step_cap.clamp(1, 100),
             ],
         )?;
         Ok(())

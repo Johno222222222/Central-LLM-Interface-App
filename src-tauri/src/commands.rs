@@ -16,7 +16,7 @@ use central_llm_core::{
     stream_completion, test_provider, test_url, title_from_message, tool_guidance, AppSettings,
     Attachment, CatalogModel, Chat, ChatMessage, ChatSettings, ChatSummary, CompletionRequest,
     HfCacheView, ImagePart, OutgoingMessage, ProviderId, ProviderStatus, RepeatDecision, RepeatGuard,
-    StreamPiece, ToolCall, ToolStep, WeightFile, ALREADY_READ, BRAVE_SEARCH_ACCOUNT, MAX_TOOL_STEPS,
+    StreamPiece, ToolCall, ToolStep, WeightFile, ALREADY_READ, ApprovalReply, BRAVE_SEARCH_ACCOUNT, MAX_TOOL_STEPS,
     STEP_LIMIT_REACHED,
 };
 use serde::Serialize;
@@ -781,7 +781,7 @@ fn title_from_message_if_needed(chat: &Chat, content: &str) -> String {
     }
 }
 
-async fn stream_until_loaded<F>(
+pub(crate) async fn stream_until_loaded<F>(
     client: &reqwest::Client,
     request: &central_llm_core::CompletionRequest,
     key: &str,
@@ -951,7 +951,40 @@ async fn run_stream(
         }
     }
 
-    if !still_loading {
+    if !still_loading && request.settings.desktop {
+        let overrides = app
+            .state::<AppState>()
+            .store
+            .lock()
+            .ok()
+            .and_then(|store| store.model_context_overrides().ok())
+            .unwrap_or_default();
+        let has_mmproj = runtime::prepared_models(&settings, &overrides)
+            .into_iter()
+            .find(|model| model.id == request.model)
+            .and_then(|model| model.mmproj_path)
+            .is_some();
+        let session = crate::desktop::run_session(
+            &app,
+            &client,
+            &mut request,
+            &key,
+            &flag,
+            &chat_id,
+            &assistant_id,
+            settings.desktop_step_cap,
+            has_mmproj,
+        )
+        .await;
+        final_text = session.text;
+        final_thinking.clear();
+        steps = session.steps;
+        cancelled = session.cancelled;
+        error = session.error;
+        if let Ok(store) = app.state::<AppState>().store.lock() {
+            let _ = store.save_tool_steps(&assistant_id, &final_text, None, &steps);
+        }
+    } else if !still_loading {
     let mut repeats = RepeatGuard::default();
     let mut steps_used = 0usize;
     let mut force_answer = false;
@@ -1085,6 +1118,7 @@ async fn run_stream(
                 status: "running".into(),
                 started_at: Some(central_llm_core::now_stamp()),
                 finished_at: None,
+                preview: None,
             };
             if central_llm_core::needs_command_approval(&call.name) {
                 if call.name == "update_settings" {
@@ -1107,7 +1141,10 @@ async fn run_stream(
                 }
                 step.status = "approval".into();
                 emit_step(&app, &chat_id, &assistant_id, &step);
-                let approved = wait_approval(&app, &call.id).await;
+                let approved = matches!(
+                    wait_approval(&app, &call.id).await,
+                    ApprovalReply::Allow | ApprovalReply::AllowAll
+                );
                 if !approved {
                     step.finished_at = Some(central_llm_core::now_stamp());
                     step.status = "denied".into();
@@ -1356,7 +1393,7 @@ fn error_before_stream(
     );
 }
 
-fn emit_step(app: &AppHandle, chat_id: &str, message_id: &str, step: &ToolStep) {
+pub(crate) fn emit_step(app: &AppHandle, chat_id: &str, message_id: &str, step: &ToolStep) {
     let _ = app.emit(
         "tool-step",
         serde_json::json!({
@@ -1367,16 +1404,16 @@ fn emit_step(app: &AppHandle, chat_id: &str, message_id: &str, step: &ToolStep) 
     );
 }
 
-async fn wait_approval(app: &AppHandle, call_id: &str) -> bool {
+pub(crate) async fn wait_approval(app: &AppHandle, call_id: &str) -> ApprovalReply {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     if let Ok(mut approvals) = app.state::<AppState>().approvals.lock() {
         approvals.insert(call_id.to_string(), sender);
     }
     let _ = app.emit("tool-approval", serde_json::json!({ "callId": call_id }));
-    matches!(
-        tokio::time::timeout(Duration::from_secs(180), receiver).await,
-        Ok(Ok(true))
-    )
+    match tokio::time::timeout(Duration::from_secs(180), receiver).await {
+        Ok(Ok(reply)) => reply,
+        _ => ApprovalReply::Deny,
+    }
 }
 
 fn persist_partial(app: &AppHandle, message_id: &str, text: &str, thinking: &str) {
@@ -1411,9 +1448,18 @@ pub fn resolve_tool_approval(
     state: State<AppState>,
     call_id: String,
     approved: bool,
+    choice: Option<String>,
 ) -> Result<(), String> {
+    let reply = match choice.as_deref() {
+        Some("allow_all") => ApprovalReply::AllowAll,
+        Some("stop") => ApprovalReply::Stop,
+        Some("deny") => ApprovalReply::Deny,
+        Some("allow") => ApprovalReply::Allow,
+        _ if approved => ApprovalReply::Allow,
+        _ => ApprovalReply::Deny,
+    };
     if let Some(sender) = guard(&state.approvals)?.remove(&call_id) {
-        let _ = sender.send(approved);
+        let _ = sender.send(reply);
     }
     Ok(())
 }
@@ -1486,6 +1532,19 @@ pub async fn test_web_search(app: AppHandle) -> Result<String, String> {
 pub fn stop_generation(state: State<AppState>, chat_id: String) -> Result<(), String> {
     if let Some(flag) = guard(&state.cancels)?.get(&chat_id) {
         flag.store(true, Ordering::Relaxed);
+    }
+    let desktop = state
+        .desktop_chat
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if desktop.as_deref() == Some(chat_id.as_str()) {
+        state.desktop_stop.store(true, Ordering::Relaxed);
+        if let Ok(mut approvals) = state.approvals.lock() {
+            for (_, sender) in approvals.drain() {
+                let _ = sender.send(ApprovalReply::Stop);
+            }
+        }
     }
     Ok(())
 }

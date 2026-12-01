@@ -100,6 +100,7 @@ export const api = {
   stopGeneration,
   setUiState,
   resolveToolApproval,
+  stopDesktop,
   detectLuFolder,
   webSearchStatus,
   saveWebSearchKey,
@@ -313,9 +314,27 @@ async function sendMessage(
   return invoke("send_message", { chatId, content, attachmentPaths });
 }
 
-async function resolveToolApproval(callId: string, approved: boolean): Promise<void> {
+async function resolveToolApproval(
+  callId: string,
+  approved: boolean,
+  choice?: "allow" | "deny" | "allow_all" | "stop",
+): Promise<void> {
   if (!isTauri()) return;
-  await invoke("resolve_tool_approval", { callId, approved });
+  await invoke("resolve_tool_approval", {
+    callId,
+    approved,
+    choice: choice ?? (approved ? "allow" : "deny"),
+  });
+}
+
+async function stopDesktop(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("stop_desktop");
+}
+
+export async function onDesktopSession(handler: (active: boolean) => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  return listen<{ active: boolean }>("desktop-session", (event) => handler(Boolean(event.payload.active)));
 }
 
 async function detectLuFolder(): Promise<string | null> {
@@ -1037,6 +1056,7 @@ const preview = {
     sttModel: "base.en",
     ttsVoice: "en_US-lessac-medium",
     micDevice: "",
+    desktopStepCap: 25,
   } as AppSettings,
   runtime: {
     mode: "bundled",
