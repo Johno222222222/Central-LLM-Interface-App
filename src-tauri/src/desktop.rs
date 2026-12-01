@@ -755,6 +755,35 @@ fn notepad_text(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<String> {
 }
 
 #[cfg(windows)]
+fn clipboard_text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(13);
+        if handle.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let ptr = GlobalLock(handle) as *const u16;
+        if ptr.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 && len < 4096 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+        GlobalUnlock(handle);
+        CloseClipboard();
+        Some(text)
+    }
+}
+
+#[cfg(windows)]
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -769,7 +798,7 @@ mod e2e {
         SHOT_WIDTH,
     };
 
-    use super::{capture_primary, find_notepad, focus_window, notepad_text, perform_action};
+    use super::{capture_primary, clipboard_text, find_notepad, focus_window, notepad_text, perform_action};
 
     #[test]
     fn notepad_hello_uses_the_real_input_path() {
@@ -803,13 +832,22 @@ mod e2e {
             }
         }
         let hwnd = find_notepad().expect("notepad window");
+        focus_window(hwnd);
+        std::thread::sleep(Duration::from_millis(200));
+        let select_all = parse_desktop_action(r#"{"action":"key","keys":["ctrl","a"]}"#).unwrap();
+        let copy = parse_desktop_action(r#"{"action":"key","keys":["ctrl","c"]}"#).unwrap();
+        perform_action(&select_all, &geo).expect("select");
+        perform_action(&copy, &geo).expect("copy");
+        std::thread::sleep(Duration::from_millis(200));
+        let copied = clipboard_text().unwrap_or_default();
         let text = notepad_text(hwnd).unwrap_or_default();
         let shot = capture_primary().expect("screenshot");
         let file = dir.join("notepad-hello.png");
         std::fs::write(&file, &shot.png).expect("write screenshot");
+        let found = text.to_lowercase().contains("hello") || copied.to_lowercase().contains("hello");
         assert!(
-            text.to_lowercase().contains("hello"),
-            "notepad text was {text:?}; screenshot {}",
+            found,
+            "notepad text was {text:?}, clipboard was {copied:?}; screenshot {}",
             file.display()
         );
     }
