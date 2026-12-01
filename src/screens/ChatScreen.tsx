@@ -22,10 +22,14 @@ export function ChatScreen() {
   const [pendingApproval, setPendingApproval] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [listening, setListening] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
   const [speaking, setSpeaking] = useState(false);
   const recorder = useRef<MediaRecorder | null>(null);
   const listenTimer = useRef<number | null>(null);
   const micCancel = useRef(false);
+  const micDownAt = useRef(0);
+  const micStream = useRef<MediaStream | null>(null);
+  const meterStop = useRef<(() => void) | null>(null);
   const [voices, setVoices] = useState<{ id: string; label: string; available: boolean; note: string }[]>([]);
   const audio = useRef<HTMLAudioElement | null>(null);
   const spoken = useRef("");
@@ -267,18 +271,45 @@ export function ChatScreen() {
     });
   };
 
-  async function holdMic(event: PointerEvent<HTMLButtonElement>) {
-    if (!chat || listening) return;
-    event.preventDefault();
-    try {
-      event.currentTarget.setPointerCapture(event.pointerId);
-    } catch {
-      /* The browser may refuse capture. pointerup still stops the recording. */
-    }
+  function stopMeter() {
+    meterStop.current?.();
+    meterStop.current = null;
+    setMicLevel(0);
+  }
+
+  function watchLevel(stream: MediaStream) {
+    stopMeter();
+    const context = new AudioContext();
+    const source = context.createMediaStreamSource(stream);
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 256;
+    source.connect(analyser);
+    const data = new Uint8Array(analyser.fftSize);
+    let frame = 0;
+    const tick = () => {
+      analyser.getByteTimeDomainData(data);
+      let sum = 0;
+      for (const value of data) {
+        const sample = (value - 128) / 128;
+        sum += sample * sample;
+      }
+      setMicLevel(Math.min(1, Math.sqrt(sum / data.length) * 4));
+      frame = window.requestAnimationFrame(tick);
+    };
+    frame = window.requestAnimationFrame(tick);
+    meterStop.current = () => {
+      window.cancelAnimationFrame(frame);
+      source.disconnect();
+      void context.close();
+    };
+  }
+
+  async function startMic() {
+    if (!chat) return;
     micCancel.current = false;
     setError(null);
     if (listenTimer.current) window.clearTimeout(listenTimer.current);
-    listenTimer.current = window.setTimeout(() => releaseMic(), 20_000);
+    listenTimer.current = window.setTimeout(() => stopMic(), 20_000);
     try {
       if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
         throw new Error("This window cannot use the microphone.");
@@ -287,23 +318,27 @@ export function ChatScreen() {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: device ? { deviceId: { exact: device } } : true,
       });
+      micStream.current = stream;
       if (micCancel.current) {
         stream.getTracks().forEach((track) => track.stop());
         setListening(false);
         return;
       }
+      watchLevel(stream);
       const rec = new MediaRecorder(stream);
       const chunks: Blob[] = [];
       rec.ondataavailable = (event) => {
         if (event.data.size > 0) chunks.push(event.data);
       };
       rec.onstop = () => {
+        stopMeter();
         stream.getTracks().forEach((track) => track.stop());
+        micStream.current = null;
         setListening(false);
         void blobToTranscript(new Blob(chunks, { type: rec.mimeType }))
           .then((text) => {
             setDraft(text);
-            if (appSettings?.voiceAutoSend !== false) void sendText(text);
+            if (appSettings?.voiceAutoSend !== false && text.trim()) void sendText(text);
           })
           .catch((reason: unknown) => setError(messageOf(reason)));
       };
@@ -311,13 +346,43 @@ export function ChatScreen() {
       rec.start();
       setListening(true);
     } catch (reason) {
+      stopMeter();
       setListening(false);
       if (listenTimer.current) window.clearTimeout(listenTimer.current);
-      setError(messageOf(reason));
+      const name = reason instanceof DOMException ? reason.name : "";
+      const detail = messageOf(reason);
+      setError(
+        name === "NotAllowedError"
+          ? `Microphone permission was denied. ${detail}`
+          : name === "NotFoundError"
+            ? `That microphone is not available. ${detail}`
+            : detail,
+      );
     }
   }
 
+  function pressMic(event: PointerEvent<HTMLButtonElement>) {
+    if (!chat) return;
+    event.preventDefault();
+    if (listening || recorder.current?.state === "recording") {
+      stopMic();
+      return;
+    }
+    micDownAt.current = Date.now();
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      /* pointerup still ends a hold. */
+    }
+    void startMic();
+  }
+
   function releaseMic() {
+    if (Date.now() - micDownAt.current < 350) return;
+    stopMic();
+  }
+
+  function stopMic() {
     micCancel.current = true;
     if (listenTimer.current) {
       window.clearTimeout(listenTimer.current);
@@ -325,7 +390,11 @@ export function ChatScreen() {
     }
     const rec = recorder.current;
     if (rec && rec.state !== "inactive") rec.stop();
-    else setListening(false);
+    else {
+      micStream.current?.getTracks().forEach((track) => track.stop());
+      stopMeter();
+      setListening(false);
+    }
   }
 
   function stopTalking() {
@@ -520,14 +589,17 @@ export function ChatScreen() {
             </button>
             <button
               type="button"
-              className={listening ? "chip on" : "chip"}
+              className={listening ? "chip on listening" : "chip"}
               disabled={!chat || Boolean(streamingId)}
-              onPointerDown={(event) => void holdMic(event)}
+              onPointerDown={pressMic}
               onPointerUp={releaseMic}
               onPointerCancel={releaseMic}
-              title="Hold to talk. Release to send. Recording stops after 20 seconds."
+              title="Click to talk, or hold and release. Click again to stop. Recording stops after 20 seconds."
             >
-              {listening ? "Listening…" : "Mic"}
+              {listening ? (
+                <span className="mic-meter" style={{ width: `${Math.round(micLevel * 100)}%` }} />
+              ) : null}
+              {listening ? "Listening" : "Mic"}
             </button>
             <label className="chip">
               {appSettings?.ttsVoice.includes("chatterbox") ? "Chatterbox" : "Piper"}
@@ -748,7 +820,7 @@ async function playWav(
   const { convertFileSrc } = await import("@tauri-apps/api/core");
   const player = new Audio(convertFileSrc(path));
   audio.current = player;
-  await new Promise<void>((resolve) => {
+  await new Promise<void>((resolve, reject) => {
     let settled = false;
     const finish = () => {
       if (settled) return;
@@ -756,8 +828,17 @@ async function playWav(
       resolve();
     };
     player.onended = finish;
-    player.onerror = finish;
     player.onpause = finish;
-    void player.play().catch(() => finish());
+    player.onerror = () => {
+      if (settled) return;
+      settled = true;
+      const media = player.error;
+      reject(new Error(media?.message || "The speech file is not playable audio."));
+    };
+    void player.play().catch((reason: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(reason instanceof Error ? reason : new Error("The speech file is not playable audio."));
+    });
   });
 }

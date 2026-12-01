@@ -474,6 +474,20 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   white-space: nowrap;
 }
 
+.chip.listening {
+  position: relative;
+  overflow: hidden;
+}
+
+.mic-meter {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 3px;
+  background: #3dd68c;
+  pointer-events: none;
+}
+
 .chip.on, .model-button.on {
   border-color: var(--accent);
   color: var(--accent);

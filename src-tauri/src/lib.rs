@@ -1,8 +1,8 @@
 mod app_tools;
 mod bench;
+mod code_workspace;
 mod comfy_client;
 mod comfy_frontend;
-mod code_workspace;
 mod commands;
 mod keychain;
 mod runtime;
@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use central_llm_core::{AppSettings, Store};
+use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::Manager;
 
 use crate::runtime::{apply_health, health_snapshot, probe_origin, stop, sync_runtime};
@@ -42,6 +43,10 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .on_permission_request(|_webview, kind| match kind {
+            PermissionKind::Microphone => PermissionResponse::Allow,
+            _ => PermissionResponse::Default,
+        })
         .setup(|app| {
             let data = app.path().app_data_dir()?;
             std::fs::create_dir_all(data.join("models"))?;
@@ -88,7 +93,7 @@ pub fn run() {
                         .and_then(|store| store.model_context_overrides().ok())
                         .unwrap_or_default();
                     if let Ok(mut process) = state.llama.lock() {
-                        let _ = sync_runtime(&handle, &mut process, &settings, &overrides);
+                        let _ = sync_runtime(&handle, &mut process, &settings, &overrides, None);
                     }
                     let snapshot = state
                         .llama
@@ -105,6 +110,12 @@ pub fn run() {
                     }
                 }
             });
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.with_webview(|webview| {
+                    let _ = grant_microphone(&webview);
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -188,4 +199,42 @@ pub fn run() {
                 }
             }
         });
+}
+
+/// Saved WebView2 microphone prefs skip PermissionRequested. Allow the app origin
+/// so a previous deny does not leave Mic and the Settings list dead.
+#[cfg(windows)]
+fn grant_microphone(webview: &tauri::webview::PlatformWebview) -> Result<(), String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Profile4, ICoreWebView2_13, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    };
+    use webview2_com::SetPermissionStateCompletedHandler;
+    use windows_core::Interface;
+    unsafe {
+        let controller = webview.controller();
+        let core = controller
+            .CoreWebView2()
+            .map_err(|error| error.to_string())?;
+        let core: ICoreWebView2_13 = core.cast().map_err(|error| error.to_string())?;
+        let profile = core.Profile().map_err(|error| error.to_string())?;
+        let profile: ICoreWebView2Profile4 = profile.cast().map_err(|error| error.to_string())?;
+        for origin in [
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "http://localhost:5173",
+        ] {
+            let wide: Vec<u16> = origin.encode_utf16().chain(std::iter::once(0)).collect();
+            let handler = SetPermissionStateCompletedHandler::create(Box::new(|_| Ok(())));
+            profile
+                .SetPermissionState(
+                    COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+                    windows_core::PCWSTR(wide.as_ptr()),
+                    COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+                    &handler,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
 }

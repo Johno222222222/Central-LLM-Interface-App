@@ -32,12 +32,22 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
       applyTheme(nextSettings.appearance);
       setVoices(await api.listVoices());
       if (navigator.mediaDevices?.enumerateDevices) {
-        const devices = await navigator.mediaDevices.enumerateDevices();
-        setMics(
-          devices
-            .filter((device) => device.kind === "audioinput")
-            .map((device) => ({ deviceId: device.deviceId, label: device.label || "Microphone" })),
-        );
+        try {
+          if (navigator.mediaDevices.getUserMedia) {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            stream.getTracks().forEach((track) => track.stop());
+          }
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          setMics(
+            devices
+              .filter((device) => device.kind === "audioinput")
+              .map((device) => ({ deviceId: device.deviceId, label: device.label || "Microphone" })),
+          );
+          setNotice(null);
+        } catch (reason) {
+          const detail = reason instanceof Error ? reason.message : "Microphone permission was denied.";
+          setNotice(`The microphone list needs permission. ${detail}`);
+        }
       }
     })();
     let stop = () => {};
@@ -148,7 +158,7 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
               checked={settings.voiceAutoSend}
               onChange={(event) => void persist({ ...settings, voiceAutoSend: event.target.checked })}
             />
-            Send the transcript when I let go of the mic
+            Send the transcript when recording stops
           </label>
           <label className="field">
             Speech-to-text model

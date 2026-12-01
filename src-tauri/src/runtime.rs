@@ -5,8 +5,7 @@ use std::time::Duration;
 
 use central_llm_core::{
     bundled_origin, collect_projectors, fit_local_models, llama_command_args, scan_all_model_dirs,
-    write_models_preset, AppSettings, CatalogModel, LlamaLaunch, DEFAULT_PORT, DEFAULT_VRAM_BYTES,
-    VRAM_MARGIN_MIB,
+    AppSettings, CatalogModel, LlamaLaunch, DEFAULT_PORT, DEFAULT_VRAM_BYTES,
 };
 use tauri::{AppHandle, Manager};
 
@@ -19,6 +18,7 @@ pub struct LlamaProcess {
     pub running: bool,
     pub detail: String,
     fingerprint: String,
+    loaded_model: String,
 }
 
 impl LlamaProcess {
@@ -32,6 +32,7 @@ impl LlamaProcess {
             running: false,
             detail: "The local server has not been started.".into(),
             fingerprint: String::new(),
+            loaded_model: String::new(),
         }
     }
 }
@@ -58,21 +59,17 @@ pub fn prepared_models(
     settings: &AppSettings,
     overrides: &HashMap<String, u32>,
 ) -> Vec<CatalogModel> {
-    let mut models = scan_all_model_dirs(
-        Path::new(&settings.models_dir),
-        &settings.extra_model_dirs,
-    );
-    let projectors = collect_projectors(Path::new(&settings.models_dir), &settings.extra_model_dirs);
+    let mut models =
+        scan_all_model_dirs(Path::new(&settings.models_dir), &settings.extra_model_dirs);
+    let projectors =
+        collect_projectors(Path::new(&settings.models_dir), &settings.extra_model_dirs);
     fit_local_models(&mut models, &projectors, detect_vram_bytes(), overrides);
     models
 }
 
 pub fn detect_vram_bytes() -> u64 {
     let mut command = Command::new("nvidia-smi");
-    command.args([
-        "--query-gpu=memory.total",
-        "--format=csv,noheader,nounits",
-    ]);
+    command.args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -92,10 +89,7 @@ pub fn detect_vram_bytes() -> u64 {
 
 pub fn detect_vram_used_mib() -> Option<u32> {
     let mut command = Command::new("nvidia-smi");
-    command.args([
-        "--query-gpu=memory.used",
-        "--format=csv,noheader,nounits",
-    ]);
+    command.args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -113,35 +107,48 @@ pub fn sync_runtime(
     process: &mut LlamaProcess,
     settings: &AppSettings,
     overrides: &HashMap<String, u32>,
+    active_model: Option<&str>,
 ) -> Result<(), String> {
     let custom = normalize_origin(&settings.llama_server_url);
     let models = prepared_models(settings, overrides);
-    let fitted = models
-        .iter()
-        .filter(|model| model.provider == central_llm_core::ProviderId::Local)
-        .map(|model| {
-            format!(
-                "{}={} {}",
-                model.id,
-                model.context_limit,
-                model.mmproj_path.as_deref().unwrap_or("")
-            )
+    let requested = active_model
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let kept = process.loaded_model.trim();
+            if kept.is_empty() {
+                None
+            } else {
+                Some(kept.to_string())
+            }
+        });
+    let chosen = requested.as_deref().and_then(|id| {
+        models.iter().find(|model| {
+            model.provider == central_llm_core::ProviderId::Local
+                && model.chat_capable
+                && (model.id == id || model.name == id)
         })
-        .collect::<Vec<_>>()
-        .join("|");
-    let fingerprint = format!(
-        "{custom}|{}|{}|{}|{}|{fitted}",
-        settings.models_dir,
-        settings.extra_model_dirs.join(";"),
-        settings.context_length,
-        settings.gpu_layers
-    );
+    });
+    let fingerprint = match &chosen {
+        Some(model) => format!(
+            "{custom}|{}|{}|{}|{}|{}|{}",
+            settings.models_dir,
+            settings.extra_model_dirs.join(";"),
+            settings.gpu_layers,
+            model.path.as_deref().unwrap_or(""),
+            model.context_limit,
+            model.mmproj_path.as_deref().unwrap_or("")
+        ),
+        None => format!("{custom}|idle"),
+    };
     if !custom.is_empty() {
         stop_child(&mut process.child);
         process.mode = "custom".into();
         process.origin = custom;
         process.fingerprint = fingerprint;
         process.running = false;
+        process.loaded_model.clear();
         process.detail = format!("Using your server at {}.", process.origin);
         return Ok(());
     }
@@ -158,6 +165,17 @@ pub fn sync_runtime(
         process.detail = "The bundled llama-server was not found. The Windows installer includes it. You can also paste a server URL below.".into();
         return Ok(());
     };
+    let Some(model) = chosen else {
+        stop_child(&mut process.child);
+        process.running = false;
+        process.fingerprint = fingerprint;
+        process.loaded_model.clear();
+        process.detail = "Pick a local model in Chat. llama-server loads that GGUF with -m.".into();
+        return Ok(());
+    };
+    let Some(model_path) = model.path.clone() else {
+        return Err("That model has no file to load.".into());
+    };
 
     let alive = process
         .child
@@ -165,45 +183,27 @@ pub fn sync_runtime(
         .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
     if alive && process.fingerprint == fingerprint {
         process.running = true;
-        process.detail = format!("Bundled llama-server is running at {}.", process.origin);
+        process.loaded_model = model.id.clone();
+        process.detail = format!(
+            "Bundled llama-server is running {} at {}.",
+            model.name, process.origin
+        );
         return Ok(());
     }
 
     stop_child(&mut process.child);
     std::fs::create_dir_all(&settings.models_dir).map_err(|error| error.to_string())?;
-    let index_dir = app
-        .path()
-        .app_data_dir()
-        .ok()
-        .map(|dir| dir.join("llama-index"));
-    if let Some(dir) = &index_dir {
-        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-    }
-    let preset = app
-        .path()
-        .app_data_dir()
-        .ok()
-        .map(|dir| dir.join("models-preset.ini"));
-    if let Some(preset_path) = &preset {
-        write_models_preset(
-            preset_path,
-            &models,
-            settings.context_length.max(512),
-            settings.gpu_layers,
-        )
-        .map_err(|error| error.to_string())?;
-    }
     let launch = LlamaLaunch {
         binary: binary.clone(),
-        models_dir: index_dir.unwrap_or_else(|| PathBuf::from(&settings.models_dir)),
-        preset,
+        model: PathBuf::from(&model_path),
+        mmproj: model.mmproj_path.as_ref().map(PathBuf::from),
         port: DEFAULT_PORT,
-        context: settings.context_length.max(512),
+        context: model.context_limit.max(512),
         gpu_layers: settings.gpu_layers,
-        memory_margin_mib: VRAM_MARGIN_MIB,
     };
+    let args = llama_command_args(&launch);
     let mut command = Command::new(&binary);
-    command.args(llama_command_args(&launch));
+    command.args(&args);
     if let Some(dir) = binary.parent() {
         command.current_dir(dir);
     }
@@ -214,7 +214,9 @@ pub fn sync_runtime(
         .ok()
         .map(|dir| dir.join("llama-server.log"))
     {
-        if let Ok(file) = std::fs::File::create(&log_path) {
+        if let Ok(mut file) = std::fs::File::create(&log_path) {
+            use std::io::Write;
+            let _ = writeln!(file, "command: {} {}", binary.display(), args.join(" "));
             if let Ok(cloned) = file.try_clone() {
                 command
                     .stdout(Stdio::from(file))
@@ -232,9 +234,26 @@ pub fn sync_runtime(
             #[cfg(windows)]
             assign_kill_on_close(&child);
             process.child = Some(child);
-            process.running = true;
             process.fingerprint = fingerprint;
-            process.detail = format!("Starting bundled llama-server at {}.", process.origin);
+            process.loaded_model = model.id.clone();
+            if let Err(reason) =
+                wait_until_listening(&mut process.child, DEFAULT_PORT, Duration::from_secs(180))
+            {
+                stop_child(&mut process.child);
+                process.running = false;
+                let log = server_log_tail(app);
+                process.detail = if log.is_empty() {
+                    reason
+                } else {
+                    format!("{reason}\n{log}")
+                };
+                return Err(process.detail.clone());
+            }
+            process.running = true;
+            process.detail = format!(
+                "Loaded {} with llama-server at {}.",
+                model.name, process.origin
+            );
             Ok(())
         }
         Err(error) => {
@@ -245,6 +264,55 @@ pub fn sync_runtime(
     }
 }
 
+fn wait_until_listening(
+    child: &mut Option<Child>,
+    port: u16,
+    budget: Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + budget;
+    let address = format!("127.0.0.1:{port}");
+    let socket: std::net::SocketAddr = address
+        .parse()
+        .map_err(|_| "The local server port is not valid.".to_string())?;
+    loop {
+        if let Some(child) = child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Err(format!(
+                        "llama-server exited while loading the model ({status})."
+                    ));
+                }
+                Ok(None) => {}
+                Err(error) => return Err(format!("Could not check llama-server. {error}")),
+            }
+        }
+        if std::net::TcpStream::connect_timeout(&socket, Duration::from_millis(200)).is_ok() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("llama-server did not open its port.".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn server_log_tail(app: &AppHandle) -> String {
+    let Some(path) = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join("llama-server.log"))
+    else {
+        return String::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(16);
+    lines[start..].join("\n")
+}
+
 pub struct HealthSnapshot {
     pub origin: String,
     pub probe: bool,
@@ -252,7 +320,7 @@ pub struct HealthSnapshot {
 
 pub fn health_snapshot(process: &LlamaProcess) -> HealthSnapshot {
     HealthSnapshot {
-        probe: !(process.mode == "bundled" && process.child.is_none() && !process.binary_found),
+        probe: process.mode == "custom" || process.child.is_some(),
         origin: process.origin.clone(),
     }
 }
@@ -374,9 +442,9 @@ fn assign_kill_on_close(child: &Child) {
     use std::os::windows::io::AsRawHandle;
     use std::sync::OnceLock;
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JobObjectExtendedLimitInformation,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
     static JOB: OnceLock<isize> = OnceLock::new();
@@ -402,10 +470,7 @@ fn assign_kill_on_close(child: &Child) {
         return;
     }
     unsafe {
-        let _ = AssignProcessToJobObject(
-            job as *mut std::ffi::c_void,
-            child.as_raw_handle(),
-        );
+        let _ = AssignProcessToJobObject(job as *mut std::ffi::c_void, child.as_raw_handle());
     }
 }
 

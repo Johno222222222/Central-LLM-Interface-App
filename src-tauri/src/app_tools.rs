@@ -463,7 +463,7 @@ fn restart(app: &AppHandle, settings: &central_llm_core::AppSettings) -> Result<
     let state = app.state::<AppState>();
     let mut process = state.llama.lock().map_err(|_| "The local server is busy.")?;
     runtime::force_restart(&mut process);
-    runtime::sync_runtime(app, &mut process, settings, &overrides)
+    runtime::sync_runtime(app, &mut process, settings, &overrides, None)
 }
 
 fn with_store<T>(

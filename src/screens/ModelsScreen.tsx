@@ -219,7 +219,9 @@ export function ModelsScreen() {
           <p className="muted">No GGUF files in {settings?.modelsDir || "the app models folder"}.</p>
         ) : (
           <ul className="model-list">
-            {local.map((model) => (
+            {local
+              .filter((model) => !model.tags?.includes("Paired projector"))
+              .map((model) => (
               <li key={model.id}>
                 <strong>
                   {model.name}
@@ -230,6 +232,9 @@ export function ModelsScreen() {
                 <TagList tags={model.tags} />
                 <span>{formatBytes(model.sizeBytes ?? 0)}</span>
                 {fitLabel(model.sizeBytes ?? 0) ? <span className="fit">{fitLabel(model.sizeBytes ?? 0)}</span> : null}
+                {model.mmprojPath ? (
+                  <span className="hint">Vision add-on: {fileName(model.mmprojPath)}</span>
+                ) : null}
                 <button type="button" className="secondary" onClick={() => setPendingDelete(model)}>
                   Delete
                 </button>
@@ -241,6 +246,13 @@ export function ModelsScreen() {
                   >
                     Re-download
                   </button>
+                ) : null}
+                {pendingDelete?.id === model.id && pendingDelete.provider === model.provider ? (
+                  <DeleteConfirm
+                    model={pendingDelete}
+                    onCancel={() => setPendingDelete(null)}
+                    onDelete={() => void removeLocal(pendingDelete)}
+                  />
                 ) : null}
               </li>
             ))}
@@ -274,31 +286,17 @@ export function ModelsScreen() {
                 <button type="button" className="secondary" onClick={() => setPendingDelete(model)}>
                   Delete
                 </button>
+                {pendingDelete?.id === model.id && pendingDelete.provider === model.provider ? (
+                  <DeleteConfirm
+                    model={pendingDelete}
+                    onCancel={() => setPendingDelete(null)}
+                    onDelete={() => void removeOllama(pendingDelete)}
+                  />
+                ) : null}
               </li>
             ))}
           </ul>
         )}
-        {pendingDelete ? (
-          <div className="approval-card">
-            <strong>Delete {pendingDelete.name}?</strong>
-            <p>
-              This removes {pendingDelete.name} ({formatBytes(pendingDelete.sizeBytes ?? 0)})
-              {pendingDelete.provider === "ollama" ? " from the local Ollama app." : " from the app models folder."}
-            </p>
-            <div className="choice-row">
-              <button
-                type="button"
-                className="primary"
-                onClick={() => void (pendingDelete.provider === "ollama" ? removeOllama(pendingDelete) : removeLocal(pendingDelete))}
-              >
-                Delete
-              </button>
-              <button type="button" className="secondary" onClick={() => setPendingDelete(null)}>
-                Cancel
-              </button>
-            </div>
-          </div>
-        ) : null}
         <h3>ComfyUI models</h3>
         <p className="hint">{settings?.comfyModelsDir || "Looking for ComfyUI-Shared\\models"}</p>
         <div className="choice-row">
@@ -432,6 +430,39 @@ function TagList({ tags }: { tags?: string[] }) {
         </span>
       ))}
     </span>
+  );
+}
+
+function fileName(path: string): string {
+  const parts = path.split(/[/\\]/);
+  return parts[parts.length - 1] || path;
+}
+
+function DeleteConfirm({
+  model,
+  onCancel,
+  onDelete,
+}: {
+  model: CatalogModel;
+  onCancel: () => void;
+  onDelete: () => void;
+}) {
+  return (
+    <div className="approval-card">
+      <strong>Delete {model.name}?</strong>
+      <p>
+        This removes {model.name} ({formatBytes(model.sizeBytes ?? 0)})
+        {model.provider === "ollama" ? " from the local Ollama app." : " from the app models folder."}
+      </p>
+      <div className="choice-row">
+        <button type="button" className="primary" onClick={onDelete}>
+          Delete
+        </button>
+        <button type="button" className="secondary" onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </div>
   );
 }
 
