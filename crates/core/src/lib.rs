@@ -25,8 +25,8 @@ pub use comfy::{
     CreateOutput, CreateRun, InputTarget, InputValue, ParsedWorkflow, StoredWorkflow, WorkflowInput, WorkflowOutput,
 };
 pub use comfy_convert::{
-    apply_prompt_overrides, class_types_of_prompt, explain_queue_error, form_from_api_prompt, missing_model_files,
-    strip_ui_nodes,
+    apply_prompt_overrides, class_types_of_prompt, explain_queue_error, form_from_api_prompt, inline_primitives,
+    missing_model_files, strip_ui_nodes,
 };
 pub use comfy_models::{
     huggingface_cache_dir, is_placeholder_weight, read_hf_cache, resolve_comfy_models_root, HfCacheRepo, HfCacheView,

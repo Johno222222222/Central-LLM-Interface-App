@@ -1,30 +1,50 @@
 // Converts official templates with ComfyUI's own app.graphToPrompt and checks
 // that POST /prompt accepts them. Run while ComfyUI is already up:
 //   COMFY_ORIGIN=http://127.0.0.1:8188 node scripts/comfy-frontend-prompt.mjs
-import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { spawn, execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, mkdirSync, writeFileSync, copyFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const origin = process.env.COMFY_ORIGIN || "http://127.0.0.1:8188";
 const modelsRoot = process.env.COMFY_MODELS || "/tmp/ComfyUI/models";
+const inputRoot = process.env.COMFY_INPUT || "/tmp/ComfyUI/input";
+const tinyPng = join(tmpdir(), "cllm-tiny.png");
+const tinyMp4 = join(tmpdir(), "cllm-tiny.mp4");
+writeFileSync(
+  tinyPng,
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAF0lEQVR4nGP4z8BAEiJN9aiGUQ1DSgMAkPn/Afnh+ngAAAAASUVORK5CYII=",
+    "base64",
+  ),
+);
+try {
+  execFileSync("ffmpeg", ["-y", "-f", "lavfi", "-i", "color=c=red:s=16x16:d=0.2", "-pix_fmt", "yuv420p", tinyMp4], { stdio: "ignore" });
+} catch {
+  writeFileSync(tinyMp4, Buffer.alloc(32));
+}
+const root = process.env.COMFY_TEMPLATES ||
+  "/home/ubuntu/.local/lib/python3.12/site-packages/comfyui_workflow_templates_json/templates";
 const templates = [
-  {
-    name: "Qwen Image 2.1 Turbo text-to-image",
-    file: process.env.QWEN_TEMPLATE ||
-      "/home/ubuntu/.local/lib/python3.12/site-packages/comfyui_workflow_templates_json/templates/image_qwen_image_2_1_turbo_t2i.json",
-  },
-  {
-    name: "ACE Step 1.5",
-    file: process.env.ACE_TEMPLATE ||
-      "/home/ubuntu/.local/lib/python3.12/site-packages/comfyui_workflow_templates_json/templates/audio_ace_step_1_5_checkpoint.json",
-  },
-  {
-    name: "LTX 2 text-to-video",
-    file: process.env.VIDEO_TEMPLATE ||
-      "/home/ubuntu/.local/lib/python3.12/site-packages/comfyui_workflow_templates_json/templates/video_ltx2_t2v_distilled.json",
-  },
-];
+  ["Pixal3D", "3d_pixal3d_trellis2_image_to_model.json"],
+  ["Tripo splat", "3d_triposplat_image_to_gaussian_splat.json"],
+  ["ACE Step 1.5", "audio_ace_step_1_5_checkpoint.json"],
+  ["FastVideo H3 t2v", "video_fastvideo_fasth3_t2v.json"],
+  ["FastVideo H3 i2v", "video_fastvideo_fasth3_i2v.json"],
+  ["FastVideo H3 ref2v", "video_fasth3_ominiref_r2v.json"],
+  ["Capybara edit", "Image_capybara_v0_1_image_edit.json"],
+  ["Frame interpolation", "utility_video_frame_interpolation.json"],
+  ["RelayVSR", "utility_relayvsr_video_x2_upscale.json"],
+  ["SAM3 segment", "utility_image_segment_sam3.json"],
+  ["SAM3 video", "utility_video_segment_sam3.json"],
+  ["Depth Anything 3", "utility_depth_anything3_image_depth_estimation.json"],
+  ["SDPose single", "utility_sdpose_ood_image_to_pose.json"],
+  ["SDPose multi", "utility_sdpose_multi_person.json"],
+  ["Qwen Multiview", "template_qwen_multiangle.app.json"],
+  ["MoGe", "utility_moge_depth_estimation.json"],
+  ["Hunyuan 1.5", "video_hunyuan_video_1.5_720p_i2v.json"],
+  ["VOID inpaint", "utility_void_video_inpainting.json"],
+].map(([name, file]) => ({ name, file: `${root}/${file}` }));
 
 const folders = [
   "checkpoints",
@@ -40,14 +60,35 @@ const folders = [
   "audio_encoders",
   "embeddings",
   "model_patches",
+  "controlnet",
+  "clip_vision",
+  "style_models",
+  "detection",
+  "sams",
+  "ultralytics",
+  "insightface",
+  "photomaker",
+  "ipadapter",
+  "animatediff_models",
+  "animatediff_motion_lora",
+  "vae_approx",
+  "frame_interpolation",
+  "optical_flow",
+  "geometry_estimation",
+  "background_removal",
 ];
 
 function stubModels(prompt) {
   const names = new Set();
+  const media = new Set();
   const text = JSON.stringify(prompt);
   for (const match of text.matchAll(/([A-Za-z0-9_./+-]+\.(?:safetensors|ckpt|pt|pth|bin|gguf))/g)) {
     names.add(match[1].split("/").pop());
   }
+  for (const match of text.matchAll(/([A-Za-z0-9_./+-]+\.(?:png|jpe?g|webp|mp4|webm|gif))/gi)) {
+    media.add(match[1].split("/").pop());
+  }
+  mkdirSync(inputRoot, { recursive: true });
   for (const folder of folders) mkdirSync(join(modelsRoot, folder), { recursive: true });
   for (const name of names) {
     for (const folder of folders) {
@@ -59,19 +100,24 @@ function stubModels(prompt) {
       }
     }
   }
+  for (const name of media) {
+    const dest = join(inputRoot, name);
+    const lower = name.toLowerCase();
+    copyFileSync(lower.endsWith(".mp4") || lower.endsWith(".webm") || lower.endsWith(".gif") ? tinyMp4 : tinyPng, dest);
+  }
 }
 
 async function chrome() {
   const profile = mkdtempSync(join(tmpdir(), "comfy-chrome-"));
   const chrome = spawn(
     "google-chrome",
-    ["--headless=new", "--disable-gpu", "--remote-debugging-port=9222", `--user-data-dir=${profile}`, "about:blank"],
+    ["--headless=new", "--disable-gpu", "--no-sandbox", "--remote-debugging-port=9333", `--user-data-dir=${profile}`, "about:blank"],
     { stdio: "ignore" },
   );
   let version;
   for (let attempt = 0; attempt < 40; attempt += 1) {
     try {
-      version = await (await fetch("http://127.0.0.1:9222/json/version")).json();
+      version = await (await fetch("http://127.0.0.1:9333/json/version")).json();
       break;
     } catch {
       await new Promise((resolve) => setTimeout(resolve, 250));
@@ -118,8 +164,23 @@ async function chrome() {
     async convert(workflow) {
       const expression = `window.__workflow = ${JSON.stringify(workflow)};
         (async () => {
-          await window.app.loadGraphData(window.__workflow);
-          const converted = await window.app.graphToPrompt();
+          let workflow = window.__workflow;
+          if (workflow && workflow.workflow && workflow.workflow.nodes && !workflow.nodes) workflow = workflow.workflow;
+          await window.app.loadGraphData(workflow, true, false);
+          const root = window.app.rootGraph || window.app.graph;
+          const visit = (graph) => {
+            const nodes = (graph && (graph._nodes || graph.nodes)) || [];
+            for (const node of nodes) {
+              for (const widget of node.widgets || []) {
+                if (widget && typeof widget.beforeQueued === "function") {
+                  try { widget.beforeQueued({ isPartialExecution: false }); } catch { /* widget callback */ }
+                }
+              }
+              if (node && node.subgraph) visit(node.subgraph);
+            }
+          };
+          visit(root);
+          const converted = await window.app.graphToPrompt(root);
           if (!converted || !converted.output) throw new Error("ComfyUI did not return an API prompt.");
           return converted.output;
         })()`;
@@ -160,6 +221,10 @@ try {
     const workflow = JSON.parse(readFileSync(template.file, "utf8"));
     const prompt = await page.convert(workflow);
     const classTypes = Object.values(prompt).map((node) => node.class_type);
+    const primitives = Object.entries(prompt)
+      .filter(([, node]) => String(node.class_type || "").toLowerCase().startsWith("primitive"))
+      .map(([id, node]) => `${node.class_type} ${id}`);
+    if (primitives.length) console.log(`  primitives kept for inlining: ${primitives.join(", ")}`);
     if (classTypes.includes("PrimitiveNode") || classTypes.includes("Reroute") || classTypes.includes("Note")) {
       failures.push(`${template.name}: frontend node leaked into the prompt (${classTypes.filter((item) => ["PrimitiveNode", "Reroute", "Note"].includes(item)).join(", ")})`);
       continue;
@@ -180,4 +245,4 @@ if (failures.length) {
   console.error(failures.join("\n\n"));
   process.exit(1);
 }
-console.log("All three templates were accepted by /prompt with no node_errors.");
+console.log("Every listed template was accepted by /prompt with no node_errors.");

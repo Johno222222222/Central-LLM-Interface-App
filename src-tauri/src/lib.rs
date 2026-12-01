@@ -151,6 +151,9 @@ pub fn run() {
             comfy_client::run_workflow,
             comfy_client::install_node_pack,
             comfy_client::reveal_in_folder,
+            comfy_client::create_debug_log,
+            comfy_client::list_library,
+            comfy_client::delete_library_file,
         ])
         .build(tauri::generate_context!())
         .expect("Central LLM Interface App failed to start")

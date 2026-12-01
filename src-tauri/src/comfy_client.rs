@@ -74,7 +74,7 @@ pub async fn import_workflow(app: AppHandle, path: String) -> Result<StoredWorkf
         .map_err(|error| error.to_string())?;
     let origin = comfy_origin(&settings);
     let info = fetch_object_info(&state.client, &origin).await;
-    let prompt = crate::comfy_frontend::convert_with_frontend(&app, &origin, &graph).await?;
+    let prompt = crate::comfy_frontend::convert_with_frontend(&app, &origin, &graph, &[]).await?;
     let inputs = form_from_api_prompt(&prompt, info.as_ref());
     let class_types = class_types_of_prompt(&prompt);
     let missing = info
@@ -267,7 +267,7 @@ pub async fn run_workflow(
         let uploaded = upload_input(&state.client, &origin, Path::new(path)).await?;
         change.value = Value::String(uploaded);
     }
-    let mut prompt = crate::comfy_frontend::convert_with_frontend(&app, &origin, &graph).await?;
+    let mut prompt = crate::comfy_frontend::convert_with_frontend(&app, &origin, &graph, &values).await?;
     apply_prompt_overrides(&mut prompt, &values);
     let client_id = new_id();
     let run_id = new_id();
@@ -349,6 +349,106 @@ pub async fn install_node_pack(state: State<'_, AppState>, git_url: String) -> R
             Err(error) => return Err(error.to_string()),
         }
     }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryItem {
+    pub path: String,
+    pub filename: String,
+    pub kind: String,
+    pub modified: String,
+}
+
+#[tauri::command]
+pub fn create_debug_log(app: AppHandle) -> Result<String, String> {
+    crate::comfy_frontend::create_debug_log_path(&app)
+}
+
+#[tauri::command]
+pub fn list_library(state: State<AppState>, kind: String) -> Result<Vec<LibraryItem>, String> {
+    let settings = state
+        .store
+        .lock()
+        .map_err(|_| "The app is busy.")?
+        .get_settings()
+        .map_err(|error| error.to_string())?;
+    let mut items = Vec::new();
+    collect_library(Path::new(&settings.output_dir), &kind, &mut items);
+    let comfy_output = PathBuf::from(&settings.comfy_path).join("output");
+    collect_library(&comfy_output, &kind, &mut items);
+    items.sort_by(|a, b| b.modified.cmp(&a.modified));
+    items.truncate(240);
+    Ok(items)
+}
+
+#[tauri::command]
+pub fn delete_library_file(state: State<AppState>, path: String) -> Result<(), String> {
+    let settings = state
+        .store
+        .lock()
+        .map_err(|_| "The app is busy.")?
+        .get_settings()
+        .map_err(|error| error.to_string())?;
+    let file = PathBuf::from(&path);
+    let allowed = [
+        PathBuf::from(&settings.output_dir),
+        PathBuf::from(&settings.comfy_path).join("output"),
+    ];
+    if !allowed.iter().any(|root| central_llm_core::path_is_inside(root, &file)) {
+        return Err("That file is outside the output folders.".into());
+    }
+    std::fs::remove_file(&file).map_err(|error| format!("Could not delete {path}. {error}"))?;
+    Ok(())
+}
+
+fn collect_library(root: &Path, kind: &str, items: &mut Vec<LibraryItem>) {
+    fn walk(dir: &Path, kind: &str, depth: u32, items: &mut Vec<LibraryItem>) {
+        if depth == 0 || items.len() >= 400 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, kind, depth - 1, items);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|item| item.to_str()) else {
+                continue;
+            };
+            let file_kind = kind_for_file(name);
+            let wanted = match kind {
+                "image" => file_kind == "image",
+                "video" => file_kind == "video",
+                "audio" => file_kind == "audio",
+                "3d" => file_kind == "3d",
+                _ => false,
+            };
+            if !wanted {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .map(|time| {
+                    time.duration_since(std::time::UNIX_EPOCH)
+                        .map(|item| item.as_secs())
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            items.push(LibraryItem {
+                path: path.display().to_string(),
+                filename: name.to_string(),
+                kind: file_kind,
+                modified: modified.to_string(),
+            });
+        }
+    }
+    walk(root, kind, 6, items);
 }
 
 #[tauri::command]
@@ -576,7 +676,11 @@ fn collect_files(value: &Value, out: &mut Vec<(String, String, String)>) {
 
 fn kind_for_file(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+    if lower.ends_with(".glb")
+        || lower.ends_with(".gltf")
+        || lower.ends_with(".spz")
+        || lower.ends_with(".ply")
+    {
         "3d".into()
     } else if lower.ends_with(".mp4") || lower.ends_with(".webm") || lower.ends_with(".gif") {
         "video".into()

@@ -472,7 +472,9 @@ fn node_fields(node: &Value, links: &[Link], object_info: Option<&Value>, advanc
         .into_iter()
         .filter(|(name, value)| !(class_type.starts_with("LoadImage") && value.as_str() == Some("image") && name != "image"))
         .filter(|(name, _)| !linked.iter().any(|item| item == name))
-        .map(|(name, value)| field_from(&id, &name, &value, spec_named(schema, &name), false, Vec::new(), advanced_models))
+        .map(|(name, value)| {
+            field_from(&id, &name, &value, spec_named(schema, &name), false, Vec::new(), advanced_models, "")
+        })
         .collect()
 }
 
@@ -504,7 +506,8 @@ fn promoted_fields(instance: &Value, def: &Value, object_info: Option<&Value>) -
             let class_type = node.get("type")?.as_str()?;
             spec_named(object_info.and_then(|info| info.get(class_type)), &target.name)
         });
-        let mut field = field_from(&prefix, &name, &value, spec, true, targets, true);
+        let title = instance.get("title").and_then(|item| item.as_str()).unwrap_or("");
+        let mut field = field_from(&prefix, &name, &value, spec, true, targets, true, title);
         if field.kind == "other" {
             field.kind = kind_from_type(input_type, &name, &value);
         }
@@ -536,21 +539,27 @@ fn field_from(
     promoted: bool,
     targets: Vec<InputTarget>,
     allow_advanced: bool,
+    title: &str,
 ) -> WorkflowInput {
     let options = combo_options(spec.as_ref());
     let mut kind = kind_for_field(name, value, spec.as_ref());
-    let advanced = allow_advanced && is_model_field(name, &options);
-    if advanced {
+    let plumbing = is_plumbing_field(name);
+    let advanced = plumbing || (allow_advanced && is_model_field(name, &options));
+    if advanced && !plumbing {
         kind = "model".into();
     }
     if promoted && matches!(kind.as_str(), "text") {
         kind = "text".into();
     }
+    let mut label = label_for(name.rsplit('.').next().unwrap_or(name));
+    if !title.is_empty() {
+        label = format!("{label} · {title}");
+    }
     WorkflowInput {
         node_id: node_id.to_string(),
         name: name.to_string(),
         kind,
-        label: label_for(name),
+        label,
         default_value: value.clone(),
         min: None,
         max: None,
@@ -674,7 +683,13 @@ pub fn form_from_api_prompt(prompt: &Value, object_info: Option<&Value>) -> Vec<
             if is_link(value) {
                 continue;
             }
-            fields.push(field_from(id, name, value, spec_named(schema, name), false, Vec::new(), true));
+            let title = node
+                .get("_meta")
+                .and_then(|item| item.get("title"))
+                .and_then(|item| item.as_str())
+                .filter(|item| !item.is_empty())
+                .unwrap_or(class_type);
+            fields.push(field_from(id, name, value, spec_named(schema, name), false, Vec::new(), true, title));
         }
     }
     fields.sort_by_key(field_rank);
@@ -693,11 +708,24 @@ pub fn apply_prompt_overrides(prompt: &mut Value, overrides: &[crate::comfy::Inp
         else {
             continue;
         };
-        if inputs.get(&change.name).is_some_and(is_link) {
+        if is_blank_override(&change.value) || inputs.get(&change.name).is_some_and(is_link) {
             continue;
         }
         inputs.insert(change.name.clone(), change.value.clone());
     }
+}
+
+fn is_blank_override(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn is_plumbing_field(name: &str) -> bool {
+    let key = name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase();
+    key == "expression" || key.contains("viewport")
 }
 
 fn is_link(value: &Value) -> bool {
@@ -851,12 +879,156 @@ fn skip_node(node: &Value) -> bool {
 }
 
 fn is_ui_only(name: &str) -> bool {
-    is_stripped_class(name)
+    let name = name.to_ascii_lowercase();
+    name.starts_with("primitive") || is_stripped_class(&name)
 }
 
 /// Preview and widget-only nodes. ComfyUI's own graphToPrompt omits these once
 /// the page is ready. They are also removed here so a half-loaded page cannot
 /// queue PrimitiveNode or ImageCompare.
+/// Copy a primitive widget's value onto every input that links to it, then drop the node.
+/// ComfyUI Desktop 0.47 keeps PrimitiveInt and PrimitiveString in the API prompt.
+/// Aborting on those names blocked Create even while Desktop was running.
+pub fn inline_primitives(prompt: &mut Value) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    for _ in 0..64 {
+        let ids = primitive_node_ids(prompt);
+        if ids.is_empty() {
+            return Ok(notes);
+        }
+        let mut progressed = false;
+        for id in ids {
+            match primitive_resolution(prompt, &id) {
+                Some(resolution) => {
+                    let class_type = node_class(prompt, &id);
+                    let title = node_title(prompt, &id);
+                    rewrite_links_to(prompt, &id, &resolution);
+                    if let Some(object) = prompt.as_object_mut() {
+                        object.remove(&id);
+                    }
+                    notes.push(format!("Inlined {class_type} node {id} ({title})."));
+                    progressed = true;
+                    break;
+                }
+                None => {}
+            }
+        }
+        if !progressed {
+            let id = primitive_node_ids(prompt)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "?".into());
+            return Err(format!(
+                "Could not read a value for {} node {id} ({}). The widget was empty after ComfyUI converted the workflow.",
+                node_class(prompt, &id),
+                node_title(prompt, &id)
+            ));
+        }
+    }
+    Err("Could not finish inlining primitive widgets.".into())
+}
+
+fn primitive_node_ids(prompt: &Value) -> Vec<String> {
+    prompt
+        .as_object()
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter_map(|(id, node)| {
+                    let class_type = node.get("class_type").and_then(|item| item.as_str()).unwrap_or("");
+                    if is_primitive_class(class_type) {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_primitive_class(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "primitivenode" || name.starts_with("primitive")
+}
+
+fn node_class(prompt: &Value, id: &str) -> String {
+    prompt
+        .get(id)
+        .and_then(|node| node.get("class_type"))
+        .and_then(|item| item.as_str())
+        .unwrap_or("Primitive")
+        .to_string()
+}
+
+fn node_title(prompt: &Value, id: &str) -> String {
+    prompt
+        .get(id)
+        .and_then(|node| node.get("_meta"))
+        .and_then(|item| item.get("title"))
+        .and_then(|item| item.as_str())
+        .filter(|item| !item.is_empty())
+        .unwrap_or("untitled")
+        .to_string()
+}
+
+fn primitive_resolution(prompt: &Value, id: &str) -> Option<Value> {
+    let inputs = prompt.get(id)?.get("inputs")?.as_object()?;
+    let chosen = inputs
+        .get("value")
+        .or_else(|| {
+            inputs.iter().find_map(|(name, value)| {
+                let key = name.to_ascii_lowercase();
+                if key.contains("control_after_generate") {
+                    None
+                } else {
+                    Some(value)
+                }
+            })
+        })?;
+    if let Some(link) = link_target(chosen) {
+        let (target, _) = link;
+        if is_primitive_class(&node_class(prompt, &target)) {
+            return None;
+        }
+        return Some(chosen.clone());
+    }
+    Some(chosen.clone())
+}
+
+fn link_target(value: &Value) -> Option<(String, i64)> {
+    let row = value.as_array()?;
+    if row.len() != 2 {
+        return None;
+    }
+    let id = match row.first()? {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    let slot = row.get(1)?.as_i64().or_else(|| row.get(1)?.as_u64().map(|item| item as i64))?;
+    Some((id, slot))
+}
+
+fn rewrite_links_to(prompt: &mut Value, source: &str, replacement: &Value) {
+    let Some(nodes) = prompt.as_object_mut() else {
+        return;
+    };
+    for (id, node) in nodes.iter_mut() {
+        if id == source {
+            continue;
+        }
+        let Some(inputs) = node.get_mut("inputs").and_then(|item| item.as_object_mut()) else {
+            continue;
+        };
+        for value in inputs.values_mut() {
+            if link_target(value).is_some_and(|(target, _)| target == source) {
+                *value = replacement.clone();
+            }
+        }
+    }
+}
+
 pub fn strip_ui_nodes(prompt: &mut Value) {
     let Some(object) = prompt.as_object_mut() else {
         return;
@@ -906,8 +1078,7 @@ pub fn strip_ui_nodes(prompt: &mut Value) {
 
 fn is_stripped_class(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name.starts_with("primitive")
-        || name.contains("reroute")
+    name.contains("reroute")
         || name == "imagecompare"
         || matches!(name.as_str(), "markdownnote" | "note" | "group")
         || name.ends_with("note")
@@ -925,6 +1096,7 @@ fn is_primitive(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::comfy::InputValue;
     use serde_json::json;
 
     fn ace_info() -> Value {
@@ -1066,19 +1238,83 @@ mod tests {
     }
 
     #[test]
-    fn strip_ui_nodes_drops_primitive_and_image_compare() {
+    fn strip_ui_nodes_keeps_primitives_and_drops_preview_nodes() {
         let mut prompt = json!({
             "1": {"class_type": "PrimitiveNode", "inputs": {"value": "hello"}},
             "2": {"class_type": "ImageCompare", "inputs": {"image": ["3", 0]}},
-            "3": {"class_type": "KSampler", "inputs": {"seed": ["1", 0], "steps": 20}},
+            "3": {"class_type": "KSampler", "inputs": {"seed": ["1", 0], "steps": 20, "resize_type.longer_size": 1024}},
             "4": {"class_type": "Note", "inputs": {}}
         });
         strip_ui_nodes(&mut prompt);
-        assert!(prompt.get("1").is_none());
+        assert!(prompt.get("1").is_some());
         assert!(prompt.get("2").is_none());
         assert!(prompt.get("4").is_none());
-        assert_eq!(prompt["3"]["class_type"], "KSampler");
-        assert!(prompt["3"]["inputs"].get("seed").is_none());
-        assert_eq!(prompt["3"]["inputs"]["steps"], 20);
+        assert_eq!(prompt["3"]["inputs"]["seed"], json!(["1", 0]));
+        assert_eq!(prompt["3"]["inputs"]["resize_type.longer_size"], 1024);
+    }
+
+    #[test]
+    fn primitive_int_and_string_values_are_copied_onto_the_linked_inputs() {
+        let mut prompt = json!({
+            "4": {"class_type": "PrimitiveInt", "_meta": {"title": "Seed"}, "inputs": {"value": 17, "control_after_generate": "fixed"}},
+            "5": {"class_type": "PrimitiveString", "_meta": {"title": "Prompt"}, "inputs": {"value": "a red boat"}},
+            "2": {"class_type": "ComfyMathExpression", "inputs": {"values.a": 1}},
+            "6": {"class_type": "PrimitiveNode", "_meta": {"title": "Switch"}, "inputs": {"value": ["2", 0]}},
+            "8": {"class_type": "KSampler", "_meta": {"title": "Sampler"}, "inputs": {"seed": ["4", 0], "steps": 20}},
+            "9": {"class_type": "ComfySwitchNode", "inputs": {"switch": ["6", 0], "prompt": ["5", 0], "on_true": "keep"}}
+        });
+        let notes = inline_primitives(&mut prompt).unwrap();
+        assert!(notes.iter().any(|line| line.contains("PrimitiveInt node 4")));
+        assert!(prompt.get("4").is_none());
+        assert!(prompt.get("5").is_none());
+        assert!(prompt.get("6").is_none());
+        assert_eq!(prompt["8"]["inputs"]["seed"], 17);
+        assert_eq!(prompt["9"]["inputs"]["prompt"], "a red boat");
+        assert_eq!(prompt["9"]["inputs"]["switch"], json!(["2", 0]));
+    }
+
+    #[test]
+    fn a_primitive_with_no_widget_value_names_the_node() {
+        let mut prompt = json!({
+            "12:3": {"class_type": "PrimitiveInt", "_meta": {"title": "Width"}, "inputs": {}}
+        });
+        let error = inline_primitives(&mut prompt).unwrap_err();
+        assert!(error.contains("12:3"));
+        assert!(error.contains("PrimitiveInt"));
+        assert!(error.contains("Width"));
+    }
+
+    #[test]
+    fn blank_overrides_do_not_erase_dynamic_combo_values() {
+        let mut prompt = json!({
+            "9": {"class_type": "ResizeImageMaskNode", "inputs": {
+                "resize_type": "longer_size",
+                "resize_type.longer_size": 1280,
+                "seed": 7
+            }}
+        });
+        apply_prompt_overrides(&mut prompt, &[
+            InputValue { node_id: "9".into(), name: "resize_type.longer_size".into(), value: json!("") },
+            InputValue { node_id: "9".into(), name: "seed".into(), value: json!(11) },
+            InputValue { node_id: "9".into(), name: "resize_type".into(), value: json!("width") },
+        ]);
+        assert_eq!(prompt["9"]["inputs"]["resize_type.longer_size"], 1280);
+        assert_eq!(prompt["9"]["inputs"]["seed"], 11);
+        assert_eq!(prompt["9"]["inputs"]["resize_type"], "width");
+    }
+
+    #[test]
+    fn duplicate_fields_are_labeled_with_the_node_and_plumbing_is_advanced() {
+        let prompt = json!({
+            "1": {"class_type": "CLIPLoader", "_meta": {"title": "Text encoder"}, "inputs": {"weight_dtype": "default"}},
+            "2": {"class_type": "VAELoader", "_meta": {"title": "VAE"}, "inputs": {"weight_dtype": "fp8", "expression": "a+b", "viewport_state": {}}}
+        });
+        let fields = form_from_api_prompt(&prompt, None);
+        let labels: Vec<_> = fields.iter().map(|item| item.label.as_str()).collect();
+        assert!(labels.contains(&"Weight Dtype · Text encoder"));
+        assert!(labels.contains(&"Weight Dtype · VAE"));
+        assert!(fields.iter().any(|item| item.name == "expression" && item.advanced));
+        assert!(fields.iter().any(|item| item.name == "viewport_state" && item.advanced));
+        assert!(fields.iter().any(|item| item.name == "weight_dtype" && !item.advanced));
     }
 }

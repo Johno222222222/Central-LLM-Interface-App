@@ -1,0 +1,64 @@
+import { useEffect, useRef, useState } from "react";
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
+
+export function SplatView({ url }: { url: string }) {
+  const host = useRef<HTMLDivElement>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!url) {
+      setProblem("This splat has no file address.");
+      return;
+    }
+    setProblem(null);
+    const parent = host.current;
+    if (!parent) return;
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x12141a);
+    const camera = new THREE.PerspectiveCamera(60, 1, 0.01, 1000);
+    camera.position.set(0, 0, 2);
+    const renderer = new THREE.WebGLRenderer({ antialias: false });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    parent.appendChild(renderer.domElement);
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    const spark = new SparkRenderer({ renderer });
+    scene.add(spark);
+    const splat = new SplatMesh({ url });
+    splat.quaternion.set(1, 0, 0, 0);
+    scene.add(splat);
+    let frame = 0;
+    const resize = () => {
+      const width = parent.clientWidth || 640;
+      const height = 360;
+      camera.aspect = width / height;
+      camera.updateProjectionMatrix();
+      renderer.setSize(width, height);
+    };
+    resize();
+    const draw = () => {
+      frame = requestAnimationFrame(draw);
+      controls.update();
+      renderer.render(scene, camera);
+    };
+    draw();
+    window.addEventListener("resize", resize);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("resize", resize);
+      controls.dispose();
+      renderer.dispose();
+      scene.remove(splat);
+      if (renderer.domElement.parentElement === parent) parent.removeChild(renderer.domElement);
+    };
+  }, [url]);
+
+  return (
+    <div>
+      {problem ? <p className="hint">{problem}</p> : null}
+      <div ref={host} className="mesh-view" />
+    </div>
+  );
+}
