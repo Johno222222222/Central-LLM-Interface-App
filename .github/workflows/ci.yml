@@ -56,6 +56,9 @@ jobs:
           if (-not (Test-Path "src-tauri/resources/piper/piper.exe")) {
             throw "piper.exe is missing"
           }
+          if (-not (Test-Path "src-tauri/resources/audiocpp/audiocpp_cli.exe")) {
+            throw "audiocpp_cli.exe is missing"
+          }
       - run: npm run tauri build
       - uses: actions/upload-artifact@v4
         with:

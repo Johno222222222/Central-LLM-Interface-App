@@ -132,8 +132,7 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
         <section className="card" data-setting="voice">
           <h2>Voice</h2>
           <p className="hint">
-            Speech-to-text uses Whisper on the CPU. Spoken replies use Piper on the CPU. Neither stays on the 12 GB card with chat or ComfyUI.
-            Chatterbox GGUF is listed when the file is in the models folder. This build does not run it.
+            Speech-to-text uses Whisper on the CPU. Piper speaks on the CPU. Chatterbox uses chatterbox-q8_0.gguf and the GPU when about 3.5 GB is free, otherwise the CPU. Chatterbox stays out of the chat model picker.
           </p>
           <label className="check">
             <input

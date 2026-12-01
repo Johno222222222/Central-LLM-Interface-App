@@ -21,10 +21,20 @@ export interface ChatSettings {
   agent: boolean;
   sandbox: boolean;
   code: boolean;
+  workspace: string;
   voice: boolean;
   think: boolean;
   effort: Effort;
   tools: ToolToggles;
+}
+
+export interface CodeProposal {
+  id: string;
+  path: string;
+  diff: string;
+  original: string;
+  proposed: string;
+  hunks: { oldStart: number; lines: { kind: string; text: string }[] }[];
 }
 
 export interface ToolToggles {
@@ -353,6 +363,7 @@ export function defaultChatSettings(): ChatSettings {
     agent: false,
     sandbox: false,
     code: false,
+    workspace: "",
     voice: false,
     think: false,
     effort: "default",

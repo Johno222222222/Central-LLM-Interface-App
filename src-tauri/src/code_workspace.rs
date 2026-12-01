@@ -1,0 +1,325 @@
+//! Code mode workspace reads and edit proposals. Writes happen only from resolve_code_edit.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use central_llm_core::{apply_hunks, unified_diff, workspace_file, DiffHunk, DiffLine};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, State};
+
+use crate::AppState;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeProposal {
+    pub id: String,
+    pub path: String,
+    pub diff: String,
+    pub hunks: Vec<StoredHunk>,
+    pub original: String,
+    pub proposed: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredHunk {
+    pub old_start: usize,
+    pub lines: Vec<StoredLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredLine {
+    pub kind: String,
+    pub text: String,
+}
+
+pub fn propose_edit(app: &AppHandle, chat_id: &str, root: &Path, relative: &str, content: &str) -> String {
+    let path = match workspace_file(root, relative) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    if path.is_dir() {
+        return "Choose a file, not a folder.".into();
+    }
+    let original = fs::read_to_string(&path).unwrap_or_default();
+    if original == content {
+        return "That file already has those contents.".into();
+    }
+    let display = relative.trim().trim_start_matches(['/', '\\']);
+    let (diff, hunks) = unified_diff(display, &original, content);
+    let proposal = CodeProposal {
+        id: central_llm_core::new_bench_id(),
+        path: display.to_string(),
+        diff,
+        hunks: hunks.into_iter().map(store_hunk).collect(),
+        original,
+        proposed: content.to_string(),
+    };
+    if let Err(error) = write_proposal(app, chat_id, &proposal) {
+        return error;
+    }
+    format!(
+        "Proposed edit {} for {}. It is not written yet. Accept or reject it in the Code panel.\n{}",
+        proposal.id, proposal.path, proposal.diff
+    )
+}
+
+pub fn list_tree(root: &Path) -> String {
+    let mut lines = Vec::new();
+    walk(root, root, 0, &mut lines);
+    if lines.is_empty() {
+        "The workspace folder is empty.".into()
+    } else {
+        lines.join("\n")
+    }
+}
+
+pub fn read_workspace_file(root: &Path, relative: &str) -> String {
+    let path = match workspace_file(root, relative) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let mut text = text.chars().take(12_000).collect::<String>();
+            if bytes.len() > text.len() {
+                text.push_str("\n…file truncated");
+            }
+            text
+        }
+        Err(error) => format!("Could not read that file. {error}"),
+    }
+}
+
+pub fn search_workspace(root: &Path, query: &str) -> String {
+    let query = query.trim();
+    if query.is_empty() {
+        return "Say what to search for.".into();
+    }
+    let mut hits = Vec::new();
+    search_dir(root, root, query, &mut hits);
+    if hits.is_empty() {
+        "No matches.".into()
+    } else {
+        hits.join("\n")
+    }
+}
+
+#[tauri::command]
+pub fn list_code_tree(state: State<AppState>, chat_id: String) -> Result<String, String> {
+    let root = workspace_root(&state, &chat_id)?;
+    Ok(list_tree(&root))
+}
+
+#[tauri::command]
+pub fn read_code_file(state: State<AppState>, chat_id: String, path: String) -> Result<String, String> {
+    let root = workspace_root(&state, &chat_id)?;
+    Ok(read_workspace_file(&root, &path))
+}
+
+#[tauri::command]
+pub fn list_code_edits(app: AppHandle, chat_id: String) -> Result<Vec<CodeProposal>, String> {
+    let dir = proposal_dir(&app, &chat_id)?;
+    let mut edits = Vec::new();
+    if dir.is_dir() {
+        for entry in fs::read_dir(&dir).map_err(|error| error.to_string())?.flatten() {
+            let Ok(text) = fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            if let Ok(proposal) = serde_json::from_str::<CodeProposal>(&text) {
+                edits.push(proposal);
+            }
+        }
+    }
+    edits.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(edits)
+}
+
+#[tauri::command]
+pub fn resolve_code_edit(
+    app: AppHandle,
+    state: State<AppState>,
+    chat_id: String,
+    edit_id: String,
+    accept: bool,
+    hunks: Vec<usize>,
+) -> Result<String, String> {
+    let path = proposal_dir(&app, &chat_id)?.join(format!("{edit_id}.json"));
+    let text = fs::read_to_string(&path).map_err(|_| "That edit is no longer pending.".to_string())?;
+    let proposal: CodeProposal = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    if !accept {
+        let _ = fs::remove_file(&path);
+        return Ok(format!("Rejected the edit to {}.", proposal.path));
+    }
+    let root = workspace_root(&state, &chat_id)?;
+    let file = workspace_file(&root, &proposal.path)?;
+    let written = if hunks.len() == proposal.hunks.len() {
+        proposal.proposed.clone()
+    } else {
+        apply_hunks(&proposal.original, &proposal.hunks.iter().map(load_hunk).collect::<Vec<_>>(), &hunks)?
+    };
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    fs::write(&file, written).map_err(|error| error.to_string())?;
+    let _ = fs::remove_file(&path);
+    Ok(format!("Wrote {}.", proposal.path))
+}
+
+fn workspace_root(state: &AppState, chat_id: &str) -> Result<PathBuf, String> {
+    let store = state.store.lock().map_err(|_| "The app is busy.".to_string())?;
+    let chat = store.get_chat(chat_id).map_err(|error| error.to_string())?;
+    let folder = chat.settings.workspace.trim();
+    if folder.is_empty() {
+        return Err("Choose a workspace folder in Code mode first.".into());
+    }
+    let path = PathBuf::from(folder);
+    if !path.is_dir() {
+        return Err("The workspace folder is missing.".into());
+    }
+    Ok(path)
+}
+
+pub fn chat_workspace(app: &AppHandle, chat_id: &str) -> Result<PathBuf, String> {
+    let state = app.state::<AppState>();
+    workspace_root(&state, chat_id)
+}
+
+fn write_proposal(app: &AppHandle, chat_id: &str, proposal: &CodeProposal) -> Result<(), String> {
+    let dir = proposal_dir(app, chat_id)?;
+    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let text = serde_json::to_string_pretty(proposal).map_err(|error| error.to_string())?;
+    fs::write(dir.join(format!("{}.json", proposal.id)), text).map_err(|error| error.to_string())
+}
+
+fn proposal_dir(app: &AppHandle, chat_id: &str) -> Result<PathBuf, String> {
+    let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    Ok(root.join("code-edits").join(safe_id(chat_id)))
+}
+
+fn safe_id(value: &str) -> String {
+    value.chars().filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-').collect()
+}
+
+fn store_hunk(hunk: DiffHunk) -> StoredHunk {
+    StoredHunk {
+        old_start: hunk.old_start,
+        lines: hunk
+            .lines
+            .into_iter()
+            .map(|line| match line {
+                DiffLine::Context(text) => StoredLine { kind: "context".into(), text },
+                DiffLine::Remove(text) => StoredLine { kind: "remove".into(), text },
+                DiffLine::Add(text) => StoredLine { kind: "add".into(), text },
+            })
+            .collect(),
+    }
+}
+
+fn load_hunk(hunk: &StoredHunk) -> DiffHunk {
+    DiffHunk {
+        old_start: hunk.old_start,
+        lines: hunk
+            .lines
+            .iter()
+            .map(|line| match line.kind.as_str() {
+                "remove" => DiffLine::Remove(line.text.clone()),
+                "add" => DiffLine::Add(line.text.clone()),
+                _ => DiffLine::Context(line.text.clone()),
+            })
+            .collect(),
+    }
+}
+
+fn walk(root: &Path, dir: &Path, depth: u32, lines: &mut Vec<String>) {
+    if lines.len() >= 300 || depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        if lines.len() >= 300 {
+            return;
+        }
+        let name = path.file_name().and_then(|item| item.to_str()).unwrap_or("");
+        if skip_name(name) {
+            continue;
+        }
+        let relative = path.strip_prefix(root).unwrap_or(&path).display().to_string().replace('\\', "/");
+        if path.is_dir() {
+            lines.push(format!("{relative}/"));
+            walk(root, &path, depth + 1, lines);
+        } else {
+            lines.push(relative);
+        }
+    }
+}
+
+fn search_dir(root: &Path, dir: &Path, query: &str, hits: &mut Vec<String>) {
+    if hits.len() >= 40 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if hits.len() >= 40 {
+            return;
+        }
+        let path = entry.path();
+        let name = path.file_name().and_then(|item| item.to_str()).unwrap_or("");
+        if skip_name(name) {
+            continue;
+        }
+        if path.is_dir() {
+            search_dir(root, &path, query, hits);
+            continue;
+        }
+        if !is_text_name(name) {
+            continue;
+        }
+        let Ok(meta) = path.metadata() else {
+            continue;
+        };
+        if meta.len() > 1_000_000 {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for (index, line) in text.lines().enumerate() {
+            if line.to_ascii_lowercase().contains(&query.to_ascii_lowercase()) {
+                let relative = path.strip_prefix(root).unwrap_or(&path).display().to_string().replace('\\', "/");
+                hits.push(format!("{relative}:{}: {}", index + 1, line.trim()));
+                if hits.len() >= 40 {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn skip_name(name: &str) -> bool {
+    matches!(name, "node_modules" | ".git" | "target" | "dist" | ".venv" | "venv")
+}
+
+fn is_text_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !lower.ends_with(".png")
+        && !lower.ends_with(".jpg")
+        && !lower.ends_with(".jpeg")
+        && !lower.ends_with(".gif")
+        && !lower.ends_with(".webp")
+        && !lower.ends_with(".gguf")
+        && !lower.ends_with(".bin")
+        && !lower.ends_with(".exe")
+        && !lower.ends_with(".dll")
+        && !lower.ends_with(".zip")
+        && !lower.ends_with(".mp4")
+        && !lower.ends_with(".wasm")
+}

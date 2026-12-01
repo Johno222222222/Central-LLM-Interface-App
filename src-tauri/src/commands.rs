@@ -269,23 +269,8 @@ pub async fn list_models(state: State<'_, AppState>) -> Result<Vec<CatalogModel>
             .has_key(model.provider.slug())
             .unwrap_or(false);
     }
-    if settings.ollama_enabled {
-        let origin = settings.ollama_url.trim().trim_end_matches('/').to_string();
-        let listed = tokio::time::timeout(Duration::from_secs(4), get_text(&state, &format!("{origin}/api/tags"), "")).await;
-        if let Ok(Ok(text)) = listed {
-            let mut ollama = central_llm_core::ollama_models(ProviderId::Ollama, &text);
-            for model in &mut ollama {
-                let capabilities = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    ollama_capabilities(&state, &origin, &model.name),
-                )
-                .await;
-                if let Ok(Some(capabilities)) = capabilities {
-                    model.tags = central_llm_core::model_tags(&model.name, model.size_bytes, &capabilities, false);
-                }
-            }
-            local.extend(ollama);
-        }
+    if let Ok(ollama) = list_ollama_local(&state).await {
+        local.extend(ollama);
     }
     if let Ok(Some(key)) = KeychainStore.get_key(ProviderId::OllamaCloud.slug()) {
         if let Ok(text) = get_text(&state, "https://ollama.com/api/tags", &key).await {
@@ -376,6 +361,35 @@ pub async fn delete_ollama_model(state: State<'_, AppState>, name: String) -> Re
     })
 }
 
+async fn list_ollama_local(state: &AppState) -> Result<Vec<CatalogModel>, String> {
+    let settings = guard(&state.store)?
+        .get_settings()
+        .map_err(|error| error.to_string())?;
+    if !settings.ollama_enabled {
+        return Err("Ollama is turned off in Settings.".into());
+    }
+    let origin = settings.ollama_url.trim().trim_end_matches('/').to_string();
+    let text = tokio::time::timeout(
+        Duration::from_secs(4),
+        get_text(state, &format!("{origin}/api/tags"), ""),
+    )
+    .await
+    .map_err(|_| format!("Ollama at {origin} did not answer. Start the Ollama app, then try again."))?
+    .map_err(|error| format!("Could not read Ollama models at {origin}. {error}"))?;
+    let mut models = central_llm_core::ollama_models(ProviderId::Ollama, &text);
+    for model in &mut models {
+        let capabilities = tokio::time::timeout(
+            Duration::from_secs(2),
+            ollama_capabilities(state, &origin, &model.name),
+        )
+        .await;
+        if let Ok(Some(capabilities)) = capabilities {
+            model.tags = central_llm_core::model_tags(&model.name, model.size_bytes, &capabilities, false);
+        }
+    }
+    Ok(models)
+}
+
 async fn ollama_capabilities(state: &AppState, origin: &str, name: &str) -> Option<Vec<String>> {
     let response = state
         .client
@@ -402,6 +416,9 @@ pub async fn refresh_hosted_models(
     state: State<'_, AppState>,
     provider: String,
 ) -> Result<Vec<CatalogModel>, String> {
+    if provider == "ollama" {
+        return list_ollama_local(&state).await;
+    }
     let provider = ProviderId::from_slug(&provider)
         .filter(|provider| provider.needs_key())
         .ok_or("Choose a hosted provider.")?;
@@ -768,6 +785,19 @@ async fn run_stream(
             .unwrap_or_default();
         let models = runtime::prepared_models(&settings, &overrides);
         let known = models.iter().find(|model| model.id == request.model || model.name == request.model);
+        if let Some(model) = known {
+            if model.tags.iter().any(|tag| tag == "Incomplete file") {
+                error_before_stream(
+                    &app,
+                    &chat_id,
+                    &assistant_id,
+                    &title,
+                    limit,
+                    central_llm_core::INCOMPLETE_MODEL,
+                );
+                return;
+            }
+        }
         let refuse = match known {
             Some(model) => !model.chat_capable,
             None => !is_chat_gguf(None, &request.model),
@@ -787,7 +817,18 @@ async fn run_stream(
             return;
         }
     }
-    request.tools = collect_tools(&request.settings.tools, &settings);
+    request.tools = collect_tools(&request.settings, &settings);
+    if request.settings.code {
+        let folder = request.settings.workspace.trim();
+        let note = if folder.is_empty() {
+            "Code mode is on, but no workspace folder is chosen yet.".to_string()
+        } else {
+            format!(
+                "Code mode workspace: {folder}. Use code_list, code_read, and code_search with paths relative to that folder. code_edit proposes a diff and does not write until the user accepts it. shell runs in that folder only after the user approves the command."
+            )
+        };
+        request.messages.insert(0, OutgoingMessage::text("system", note));
+    }
     if !request.tools.is_empty() {
         request.messages.insert(
             0,

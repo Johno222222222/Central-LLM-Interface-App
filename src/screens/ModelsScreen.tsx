@@ -206,7 +206,7 @@ export function ModelsScreen() {
         <h2>Hugging Face / local GGUF</h2>
         <p className="hint">
           Downloads save in the app models folder
-          {settings ? ` (${settings.modelsDir})` : ""}, not in ComfyUI.
+          {settings ? ` (${settings.modelsDir})` : ""}.
         </p>
         {settings ? (
           <button type="button" className="secondary" onClick={() => void openPath(settings.modelsDir)}>

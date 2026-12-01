@@ -11,6 +11,7 @@ import {
   type ChatDone,
   type ChatMessage,
   type ChatSettings,
+  type CodeProposal,
   type ChatSummary,
   type ScreenId,
   type ProviderId,
@@ -134,6 +135,10 @@ export const api = {
   startBenchmark,
   cancelBenchmark,
   clearBenchmarkResults,
+  listCodeTree,
+  readCodeFile,
+  listCodeEdits,
+  resolveCodeEdit,
 };
 
 async function getSettings(): Promise<AppSettings> {
@@ -435,6 +440,26 @@ async function importWorkflowFolder(path: string): Promise<StoredWorkflow[]> {
 async function moveWorkflow(id: string, direction: number): Promise<void> {
   if (!isTauri()) return;
   await invoke("move_workflow", { id, direction });
+}
+
+async function listCodeTree(chatId: string): Promise<string> {
+  if (!isTauri()) return "src/main.ts\nREADME.md";
+  return invoke("list_code_tree", { chatId });
+}
+
+async function readCodeFile(chatId: string, path: string): Promise<string> {
+  if (!isTauri()) return "Preview file";
+  return invoke("read_code_file", { chatId, path });
+}
+
+async function listCodeEdits(chatId: string): Promise<CodeProposal[]> {
+  if (!isTauri()) return [];
+  return invoke("list_code_edits", { chatId });
+}
+
+async function resolveCodeEdit(chatId: string, editId: string, accept: boolean, hunks: number[]): Promise<string> {
+  if (!isTauri()) return accept ? "Wrote the preview file." : "Rejected the edit.";
+  return invoke("resolve_code_edit", { chatId, editId, accept, hunks });
 }
 
 async function listWeightFiles(): Promise<WeightFile[]> {

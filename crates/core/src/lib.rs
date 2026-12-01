@@ -8,6 +8,7 @@ mod benchmark;
 mod comfy;
 mod comfy_convert;
 mod comfy_models;
+mod code_edit;
 mod comfy_run;
 mod db;
 mod gguf;
@@ -45,6 +46,7 @@ pub use comfy_models::{
     huggingface_cache_dir, is_placeholder_weight, read_hf_cache, resolve_comfy_models_root,
     HfCacheRepo, HfCacheView,
 };
+pub use code_edit::{apply_hunks, unified_diff, workspace_file, DiffHunk, DiffLine};
 pub use comfy_run::{
     failure_from_history, friendly_execution_error, history_failed, history_finished, output_files,
     speech_sentences, RunFailure,
@@ -74,7 +76,7 @@ pub use studio::{
 };
 pub use tokens::{estimate_thread_tokens, estimate_tokens, format_context, title_from_message};
 pub use tools::{
-    anthropic_tools, brave_search_url, builtin_tools, enabled_builtin, encode_mcp_message,
+    anthropic_tools, brave_search_url, builtin_tools, code_tools, enabled_builtin, encode_mcp_message,
     gemini_tools, html_to_text, mcp_initialize, mcp_initialized_notification, mcp_tool_name,
     mcp_tools_call, mcp_tools_list, needs_command_approval, openai_tools, parse_mcp_tool_list,
     path_is_inside, paths_contain, public_http_url, tool_enabled, tool_guidance, McpBuffer,

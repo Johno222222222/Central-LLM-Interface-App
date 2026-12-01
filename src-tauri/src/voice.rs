@@ -3,8 +3,11 @@
 //! Both stay off the GPU. Chatterbox GGUF is listed when the file is present,
 //! and the app says it is not the bundled speaker.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use futures_util::StreamExt;
 
 use base64::Engine;
 use serde::Serialize;
@@ -44,14 +47,19 @@ pub fn list_voices(app: AppHandle, state: State<AppState>) -> Result<Vec<VoiceCh
         .get_settings()
         .map_err(|error| error.to_string())?;
     let chatter = PathBuf::from(&settings.models_dir).join("chatterbox-q8_0.gguf");
-    if chatter.is_file() {
-        voices.push(VoiceChoice {
-            id: "chatterbox-q8_0.gguf".into(),
-            label: "Chatterbox Q8".into(),
-            available: false,
-            note: "The GGUF is in the models folder. This build speaks with Piper. A Chatterbox runtime is not bundled.".into(),
-        });
-    }
+    let runtime = find_tool(&app, "audiocpp", "audiocpp_cli.exe").is_some();
+    voices.push(VoiceChoice {
+        id: "chatterbox-q8_0.gguf".into(),
+        label: "Chatterbox".into(),
+        available: runtime,
+        note: if !runtime {
+            "The Windows installer includes the Chatterbox runtime.".into()
+        } else if chatter.is_file() {
+            "Uses chatterbox-q8_0.gguf. Speaks on the GPU when about 3.5 GB is free, otherwise on the CPU. Stays out of the chat picker.".into()
+        } else {
+            "The first use downloads the Chatterbox voice that matches this runtime.".into()
+        },
+    });
     Ok(voices)
 }
 
@@ -144,7 +152,7 @@ pub async fn speak_text(
         .get_settings()
         .map_err(|error| error.to_string())?;
     if settings.tts_voice.contains("chatterbox") {
-        return Err("Chatterbox GGUF is in the models folder, and this build speaks with Piper. Choose Piper · Lessac in Settings.".into());
+        return speak_chatterbox(&app, &state, &settings.models_dir, &text).await;
     }
     let binary = find_tool(&app, "piper", "piper.exe")
         .ok_or_else(|| "Piper is not installed. The Windows installer includes it.".to_string())?;
@@ -184,6 +192,240 @@ pub async fn speak_text(
         return Err("Piper could not speak that line.".into());
     }
     Ok(wav.display().to_string())
+}
+
+const CHATTERBOX_GGUF: &str =
+    "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/Chatterbox-GGUF/chatterbox-q8_0.gguf";
+const AUDIOCPP_CUDA: &str =
+    "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.7/audio-v0.9.7-bin-windows-x64-cuda13.3.zip";
+
+async fn speak_chatterbox(app: &AppHandle, state: &AppState, models_dir: &str, text: &str) -> Result<String, String> {
+    let binary = chatterbox_binary(app, state).await?;
+    let local = PathBuf::from(models_dir).join("chatterbox-q8_0.gguf");
+    let official = official_chatterbox(app);
+    let model = if official.is_file() {
+        official.clone()
+    } else if local.is_file() {
+        local.clone()
+    } else {
+        if let Some(parent) = official.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        download_file(state, CHATTERBOX_GGUF, &official).await?;
+        official.clone()
+    };
+    let voice_ref = chatterbox_voice_ref(app, state).await?;
+    let dir = app.path().app_data_dir().map_err(|error| error.to_string())?.join("speech");
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let wav = dir.join(format!("say-{}.wav", central_llm_core::now_stamp().replace(':', "-")));
+    let backend = chatterbox_backend();
+    match run_audiocpp(&binary, &model, &voice_ref, &wav, text, &backend).await {
+        Ok(()) => Ok(wav.display().to_string()),
+        Err(error) if backend == "cuda" => {
+            let cpu = find_tool(app, "audiocpp", "audiocpp_cli.exe");
+            let cpu_error = if let Some(cpu) = cpu.as_ref() {
+                match run_audiocpp(cpu, &model, &voice_ref, &wav, text, "cpu").await {
+                    Ok(()) => return Ok(wav.display().to_string()),
+                    Err(cpu_error) => cpu_error,
+                }
+            } else {
+                error
+            };
+            if model == local && chatterbox_file_rejected(&cpu_error) {
+                download_official_chatterbox(state, &official).await.map_err(|err| {
+                    format!("{cpu_error} The file in the models folder is not the Chatterbox package this runtime speaks. Downloading the matching voice failed. {err}")
+                })?;
+                let bin = cpu.unwrap_or(binary);
+                run_audiocpp(&bin, &official, &voice_ref, &wav, text, "cpu").await?;
+                return Ok(wav.display().to_string());
+            }
+            Err(cpu_error)
+        }
+        Err(error) if model == local && chatterbox_file_rejected(&error) => {
+            download_official_chatterbox(state, &official).await.map_err(|err| {
+                format!("{error} The file in the models folder is not the Chatterbox package this runtime speaks. Downloading the matching voice failed. {err}")
+            })?;
+            run_audiocpp(&binary, &official, &voice_ref, &wav, text, &backend).await?;
+            Ok(wav.display().to_string())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn download_official_chatterbox(state: &AppState, official: &Path) -> Result<(), String> {
+    if let Some(parent) = official.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    download_file(state, CHATTERBOX_GGUF, official).await
+}
+
+fn chatterbox_file_rejected(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("namespace") || lower.contains("packed gguf") || lower.contains("failed to load") || lower.contains("not a valid")
+}
+
+async fn chatterbox_binary(app: &AppHandle, state: &AppState) -> Result<PathBuf, String> {
+    if chatterbox_backend() == "cuda" {
+        if let Ok(path) = ensure_cuda_audiocpp(app, state).await {
+            return Ok(path);
+        }
+    }
+    find_tool(app, "audiocpp", "audiocpp_cli.exe").ok_or_else(|| {
+        "Chatterbox is not installed. The Windows installer includes audiocpp_cli.".to_string()
+    })
+}
+
+fn chatterbox_backend() -> String {
+    let total = crate::runtime::detect_vram_bytes() / (1024 * 1024);
+    let used = u64::from(crate::runtime::detect_vram_used_mib().unwrap_or(0));
+    if total.saturating_sub(used) >= 3_500 {
+        "cuda".into()
+    } else {
+        "cpu".into()
+    }
+}
+
+fn official_chatterbox(app: &AppHandle) -> PathBuf {
+    app.path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("chatterbox")
+        .join("chatterbox-q8_0.gguf")
+}
+
+async fn chatterbox_voice_ref(app: &AppHandle, state: &AppState) -> Result<PathBuf, String> {
+    let path = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("chatterbox")
+        .join("voice-ref.wav");
+    if path.is_file() {
+        return Ok(path);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let piper = find_tool(app, "piper", "piper.exe").ok_or_else(|| {
+        "Chatterbox needs a short reference voice. Piper is not installed, so that sample could not be made.".to_string()
+    })?;
+    let model = ensure_piper_voice(app, state).await?;
+    let mut command = Command::new(&piper);
+    command
+        .current_dir(piper.parent().unwrap_or(Path::new(".")))
+        .args(["--model", &model.display().to_string(), "--output_file", &path.display().to_string()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = spawn_hidden(command).map_err(|error| format!("Could not start Piper for the Chatterbox voice. {error}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(b"Hello. This is the default speaking voice.");
+    }
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    if !status.success() || !path.is_file() {
+        return Err("Piper could not make the reference voice Chatterbox needs.".into());
+    }
+    Ok(path)
+}
+
+async fn run_audiocpp(binary: &Path, model: &Path, voice_ref: &Path, wav: &Path, text: &str, backend: &str) -> Result<(), String> {
+    let mut command = Command::new(binary);
+    command
+        .current_dir(binary.parent().unwrap_or(Path::new(".")))
+        .args([
+            "--task",
+            "clon",
+            "--family",
+            "chatterbox",
+            "--model",
+            &model.display().to_string(),
+            "--backend",
+            backend,
+            "--text",
+            text,
+            "--voice-ref",
+            &voice_ref.display().to_string(),
+            "--out",
+            &wav.display().to_string(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = spawn_hidden(command).map_err(|error| format!("Could not start Chatterbox. {error}"))?;
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    if output.status.success() && wav.is_file() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&output.stderr);
+    let err = err.chars().take(280).collect::<String>();
+    Err(format!("Chatterbox ({backend}) could not speak that line. {err}"))
+}
+
+async fn ensure_cuda_audiocpp(app: &AppHandle, state: &AppState) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|error| error.to_string())?.join("audiocpp-cuda");
+    let exe = dir.join("audiocpp_cli.exe");
+    if exe.is_file() {
+        return Ok(exe);
+    }
+    #[cfg(windows)]
+    {
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let zip = dir.join("cuda.zip");
+        download_file(state, AUDIOCPP_CUDA, &zip).await?;
+        let mut command = Command::new("powershell");
+        command.args([
+            "-NoProfile",
+            "-Command",
+            &format!(
+                "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
+                zip.display(),
+                dir.display()
+            ),
+        ]);
+        let mut child = spawn_hidden(command).map_err(|error| error.to_string())?;
+        let status = tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        let _ = std::fs::remove_file(&zip);
+        if !status.success() {
+            return Err("Could not unpack the Chatterbox GPU runtime.".into());
+        }
+        if let Some(found) = find_named(&dir, "audiocpp_cli.exe") {
+            return Ok(found);
+        }
+        return Err("The Chatterbox GPU runtime did not contain audiocpp_cli.exe.".into());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state);
+        Err("The Chatterbox GPU runtime is downloaded on Windows. Speech will use the CPU runtime.".into())
+    }
+}
+
+fn find_named(dir: &Path, file: &str) -> Option<PathBuf> {
+    let direct = dir.join(file);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_named(&path, file) {
+                return Some(found);
+            }
+        } else if path.file_name().and_then(|name| name.to_str()) == Some(file) {
+            return Some(path);
+        }
+    }
+    None
 }
 
 fn find_tool(app: &AppHandle, folder: &str, file: &str) -> Option<PathBuf> {
@@ -259,10 +501,14 @@ async fn download_file(state: &AppState, url: &str, dest: &Path) -> Result<(), S
             response.status()
         ));
     }
-    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    std::fs::write(dest, bytes).map_err(|error| error.to_string())?;
+    let mut file = std::fs::File::create(dest).map_err(|error| error.to_string())?;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| error.to_string())?;
+        file.write_all(&chunk).map_err(|error| error.to_string())?;
+    }
     Ok(())
 }

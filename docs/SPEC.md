@@ -104,7 +104,7 @@ Chat models come from three sources, shown in one picker: local GGUF files run b
 | Model picker grouped by family, with Unload all models | v0.1 |
 | Phone button | Later |
 | Small-Model toggle | Later |
-| Code toggle, inside chat | Later |
+| Code toggle, inside chat | v0.6 |
 | Voice toggle, inside chat | v0.5 |
 
 Features marked later may appear in the composer as disabled controls so the layout stays close to Locally Uncensored, but they must not be fake-working. v0.1 needs a real streaming reply, persisted threads, the context meter, the sampling popover, and a picker that can reach local and hosted models.
@@ -427,13 +427,16 @@ Import skips frontend-only nodes (`MarkdownNote`, `Note`, `Reroute`, and groups)
 
 ### v0.5 Voice
 
-**0.5.1 Speech in chat.** Hold Mic in the composer. Whisper (whisper.cpp, CPU) writes the transcript into the box and sends it when auto-send is on. Speak replies uses Piper on the CPU, sentence by sentence, with a Stop button. Settings picks the microphone, the Whisper model, and the Piper voice. Chatterbox Q8 stays listed when `chatterbox-q8_0.gguf` is in the models folder and is not sent to llama-server. Speech stays off the GPU so it does not sit beside llama-server and ComfyUI. Done when a held mic fills the box and a spoken reply can be stopped.
+**0.5.1 Speech in chat.** Hold Mic in the composer. Releasing the button, or 20 seconds, stops the recording. Whisper (whisper.cpp, CPU) writes the transcript into the box and sends it when auto-send is on. A mic or Whisper failure is shown in the chat. Speak replies uses the voice chosen in the chat menu and in Settings: Piper on the CPU, or Chatterbox. Chatterbox speaks with `chatterbox-q8_0.gguf` through audio.cpp, on the GPU when about 3.5 GB is free and on the CPU otherwise. It stays out of the chat picker. An incomplete GGUF is disabled in that picker and shows the Incomplete file badge. Done when a held mic fills the box, the chosen voice can be stopped, and Chatterbox is the active engine when it is selected.
 
 **Create runs.** A finished ComfyUI job is detected from history and from websocket `executed` events, including temp previews and nested node ids such as `167:49`. A run that stays on one node with no file for 8 minutes stops with that node id. An execution error is one line in the form (node, exception, and an Out of VRAM hint). The traceback stays in `create-debug.log`. Before a run, the app asks ComfyUI to free GPU memory and unloads a loaded llama-server model. If ComfyUI closes mid-run, the form says it crashed or restarted. Done when Video-SAM3 can finish or time out with a named node, and an out-of-memory run does not paste a tensor dump into the form.
 
+### v0.6 Code mode
+
+**0.6.1 Workspace in chat.** The Code toggle opens a panel in Chat: a workspace folder, a file tree, and a Monaco editor. The model can list, read, and search that folder, and propose a full-file edit. The edit stays a diff until the user accepts or rejects it, per hunk or for the whole file. A terminal command still waits for Approve, then runs with no console window and is stopped if the app exits. Local GGUF, Ollama, and enabled cloud models use the same tool loop. Done when Johno can pick a folder, see a proposed diff, and accept or reject it.
+
 ### Later
 
-- Code as an in-chat toggle, with file-aware coding help.
 - Agent tools: Web, Files, Shell, Screenshot, and the rest of the Locally Uncensored tools row, with clear permission prompts.
 - Docs side panel for PDF, DOCX, and TXT.
 - Plugins: Persona, group chat, Caveman, Neurons, and reverse engineering.

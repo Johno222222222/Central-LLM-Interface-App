@@ -6,11 +6,11 @@ import { SplatView } from "../components/SplatView";
 import { askConfirm, deleteAfterYes } from "../lib/confirm";
 import type { ComfyStatus, CreateKind, CreateOutput, CreateRun, LibraryItem, StoredWorkflow, WorkflowInput } from "../types";
 
-const HEADERS: { id: CreateKind; label: string; later: string }[] = [
-  { id: "image", label: "Image", later: "Generate, Edit, Cutout, Enhance, and Character come after import is solid." },
-  { id: "video", label: "Video", later: "Text, image, and multiview video, plus Animate and Extend, come later." },
-  { id: "music", label: "Music", later: "A built-in music recipe comes later." },
-  { id: "3d", label: "3D", later: "Text, image, and multiview 3D recipes come later. Imported mesh workflows are here." },
+const HEADERS: { id: CreateKind; label: string }[] = [
+  { id: "image", label: "Image" },
+  { id: "video", label: "Video" },
+  { id: "music", label: "Music" },
+  { id: "3d", label: "3D" },
 ];
 
 export function CreateScreen() {
@@ -30,6 +30,8 @@ export function CreateScreen() {
   const [libraryKind, setLibraryKind] = useState<"image" | "video" | "audio" | "3d">("image");
   const [library, setLibrary] = useState<LibraryItem[]>([]);
   const [viewport, setViewport] = useState<CreateOutput | null>(null);
+  const [inputDir, setInputDir] = useState("");
+  const [compare, setCompare] = useState(false);
   const selected = workflows.find((item) => item.id === selectedId) ?? null;
   const header = HEADERS.find((item) => item.id === kind) ?? HEADERS[0];
   const visible = workflows.filter((item) => item.kind === kind);
@@ -47,12 +49,19 @@ export function CreateScreen() {
   }, []);
 
   async function refresh() {
-    const [nextStatus, nextWorkflows] = await Promise.all([api.comfyStatus(), api.listWorkflows()]);
+    const [nextStatus, nextWorkflows, settings] = await Promise.all([
+      api.comfyStatus(),
+      api.listWorkflows(),
+      api.getSettings(),
+    ]);
     setStatus(nextStatus);
     setWorkflows(nextWorkflows);
+    const root = settings.comfyPath.replace(/[\\/]+$/, "");
+    setInputDir(root ? `${root}\\input` : "");
   }
 
   function choose(workflow: StoredWorkflow) {
+    setCompare(false);
     setSelectedId(workflow.id);
     setTags(workflow.tags.join(", "));
     const next: Record<string, string> = {};
@@ -182,56 +191,76 @@ export function CreateScreen() {
     }
   }
 
+  const source = sourceMedia(selected, values, inputDir);
+
   return (
     <main className="page create-page">
-      <p className="eyebrow">Create</p>
-      <h1>Create</h1>
-      <p className={status?.connected ? "status-ok" : "muted"}>{status?.detail ?? "Checking ComfyUI…"}</p>
-      <div className="choice-row">
-        {HEADERS.map((item) => (
-          <button key={item.id} type="button" className={kind === item.id ? "choice on" : "choice"} onClick={() => setKind(item.id)}>
-            {item.label}
-          </button>
-        ))}
+      <div className="create-top">
+        <div className="create-top-copy">
+          <div className="create-heading">
+            <h1>Create</h1>
+            <p className={status?.connected ? "status-ok" : "muted"}>{status?.detail ?? "Checking ComfyUI…"}</p>
+          </div>
+          <div className="choice-row">
+            {HEADERS.map((item) => (
+              <button key={item.id} type="button" className={kind === item.id ? "choice on" : "choice"} onClick={() => setKind(item.id)}>
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <SourcePreview
+          source={source}
+          compare={compare}
+          onCompare={() => source?.path && setCompare((value) => !value)}
+        />
       </div>
-      <p className="hint">{header.later}</p>
       <section className="viewport" aria-label="Latest output">
         <p className="hint">{busy ? progress : viewport ? viewport.filename : "No output yet"}</p>
-        {viewport ? (
-          <OutputView kind={viewport.kind} path={viewport.path} filename={viewport.filename} />
-        ) : (
-          <p className="muted">The latest image, video, audio, or 3D file for this workflow shows up here.</p>
-        )}
+        <div className={compare && source?.path ? "viewport-compare" : undefined}>
+          {compare && source?.path ? (
+            <figure>
+              <MediaThumb path={source.path} kind={source.kind} />
+              <figcaption>Source · {source.name}</figcaption>
+            </figure>
+          ) : null}
+          {viewport ? (
+            <OutputView kind={viewport.kind} path={viewport.path} filename={viewport.filename} />
+          ) : (
+            <p className="muted">The latest image, video, audio, or 3D file for this workflow shows up here.</p>
+          )}
+        </div>
       </section>
       <div className="create-layout">
         <section className="card">
           <h2>Workflows</h2>
-          <div className="button-row">
+          <div className="button-row import-row">
             <button type="button" className="secondary" onClick={() => void importFile()}>
               Import workflow
             </button>
             <button type="button" className="secondary" onClick={() => void importFolder()}>
               Import folder
             </button>
+            <button type="button" className="secondary" onClick={() => void importComfyFolder()}>
+              Import ComfyUI workflows
+            </button>
           </div>
-          <button type="button" className="secondary" onClick={() => void importComfyFolder()}>
-            Import ComfyUI workflows
-          </button>
           {visible.length === 0 ? <p className="muted">No {header.label.toLowerCase()} workflows yet.</p> : null}
           <div className="workflow-list">
             {visible.map((workflow, index) => (
-              <div key={workflow.id} className="workflow-row">
+              <div key={workflow.id} className="workflow-item">
                 <button
                   type="button"
                   className={workflow.id === selectedId ? "chat-open on" : "chat-open"}
                   onClick={() => choose(workflow)}
                 >
                   <strong>{workflow.name}</strong>
-                  <span>{workflow.kind}</span>
                 </button>
-                <button type="button" className="secondary" disabled={index === 0} onClick={() => void shift(workflow.id, -1)} aria-label="Move up">↑</button>
-                <button type="button" className="secondary" disabled={index === visible.length - 1} onClick={() => void shift(workflow.id, 1)} aria-label="Move down">↓</button>
-                <button type="button" className="secondary" onClick={() => void remove(workflow.id)}>Remove</button>
+                <div className="workflow-actions">
+                  <button type="button" className="secondary micro-btn" disabled={index === 0} onClick={() => void shift(workflow.id, -1)} aria-label="Move up">↑</button>
+                  <button type="button" className="secondary micro-btn" disabled={index === visible.length - 1} onClick={() => void shift(workflow.id, 1)} aria-label="Move down">↓</button>
+                  <button type="button" className="secondary micro-btn" onClick={() => void remove(workflow.id)}>Remove</button>
+                </div>
               </div>
             ))}
           </div>
@@ -414,6 +443,66 @@ function InputField({ input, value, onChange }: { input: WorkflowInput; value: s
   );
 }
 
+function sourceMedia(
+  workflow: StoredWorkflow | null,
+  form: Record<string, string>,
+  inputDir: string,
+): { path: string; kind: "image" | "video"; name: string } | null {
+  if (!workflow) return null;
+  const media = workflow.inputs.filter((input) => input.kind === "image" || input.kind === "video");
+  if (media.length === 0) return null;
+  const filled = media.find((input) => form[fieldKey(input)]?.trim()) ?? media[0];
+  const raw = (form[fieldKey(filled)] ?? "").trim();
+  return {
+    path: resolveMediaPath(raw, inputDir),
+    kind: filled.kind === "video" ? "video" : "image",
+    name: raw ? fileName(raw) : filled.label,
+  };
+}
+
+function resolveMediaPath(raw: string, inputDir: string): string {
+  if (!raw) return "";
+  if (/^[a-zA-Z]:[\\/]/.test(raw) || raw.startsWith("/") || raw.startsWith("\\\\")) return raw;
+  if (!inputDir) return "";
+  return `${inputDir}\\${raw.replace(/^.*[\\/]/, "")}`;
+}
+
+function fileName(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+function SourcePreview({
+  source,
+  compare,
+  onCompare,
+}: {
+  source: { path: string; kind: "image" | "video"; name: string } | null;
+  compare: boolean;
+  onCompare: () => void;
+}) {
+  const ready = Boolean(source?.path);
+  return (
+    <button
+      type="button"
+      className={ready ? "source-preview" : "source-preview empty"}
+      onClick={onCompare}
+      disabled={!ready}
+      aria-pressed={compare}
+      title={ready ? "Show this source beside the output" : undefined}
+    >
+      <span>Source</span>
+      {ready && source ? <MediaThumb path={source.path} kind={source.kind} /> : <em>{source ? "Choose a file" : "No source file"}</em>}
+    </button>
+  );
+}
+
+function MediaThumb({ path, kind }: { path: string; kind: "image" | "video" }) {
+  const url = isTauri() ? convertFileSrc(path) : path;
+  if (kind === "video") return <video src={url} muted />;
+  return <img src={url} alt="" />;
+}
+
 function OutputView({ kind, path, filename }: { kind: string; path: string; filename: string }) {
   const url = isTauri() ? convertFileSrc(path) : path;
   const lower = filename.toLowerCase();
@@ -475,10 +564,10 @@ function LibraryPanel({
               <strong>{item.filename}</strong>
             </button>
             <div className="choice-row">
-              <button type="button" className="secondary" onClick={() => void api.revealInFolder(item.path)}>
+              <button type="button" className="secondary micro-btn" onClick={() => void api.revealInFolder(item.path)}>
                 Reveal
               </button>
-              <button type="button" className="secondary" onClick={() => void remove(item)}>
+              <button type="button" className="secondary micro-btn" onClick={() => void remove(item)}>
                 Delete
               </button>
             </div>
