@@ -383,6 +383,26 @@ mod tests {
         assert!(!source[0].dir);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn fifty_thousand_build_files_stay_out_of_the_root_listing() {
+        let dir = std::env::temp_dir().join(format!("cllm-ue-50k-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Intermediate")).unwrap();
+        fs::create_dir_all(dir.join("Source")).unwrap();
+        fs::write(dir.join("Source").join("Game.cpp"), "int main(){return 0;}\n").unwrap();
+        for index in 0..50_000 {
+            fs::write(dir.join("Intermediate").join(format!("part-{index}.obj")), b"x").unwrap();
+        }
+        let started = std::time::Instant::now();
+        let root = list_dir(&dir, "").unwrap();
+        let elapsed = started.elapsed();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(elapsed.as_secs() < 5, "listing the root took {elapsed:?}");
+        assert!(root.iter().any(|entry| entry.name == "Source"));
+        assert!(!root.iter().any(|entry| entry.name.eq_ignore_ascii_case("Intermediate")));
+        assert!(root.len() < 10);
+    }
 }
 
 fn is_text_name(name: &str) -> bool {

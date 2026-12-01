@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
+import { PillSelect } from "./PillSelect";
 import { chatPickerModels, groupModels, providerLabel } from "../lib/chatText";
 import type { CatalogModel, ProviderId } from "../types";
 
@@ -132,19 +133,14 @@ export function ModelPicker({
             {groups.length === 0 ? <p className="hint">No models match that search.</p> : null}
           </div>
           <div className="custom-model">
-            <select
-              aria-label="Provider for a custom model id"
+            <PillSelect
+              label="Provider for a custom model id"
               value={customProvider}
-              onChange={(event) => setCustomProvider(event.target.value as ProviderId)}
-            >
-              {(["local", "openai", "anthropic", "gemini", "deepseek", "openrouter"] as ProviderId[]).map(
-                (provider) => (
-                  <option key={provider} value={provider}>
-                    {providerLabel(provider)}
-                  </option>
-                ),
+              options={(["local", "openai", "anthropic", "gemini", "deepseek", "openrouter"] as ProviderId[]).map(
+                (provider) => ({ id: provider, label: providerLabel(provider) }),
               )}
-            </select>
+              onChange={(id) => setCustomProvider(id as ProviderId)}
+            />
             <input
               aria-label="Custom model id"
               value={customId}

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, isTauri, onSettingsChanged } from "../api";
+import { PillSelect } from "../components/PillSelect";
 import { applyTheme } from "../theme";
 import { PROVIDERS, type AppSettings, type Appearance, type CatalogModel, type ComfyStatus, type ProviderId, type ProviderStatus, type RuntimeStatus } from "../types";
 import { contextSteps } from "../components/MessageView";
@@ -162,40 +163,45 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
           </label>
           <label className="field">
             Speech-to-text model
-            <select value={settings.sttModel} onChange={(event) => void persist({ ...settings, sttModel: event.target.value })}>
-              {["tiny.en", "base.en", "small.en"].map((model) => (
-                <option key={model} value={model}>
-                  {model} (CPU, downloaded on first use)
-                </option>
-              ))}
-            </select>
+            <PillSelect
+              label="Speech-to-text model"
+              value={settings.sttModel}
+              options={["tiny.en", "base.en", "small.en"].map((model) => ({
+                id: model,
+                label: `${model} (CPU, downloaded on first use)`,
+              }))}
+              onChange={(id) => void persist({ ...settings, sttModel: id })}
+            />
           </label>
           <label className="field">
             Spoken voice
-            <select value={settings.ttsVoice} onChange={(event) => void persist({ ...settings, ttsVoice: event.target.value })}>
-              {(voices.length > 0 ? voices : [{ id: settings.ttsVoice, label: settings.ttsVoice, available: true, note: "" }]).map(
-                (voice) => (
-                  <option key={voice.id} value={voice.id}>
-                    {voice.label}
-                    {voice.available ? "" : " — not bundled"}
-                  </option>
-                ),
+            <PillSelect
+              label="Spoken voice"
+              value={settings.ttsVoice}
+              options={(voices.length > 0 ? voices : [{ id: settings.ttsVoice, label: settings.ttsVoice, available: true, note: "" }]).map(
+                (voice) => ({
+                  id: voice.id,
+                  label: voice.available ? voice.label : `${voice.label} — not bundled`,
+                  disabled: !voice.available,
+                }),
               )}
-            </select>
+              onChange={(id) => void persist({ ...settings, ttsVoice: id })}
+            />
           </label>
           {voices.find((voice) => voice.id === settings.ttsVoice)?.note ? (
             <p className="hint">{voices.find((voice) => voice.id === settings.ttsVoice)?.note}</p>
           ) : null}
           <label className="field">
             Microphone
-            <select value={settings.micDevice} onChange={(event) => void persist({ ...settings, micDevice: event.target.value })}>
-              <option value="">System default</option>
-              {mics.map((mic) => (
-                <option key={mic.deviceId} value={mic.deviceId}>
-                  {mic.label}
-                </option>
-              ))}
-            </select>
+            <PillSelect
+              label="Microphone"
+              value={settings.micDevice}
+              options={[
+                { id: "", label: "System default" },
+                ...mics.map((mic) => ({ id: mic.deviceId, label: mic.label })),
+              ]}
+              onChange={(id) => void persist({ ...settings, micDevice: id })}
+            />
           </label>
         </section>
 

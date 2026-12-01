@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { api, isTauri, onCreateProgress } from "../api";
 import { MeshView } from "../components/MeshView";
+import { PillSelect } from "../components/PillSelect";
 import { SplatView } from "../components/SplatView";
 import { askConfirm, deleteAfterYes } from "../lib/confirm";
 import type { ComfyStatus, CreateKind, CreateOutput, CreateRun, LibraryItem, StoredWorkflow, WorkflowInput } from "../types";
@@ -286,8 +287,12 @@ export function CreateScreen() {
                 onOpen={() => choose(workflow)}
                 actions={
                   <>
-                    <button type="button" className="secondary row-btn" disabled={index === 0} onClick={() => void shift(workflow.id, -1)} aria-label="Move up">↑</button>
-                    <button type="button" className="secondary row-btn" disabled={index === visible.length - 1} onClick={() => void shift(workflow.id, 1)} aria-label="Move down">↓</button>
+                    <button type="button" className="secondary row-btn arrow" disabled={index === 0} onClick={() => void shift(workflow.id, -1)} aria-label="Move up">
+                      <ArrowIcon up />
+                    </button>
+                    <button type="button" className="secondary row-btn arrow" disabled={index === visible.length - 1} onClick={() => void shift(workflow.id, 1)} aria-label="Move down">
+                      <ArrowIcon />
+                    </button>
                     <button type="button" className="secondary row-btn" onClick={() => void remove(workflow.id)}>Remove</button>
                   </>
                 }
@@ -444,11 +449,12 @@ function InputField({ input, value, onChange }: { input: WorkflowInput; value: s
     return (
       <label className="field">
         {input.label}
-        <select value={value} onChange={(event) => onChange(event.target.value)}>
-          {input.options.map((option) => (
-            <option key={option} value={option}>{option}</option>
-          ))}
-        </select>
+        <PillSelect
+          label={input.label}
+          value={value}
+          options={input.options.map((option) => ({ id: option, label: option }))}
+          onChange={onChange}
+        />
       </label>
     );
   }
@@ -525,6 +531,14 @@ function SourcePreview({
       <span>Source</span>
       {ready && source ? <SafeMedia path={source.path} kind={source.kind} busy={false} alt={source.name} /> : <em>{source ? "Choose a file" : "No source file"}</em>}
     </button>
+  );
+}
+
+function ArrowIcon({ up = false }: { up?: boolean }) {
+  return (
+    <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
+      <path d={up ? "M7 3.2 11.2 9.2H2.8Z" : "M7 10.8 2.8 4.8h8.4Z"} fill="currentColor" />
+    </svg>
   );
 }
 
@@ -644,15 +658,17 @@ function LibraryPanel({
   return (
     <section className="card library">
       <h2>Library</h2>
-      <label className="field">
-        Show
-        <select value={kind} onChange={(event) => onKind(event.target.value as "image" | "video" | "audio" | "3d")}>
-          <option value="image">Image</option>
-          <option value="video">Video</option>
-          <option value="audio">Audio</option>
-          <option value="3d">3D</option>
-        </select>
-      </label>
+      <PillSelect
+        label="Show"
+        value={kind}
+        options={[
+          { id: "image", label: "Image" },
+          { id: "video", label: "Video" },
+          { id: "audio", label: "Audio" },
+          { id: "3d", label: "3D" },
+        ]}
+        onChange={(id) => onKind(id as "image" | "video" | "audio" | "3d")}
+      />
       {items.length === 0 ? <p className="muted">Nothing in this library yet.</p> : null}
       <div className="library-list">
         {items.map((item) => (

@@ -607,6 +607,7 @@ export function ChatScreen() {
             </button>
             <PillSelect
               label="Spoken voice"
+              placement="up"
               value={appSettings?.ttsVoice || "en_US-lessac-medium"}
               disabled={!appSettings}
               options={(voices.length > 0

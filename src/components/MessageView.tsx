@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api } from "../api";
+import { PillSelect } from "./PillSelect";
 import { formatElapsed, providerLabel } from "../lib/chatText";
 import type { CatalogModel, ChatMessage } from "../types";
 
@@ -95,14 +96,15 @@ export function MessageView({
                 <div className="overflow-menu">
                   <label className="menu-field">
                     Retry with another model
-                    <select value={retryModel} onChange={(event) => setRetryModel(event.target.value)}>
-                      <option value="">Pick a model</option>
-                      {choices.map((model) => (
-                        <option key={`${model.provider}:${model.id}`} value={model.id}>
-                          {model.name}
-                        </option>
-                      ))}
-                    </select>
+                    <PillSelect
+                      label="Retry with another model"
+                      value={retryModel}
+                      options={[
+                        { id: "", label: "Pick a model" },
+                        ...choices.map((model) => ({ id: model.id, label: model.name })),
+                      ]}
+                      onChange={setRetryModel}
+                    />
                   </label>
                   <button
                     type="button"

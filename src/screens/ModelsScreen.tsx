@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { api, isTauri } from "../api";
+import { PillSelect } from "../components/PillSelect";
 import type { AppSettings, BenchBoard, CatalogModel, HfCacheView, HfFile, HfRepo, WeightFile } from "../types";
 
 const CATEGORIES = ["Agent/tools", "Sees images", "Coding", "Reasoning", "Small and fast"];
@@ -240,20 +241,12 @@ export function ModelsScreen() {
             {local
               .filter((model) => !model.tags?.includes("Paired projector"))
               .map((model) => (
-              <li key={model.id}>
-                <strong className="model-name">
-                  {model.name}
-                  {board.winners.some((winner) => winner.provider === model.provider && winner.modelId === model.id) ? " · Recommended" : ""}
-                </strong>
-                <div className="model-meta">
-                  <TagList tags={model.tags} />
-                  <span className="tag-bubble">{formatBytes(model.sizeBytes ?? 0)}</span>
-                  {fitLabel(model.sizeBytes ?? 0) ? <span className="tag-bubble">{fitLabel(model.sizeBytes ?? 0)}</span> : <span className="tag-bubble">Runs on your PC</span>}
-                  {model.mmprojPath ? <span className="tag-bubble">Vision add-on</span> : null}
-                  <button type="button" className="secondary row-btn" onClick={() => setPendingDelete(model)}>
-                    Delete
-                  </button>
-                </div>
+              <CatalogRow
+                key={model.id}
+                model={model}
+                recommended={board.winners.some((winner) => winner.provider === model.provider && winner.modelId === model.id)}
+                onDelete={() => setPendingDelete(model)}
+              >
                 {model.tags?.includes("Incomplete file") ? (
                   <button
                     type="button"
@@ -270,7 +263,7 @@ export function ModelsScreen() {
                     onDelete={() => void removeLocal(pendingDelete)}
                   />
                 ) : null}
-              </li>
+              </CatalogRow>
             ))}
           </ul>
         )}
@@ -289,19 +282,12 @@ export function ModelsScreen() {
         ) : (
           <ul className="model-list">
             {ollama.map((model) => (
-              <li key={model.id}>
-                <strong>
-                  {model.name}
-                  {board.winners.some((winner) => winner.provider === model.provider && winner.modelId === model.id) ? (
-                    <span className="chip">Recommended</span>
-                  ) : null}
-                </strong>
-                <TagList tags={model.tags} />
-                <span>{model.family}</span>
-                <span>{formatBytes(model.sizeBytes ?? 0)}</span>
-                <button type="button" className="secondary" onClick={() => setPendingDelete(model)}>
-                  Delete
-                </button>
+              <CatalogRow
+                key={model.id}
+                model={model}
+                recommended={board.winners.some((winner) => winner.provider === model.provider && winner.modelId === model.id)}
+                onDelete={() => setPendingDelete(model)}
+              >
                 {pendingDelete?.id === model.id && pendingDelete.provider === model.provider ? (
                   <DeleteConfirm
                     model={pendingDelete}
@@ -309,7 +295,7 @@ export function ModelsScreen() {
                     onDelete={() => void removeOllama(pendingDelete)}
                   />
                 ) : null}
-              </li>
+              </CatalogRow>
             ))}
           </ul>
         )}
@@ -336,8 +322,11 @@ export function ModelsScreen() {
               <ul className="model-list">
                 {category.files.map((file) => (
                   <li key={file.path}>
-                    <strong>{file.name}</strong>
-                    <span>{formatBytes(file.sizeBytes)}</span>
+                    <strong className="model-name">{file.name}</strong>
+                    <div className="model-meta">
+                      <span className="tag-bubble">{category.kind}</span>
+                      <span className="tag-bubble">{formatBytes(file.sizeBytes)}</span>
+                    </div>
                   </li>
                 ))}
               </ul>
@@ -372,16 +361,12 @@ export function ModelsScreen() {
             </button>
           ))}
         </div>
-        <label className="field">
-          Size
-          <select value={bucket} onChange={(event) => setBucket(event.target.value)}>
-            {BUCKETS.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-        </label>
+        <PillSelect
+          label="Size"
+          value={bucket}
+          options={BUCKETS.map((item) => ({ id: item.id, label: item.label }))}
+          onChange={setBucket}
+        />
         <ul className="model-list">
           {visible.map((repo) => (
             <li key={repo.id} className="hf-result">
@@ -400,16 +385,15 @@ export function ModelsScreen() {
         {selected ? (
           <div className="download-box">
             <h3>{selected.id}</h3>
-            <label className="field">
-              Quant
-              <select value={file} onChange={(event) => setFile(event.target.value)}>
-                {selected.files.filter((item) => !item.vision).map((item) => (
-                  <option key={item.name} value={item.name}>
-                    {quantOf(item.name) || item.quant} · {item.name} · {formatBytes(item.sizeBytes)}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <PillSelect
+              label="Quant"
+              value={file}
+              options={selected.files.filter((item) => !item.vision).map((item) => ({
+                id: item.name,
+                label: `${quantOf(item.name) || item.quant} · ${item.name} · ${formatBytes(item.sizeBytes)}`,
+              }))}
+              onChange={setFile}
+            />
             {chosenFile ? <p className={fitLabel(chosenFile.sizeBytes) === "Too big for 12 GB" ? "hint" : "status-ok"}>{fitLabel(chosenFile.sizeBytes) || "Size unknown"} for 12 GB.</p> : null}
             {visionFile ? (
               <label className="check">
@@ -444,6 +428,39 @@ function summarizeWeights(files: WeightFile[]) {
     groups.set(file.kind, current);
   }
   return [...groups.values()].sort((a, b) => a.kind.localeCompare(b.kind));
+}
+
+function CatalogRow({
+  model,
+  recommended,
+  onDelete,
+  children,
+}: {
+  model: CatalogModel;
+  recommended: boolean;
+  onDelete: () => void;
+  children?: ReactNode;
+}) {
+  const fit = model.provider === "local" ? fitLabel(model.sizeBytes ?? 0) : "";
+  return (
+    <li>
+      <strong className="model-name">
+        {model.name}
+        {recommended ? " · Recommended" : ""}
+      </strong>
+      <div className="model-meta">
+        <TagList tags={model.tags} />
+        {model.provider === "ollama" && model.family ? <span className="tag-bubble">{model.family}</span> : null}
+        <span className="tag-bubble">{formatBytes(model.sizeBytes ?? 0)}</span>
+        {model.provider === "local" ? <span className="tag-bubble">{fit || "Runs on your PC"}</span> : null}
+        {model.mmprojPath ? <span className="tag-bubble">Vision add-on</span> : null}
+        <button type="button" className="secondary row-btn" onClick={onDelete}>
+          Delete
+        </button>
+      </div>
+      {children}
+    </li>
+  );
 }
 
 function TagList({ tags }: { tags?: string[] }) {

@@ -5,12 +5,14 @@ export function PillSelect({
   value,
   options,
   disabled,
+  placement = "down",
   onChange,
 }: {
   label: string;
   value: string;
   options: { id: string; label: string; disabled?: boolean }[];
   disabled?: boolean;
+  placement?: "up" | "down";
   onChange: (id: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -37,7 +39,7 @@ export function PillSelect({
         {current?.label || label}
       </button>
       {open ? (
-        <ul className="pill-menu" role="listbox" aria-label={label}>
+        <ul className={placement === "up" ? "pill-menu up" : "pill-menu"} role="listbox" aria-label={label}>
           {options.map((option) => (
             <li key={option.id}>
               <button
