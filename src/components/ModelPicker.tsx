@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { chatPickerModels, groupModels, providerLabel } from "../lib/chatText";
 import type { CatalogModel, ProviderId } from "../types";
@@ -21,7 +21,14 @@ export function ModelPicker({
   const [customProvider, setCustomProvider] = useState<ProviderId>("openai");
   const [customId, setCustomId] = useState("");
   const [note, setNote] = useState<string | null>(null);
+  const [recommended, setRecommended] = useState<Set<string>>(new Set());
   const selected = models.find((model) => model.id === selectedId);
+  useEffect(() => {
+    if (!open) return;
+    void api.benchmarkBoard().then((board) => {
+      setRecommended(new Set(board.winners.map((winner) => `${winner.provider}:${winner.modelId}`)));
+    }).catch(() => setRecommended(new Set()));
+  }, [open]);
   const groups = useMemo(() => {
     const needle = query.trim().toLowerCase();
     const visible = chatPickerModels(models);
@@ -98,7 +105,10 @@ export function ModelPicker({
                             setOpen(false);
                           }}
                         >
-                          <strong>{model.name}</strong>
+                          <strong>
+                            {model.name}
+                            {recommended.has(`${model.provider}:${model.id}`) ? <span className="chip">Recommended</span> : null}
+                          </strong>
                           <small>
                             {model.loaded ? "Loaded" : model.keySaved || model.provider === "local" ? "" : "Add a key in Settings"}
                           </small>

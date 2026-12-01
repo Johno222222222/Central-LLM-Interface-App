@@ -25,6 +25,9 @@ import {
   type ToolStep,
   type HfRepo,
   type WeightFile,
+  type BenchBoard,
+  type BenchResult,
+  type BenchStatus,
 } from "./types";
 
 export function isTauri(): boolean {
@@ -122,6 +125,12 @@ export const api = {
   deleteOllamaModel,
   deleteLocalModel,
   listHfCache,
+  listBenchmarkResults,
+  benchmarkBoard,
+  benchmarkStatus,
+  startBenchmark,
+  cancelBenchmark,
+  clearBenchmarkResults,
 };
 
 async function getSettings(): Promise<AppSettings> {
@@ -460,6 +469,73 @@ async function deleteLocalModel(name: string): Promise<number> {
   return invoke("delete_local_model", { name });
 }
 
+async function listBenchmarkResults(): Promise<BenchResult[]> {
+  if (!isTauri()) return structuredClone(preview.benchmarks);
+  return invoke("list_benchmark_results");
+}
+
+async function benchmarkBoard(): Promise<BenchBoard> {
+  if (!isTauri()) {
+    const qwen = preview.benchmarks.find((row) => row.task === "coding" && row.status === "done");
+    return {
+      winners: qwen
+        ? [{ task: "coding", provider: qwen.provider, modelId: qwen.modelId, modelName: qwen.modelName, genTps: qwen.genTps }]
+        : [],
+      summaries: qwen ? [`Fastest for coding: ${qwen.modelName} (${Math.round(qwen.genTps)} tok/s).`] : [],
+    };
+  }
+  return invoke("list_benchmark_winners");
+}
+
+async function benchmarkStatus(): Promise<BenchStatus> {
+  if (!isTauri()) return { running: false, label: "" };
+  return invoke("benchmark_status");
+}
+
+async function startBenchmark(
+  models: { provider: string; modelId: string; seesImages: boolean }[],
+  includeCloud: boolean,
+): Promise<string> {
+  if (!isTauri()) {
+    const first = models[0];
+    if (!first) throw new Error("Pick at least one model.");
+    preview.benchmarks.unshift({
+      id: `preview-${preview.benchmarks.length + 1}`,
+      createdAt: new Date().toISOString(),
+      batchId: "preview",
+      provider: first.provider,
+      modelId: first.modelId,
+      modelName: first.modelId,
+      task: "coding",
+      status: "done",
+      loadMs: 800,
+      ttftMs: 420,
+      promptTokens: 18,
+      completionTokens: 24,
+      promptTps: 90,
+      genTps: 42,
+      vramMib: 7200,
+      toolOk: null,
+      error: "",
+    });
+    return "preview";
+  }
+  return invoke("start_benchmark", { models, includeCloud });
+}
+
+async function cancelBenchmark(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("cancel_benchmark");
+}
+
+async function clearBenchmarkResults(): Promise<void> {
+  if (!isTauri()) {
+    preview.benchmarks = [];
+    return;
+  }
+  await invoke("clear_benchmark_results");
+}
+
 async function listHfCache(): Promise<import("./types").HfCacheView> {
   if (!isTauri()) {
     return { path: "C:\\Users\\borna\\.cache\\huggingface\\hub", bytes: 0, repos: [] };
@@ -494,6 +570,12 @@ async function downloadModel(repo: string, file: string): Promise<string> {
     return `${preview.settings.modelsDir}\\${name}`;
   }
   return invoke("download_model", { repo, file });
+}
+
+export async function onBenchProgress(handler: (event: { status: string; modelName: string; task: string }) => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const unlisten = await listen<{ status: string; modelName: string; task: string }>("bench-progress", (event) => handler(event.payload));
+  return unlisten;
 }
 
 export async function onCreateProgress(handler: (event: CreateProgress) => void): Promise<() => void> {
@@ -842,6 +924,7 @@ const preview = {
   ] as ProviderStatus[],
   keys: new Map<ProviderId, string>(),
   webSearch: false,
+  benchmarks: [] as BenchResult[],
   models: [
     {
       id: "Qwen2.5-7B-Instruct-Q4_K_M.gguf",

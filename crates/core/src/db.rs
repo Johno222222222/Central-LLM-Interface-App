@@ -6,7 +6,7 @@ use uuid::Uuid;
 use std::collections::HashMap;
 
 use crate::{
-    AppSettings, Attachment, Chat, ChatMessage, ChatSettings, ChatSummary, CoreError, CreateOutput,
+    AppSettings, Attachment, BenchResult, Chat, ChatMessage, ChatSettings, ChatSummary, CoreError, CreateOutput,
     CreateRun, FeedbackEntry, ProviderId, StoredWorkflow,
 };
 
@@ -175,6 +175,25 @@ impl Store {
                 error TEXT NOT NULL,
                 outputs_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS benchmark_results (
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                batch_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                task TEXT NOT NULL,
+                status TEXT NOT NULL,
+                load_ms INTEGER NOT NULL,
+                ttft_ms INTEGER NOT NULL,
+                prompt_tokens INTEGER NOT NULL,
+                completion_tokens INTEGER NOT NULL,
+                prompt_tps REAL NOT NULL,
+                gen_tps REAL NOT NULL,
+                vram_mib INTEGER NOT NULL,
+                tool_ok INTEGER,
+                error TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS feedback (
                 id TEXT PRIMARY KEY,
@@ -721,6 +740,71 @@ impl Store {
         Ok(())
     }
 
+    pub fn insert_benchmark(&self, row: &BenchResult) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO benchmark_results (
+                id, created_at, batch_id, provider, model_id, model_name, task, status,
+                load_ms, ttft_ms, prompt_tokens, completion_tokens, prompt_tps, gen_tps, vram_mib, tool_ok, error
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                row.id,
+                row.created_at,
+                row.batch_id,
+                row.provider,
+                row.model_id,
+                row.model_name,
+                row.task,
+                row.status,
+                row.load_ms,
+                row.ttft_ms,
+                row.prompt_tokens,
+                row.completion_tokens,
+                row.prompt_tps,
+                row.gen_tps,
+                row.vram_mib,
+                row.tool_ok.map(|value| if value { 1 } else { 0 }),
+                row.error,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_benchmarks(&self) -> Result<Vec<BenchResult>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, created_at, batch_id, provider, model_id, model_name, task, status,
+                    load_ms, ttft_ms, prompt_tokens, completion_tokens, prompt_tps, gen_tps, vram_mib, tool_ok, error
+             FROM benchmark_results ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let tool_ok: Option<i64> = row.get(15)?;
+            Ok(BenchResult {
+                id: row.get(0)?,
+                created_at: row.get(1)?,
+                batch_id: row.get(2)?,
+                provider: row.get(3)?,
+                model_id: row.get(4)?,
+                model_name: row.get(5)?,
+                task: row.get(6)?,
+                status: row.get(7)?,
+                load_ms: row.get(8)?,
+                ttft_ms: row.get(9)?,
+                prompt_tokens: row.get(10)?,
+                completion_tokens: row.get(11)?,
+                prompt_tps: row.get(12)?,
+                gen_tps: row.get(13)?,
+                vram_mib: row.get(14)?,
+                tool_ok: tool_ok.map(|value| value != 0),
+                error: row.get(16)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn clear_benchmarks(&self) -> Result<(), CoreError> {
+        self.conn.execute("DELETE FROM benchmark_results", [])?;
+        Ok(())
+    }
+
     pub fn insert_run(&self, run: &CreateRun) -> Result<(), CoreError> {
         self.conn.execute(
             "INSERT INTO create_runs (id, workflow_id, status, error, outputs_json, created_at)
@@ -903,6 +987,45 @@ mod tests {
         assert_eq!(exported[0].note, "too short");
         assert!(!text.contains(secret));
         assert_eq!(secrets.get_key("openai").unwrap().as_deref(), Some(secret));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn benchmark_history_survives_a_reopen_and_can_be_cleared() {
+        let dir = std::env::temp_dir().join(format!("cllm-bench-db-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("studio.db");
+        let defaults = AppSettings::fresh(dir.join("models").display().to_string(), dir.join("out").display().to_string());
+        let row = BenchResult {
+            id: "row-1".into(),
+            created_at: "2026-12-01T00:00:00Z".into(),
+            batch_id: "batch".into(),
+            provider: "ollama".into(),
+            model_id: "gemma4:12b".into(),
+            model_name: "gemma4:12b".into(),
+            task: "coding".into(),
+            status: "done".into(),
+            load_ms: 10,
+            ttft_ms: 20,
+            prompt_tokens: 4,
+            completion_tokens: 8,
+            prompt_tps: 100.0,
+            gen_tps: 40.0,
+            vram_mib: 7000,
+            tool_ok: None,
+            error: String::new(),
+        };
+        {
+            let store = Store::open(&path, &defaults).unwrap();
+            store.insert_benchmark(&row).unwrap();
+        }
+        let store = Store::open(&path, &defaults).unwrap();
+        let listed = store.list_benchmarks().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].model_name, "gemma4:12b");
+        assert!((listed[0].gen_tps - 40.0).abs() < 0.01);
+        store.clear_benchmarks().unwrap();
+        assert!(store.list_benchmarks().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

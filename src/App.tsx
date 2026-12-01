@@ -4,7 +4,7 @@ import { applyTheme } from "./theme";
 import { ChatScreen } from "./screens/ChatScreen";
 import { CreateScreen } from "./screens/CreateScreen";
 import { ModelsScreen } from "./screens/ModelsScreen";
-import { PlaceholderScreen } from "./screens/PlaceholderScreen";
+import { BenchmarkScreen } from "./screens/BenchmarkScreen";
 import { SettingsScreen } from "./screens/SettingsScreen";
 import { NAV, type ScreenId } from "./types";
 
@@ -55,13 +55,7 @@ export function App() {
       <div className="screen">
         {screen === "chat" ? <ChatScreen /> : null}
         {screen === "create" ? <CreateScreen /> : null}
-        {screen === "benchmark" ? (
-          <PlaceholderScreen
-            kicker="Coming soon"
-            title="Benchmark"
-            body="Benchmark stays in the menu so the layout does not move. The suite itself comes later."
-          />
-        ) : null}
+        {screen === "benchmark" ? <BenchmarkScreen /> : null}
         {screen === "models" ? <ModelsScreen /> : null}
         {screen === "settings" ? <SettingsScreen focus={focus} /> : null}
       </div>

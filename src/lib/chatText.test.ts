@@ -73,7 +73,7 @@ describe("navigation", () => {
       "Models",
       "Settings",
     ]);
-    expect(NAV.some((item) => item.id === "benchmark" && item.soon)).toBe(true);
+    expect(NAV.some((item) => item.id === "benchmark" && item.soon)).toBe(false);
     const labels = NAV.map((item) => item.label).join(" ");
     expect(labels).not.toContain("Compare");
     expect(labels).not.toContain("Voice");

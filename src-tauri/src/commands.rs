@@ -1453,7 +1453,7 @@ fn urlencoding(value: &str) -> String {
     out
 }
 
-fn local_origin(state: &AppState) -> Result<String, String> {
+pub(crate) fn local_origin(state: &AppState) -> Result<String, String> {
     let settings = guard(&state.store)?
         .get_settings()
         .map_err(|error| error.to_string())?;

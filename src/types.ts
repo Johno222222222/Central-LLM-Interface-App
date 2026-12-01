@@ -145,6 +145,45 @@ export interface HfCacheView {
   repos: HfCacheRepo[];
 }
 
+export interface BenchResult {
+  id: string;
+  createdAt: string;
+  batchId: string;
+  provider: string;
+  modelId: string;
+  modelName: string;
+  task: string;
+  status: string;
+  loadMs: number;
+  ttftMs: number;
+  promptTokens: number;
+  completionTokens: number;
+  promptTps: number;
+  genTps: number;
+  vramMib: number;
+  toolOk?: boolean | null;
+  error: string;
+}
+
+export interface BenchWinner {
+  task: string;
+  provider: string;
+  modelId: string;
+  modelName: string;
+  genTps: number;
+  toolOk?: boolean | null;
+}
+
+export interface BenchBoard {
+  winners: BenchWinner[];
+  summaries: string[];
+}
+
+export interface BenchStatus {
+  running: boolean;
+  label: string;
+}
+
 export type CreateKind = "image" | "video" | "music" | "3d";
 
 export interface WorkflowInput {
@@ -295,7 +334,7 @@ export const PROVIDERS: { id: ProviderId; label: string; hint: string }[] = [
 export const NAV: { id: ScreenId; label: string; soon?: boolean }[] = [
   { id: "chat", label: "Chat" },
   { id: "create", label: "Create" },
-  { id: "benchmark", label: "Benchmark", soon: true },
+  { id: "benchmark", label: "Benchmark" },
   { id: "models", label: "Models" },
   { id: "settings", label: "Settings" },
 ];
