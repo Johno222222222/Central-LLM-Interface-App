@@ -1,5 +1,4 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
 import { api, isTauri, onCreateProgress } from "../api";
 import { MeshView } from "../components/MeshView";
 import { PillSelect } from "../components/PillSelect";
@@ -579,65 +578,44 @@ function ItemRow({
 }
 
 function useMediaUrl(path: string, fallbackPath = "") {
-  const [url, setUrl] = useState(path.startsWith("data:") || path.startsWith("blob:") || path.startsWith("http") ? path : "");
-  const [failed, setFailed] = useState(false);
-  const tried = useState({ current: false })[0];
+  const [url, setUrl] = useState("");
+  const [error, setError] = useState("");
   useEffect(() => {
-    setFailed(false);
-    tried.current = false;
-    if (!path) {
-      setUrl("");
-      return;
-    }
-    if (path.startsWith("data:") || path.startsWith("blob:") || path.startsWith("http")) {
+    let cancel = false;
+    setError("");
+    setUrl("");
+    if (!path) return;
+    if (path.startsWith("data:") || path.startsWith("blob:")) {
       setUrl(path);
       return;
     }
     if (!isTauri()) {
-      setUrl("");
-      setFailed(true);
+      if (path.startsWith("http")) setUrl(path);
+      else setError(`Could not preview ${path}. Preview runs in the Windows app.`);
       return;
     }
-    setUrl(convertFileSrc(path));
-  }, [path, tried]);
-  async function blobFromFile(filePath: string) {
-    const file = await api.previewFile(filePath);
-    const bytes = Uint8Array.from(atob(file.base64), (char) => char.charCodeAt(0));
-    return URL.createObjectURL(new Blob([bytes], { type: file.mime }));
-  }
-  async function onError() {
-    if (tried.current || !path || path.startsWith("data:") || path.startsWith("blob:")) {
-      setFailed(true);
-      setUrl("");
-      return;
-    }
-    tried.current = true;
-    try {
-      if (path.startsWith("http")) {
-        const response = await fetch(path);
-        if (!response.ok) throw new Error(String(response.status));
-        const blob = await response.blob();
-        setUrl(URL.createObjectURL(blob));
-        setFailed(false);
-        return;
-      }
-      setUrl(await blobFromFile(path));
-      setFailed(false);
-    } catch {
-      if (fallbackPath && fallbackPath !== path) {
-        try {
-          setUrl(await blobFromFile(fallbackPath));
-          setFailed(false);
-          return;
-        } catch {
-          /* The Comfy view URL and the local input folder both missed. */
-        }
-      }
-      setFailed(true);
-      setUrl("");
-    }
-  }
-  return { url, failed, onError };
+    const source = path;
+    void api
+      .previewMedia(source)
+      .catch(async (reason: unknown) => {
+        if (fallbackPath && fallbackPath !== source) return api.previewMedia(fallbackPath);
+        throw reason;
+      })
+      .then((file) => {
+        if (cancel || !file) return;
+        const bytes = Uint8Array.from(atob(file.base64), (char) => char.charCodeAt(0));
+        setUrl(URL.createObjectURL(new Blob([bytes], { type: file.mime })));
+      })
+      .catch((reason: unknown) => {
+        if (cancel) return;
+        const message = reason instanceof Error ? reason.message : String(reason);
+        setError(message || `Could not preview ${source}.`);
+      });
+    return () => {
+      cancel = true;
+    };
+  }, [path, fallbackPath]);
+  return { url, error };
 }
 
 function SafeMedia({
@@ -661,19 +639,17 @@ function SafeMedia({
 }) {
   const media = useMediaUrl(path, fallbackPath);
   const lower = (filename || path).toLowerCase();
-  if (mesh && (lower.endsWith(".glb") || lower.endsWith(".gltf")) && media.url) return <MeshView url={media.url} />;
-  if (mesh && (lower.endsWith(".spz") || lower.endsWith(".ply")) && media.url) return <SplatView url={media.url} />;
-  if (mesh && !lower.endsWith(".glb") && !lower.endsWith(".gltf") && !lower.endsWith(".spz") && !lower.endsWith(".ply")) {
-    return <p className="hint">This 3D file cannot be previewed here. Use Reveal in folder.</p>;
-  }
-  if (!media.url || media.failed) {
-    return <div className="media-placeholder">{busy ? "Working…" : "Preview is not ready yet."}</div>;
-  }
+  if (media.error) return <div className="media-placeholder">{media.error}</div>;
+  if (!media.url) return <div className="media-placeholder">{busy ? "Working…" : path ? "Loading preview…" : "No source file"}</div>;
+  if (mesh && (lower.endsWith(".glb") || lower.endsWith(".gltf"))) return <MeshView url={media.url} />;
+  if (mesh && (lower.endsWith(".spz") || lower.endsWith(".ply"))) return <SplatView url={media.url} />;
   if (kind === "video" && compact) {
-    return <video src={media.url} muted loop autoPlay playsInline onError={() => void media.onError()} />;
+    return <video src={media.url} muted loop autoPlay playsInline />;
   }
-  if (kind === "video") return <video src={media.url} controls onError={() => void media.onError()} />;
-  return <img src={media.url} alt={alt} onError={() => void media.onError()} />;
+  if (kind === "video" || lower.endsWith(".mp4") || lower.endsWith(".webm") || lower.endsWith(".mov")) {
+    return <video src={media.url} controls />;
+  }
+  return <img src={media.url} alt={alt} />;
 }
 
 function LibraryPanel({

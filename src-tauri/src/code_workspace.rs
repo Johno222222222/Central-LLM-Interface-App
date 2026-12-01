@@ -159,6 +159,96 @@ fn missing_file(root: &Path, relative: &str) -> String {
     )
 }
 
+/// Files the model should see before it answers a question about the project.
+/// Headers come first. Binary Content assets are listed, not read.
+pub fn project_brief(root: &Path, budget_chars: usize) -> String {
+    if !root.is_dir() {
+        return String::new();
+    }
+    let mut files = Vec::new();
+    collect_project_files(root, root, 0, &mut files);
+    files.sort_by_key(|path| project_rank(root, path));
+    let mut text = format!(
+        "Real files from {}.\nCite these paths. Do not say a listed file likely exists. Do not invent a class that is not in this text.\n\n",
+        root.display()
+    );
+    let mut tree = Vec::new();
+    for path in &files {
+        if let Ok(relative) = path.strip_prefix(root) {
+            tree.push(relative.display().to_string().replace('\\', "/"));
+        }
+    }
+    text.push_str("Tree:\n");
+    text.push_str(&tree.join("\n"));
+    text.push_str("\n");
+    for path in files {
+        if text.len() >= budget_chars {
+            text.push_str("\n…more files were left out so this fits the context.\n");
+            break;
+        }
+        let Ok(relative) = path.strip_prefix(root) else { continue };
+        let display = relative.display().to_string().replace('\\', "/");
+        let Ok(bytes) = fs::read(&path) else { continue };
+        if bytes.iter().take(8_000).any(|byte| *byte == 0) {
+            continue;
+        }
+        let body = String::from_utf8_lossy(&bytes);
+        let room = budget_chars.saturating_sub(text.len());
+        if room < 200 {
+            break;
+        }
+        let excerpt: String = body.chars().take(room.saturating_sub(display.len() + 16)).collect();
+        text.push_str(&format!("\n--- {display} ---\n{excerpt}\n"));
+    }
+    text
+}
+
+fn project_rank(root: &Path, path: &Path) -> (u8, String) {
+    let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let rank = if relative.ends_with(".uproject") {
+        0
+    } else if relative.ends_with(".build.cs") || relative.ends_with(".target.cs") {
+        1
+    } else if relative.ends_with(".h") || relative.ends_with(".hpp") {
+        2
+    } else {
+        3
+    };
+    (rank, relative)
+}
+
+fn collect_project_files(root: &Path, dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    if depth > 8 || out.len() >= 80 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|item| item.to_str()) else { continue };
+        if skip_name(name) {
+            continue;
+        }
+        if path.is_dir() {
+            if name.eq_ignore_ascii_case("content") {
+                continue;
+            }
+            collect_project_files(root, &path, depth + 1, out);
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let wanted = lower.ends_with(".uproject")
+            || lower.ends_with(".build.cs")
+            || lower.ends_with(".target.cs")
+            || lower.ends_with(".h")
+            || lower.ends_with(".hpp")
+            || lower.ends_with(".cpp")
+            || lower.ends_with(".cs");
+        if wanted {
+            out.push(path);
+        }
+    }
+}
+
 pub fn search_workspace(root: &Path, query: &str) -> String {
     let query = query.trim();
     if query.is_empty() {
@@ -434,6 +524,34 @@ mod tests {
         assert!(text.contains("GameModes/WorldSettings.h"));
         assert!(text.contains("GameModes/WorldSettings.cpp"));
         assert!(!text.contains("GameModeBase.cpp\n"));
+    }
+
+    #[test]
+    fn a_fake_ue_project_brief_cites_the_real_class() {
+        let dir = std::env::temp_dir().join(format!("cllm-ue-brief-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Source").join("TestingApp").join("Characters")).unwrap();
+        fs::create_dir_all(dir.join("Content")).unwrap();
+        fs::create_dir_all(dir.join("Saved")).unwrap();
+        fs::write(dir.join("TestingApp.uproject"), "{\n  \"Modules\": [{\"Name\": \"TestingApp\"}]\n}\n").unwrap();
+        fs::write(
+            dir.join("Source").join("TestingApp").join("TestingApp.Build.cs"),
+            "public class TestingApp : ModuleRules { }\n",
+        ).unwrap();
+        fs::write(
+            dir.join("Source").join("TestingApp").join("Characters").join("ACharacterBase.h"),
+            "class ACharacterBase : public ACharacter { public: void MoveForward(); };\n",
+        ).unwrap();
+        fs::write(dir.join("Content").join("Hero.uasset"), [0u8, 1, 2, 3]).unwrap();
+        fs::write(dir.join("Saved").join("Logs.txt"), "should be skipped\n").unwrap();
+        let brief = project_brief(&dir, 20_000);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(brief.contains("ACharacterBase"));
+        assert!(brief.contains("MoveForward"));
+        assert!(brief.contains("TestingApp.Build.cs"));
+        assert!(brief.contains("TestingApp.uproject"));
+        assert!(!brief.contains("should be skipped"));
+        assert!(!brief.contains("Hero.uasset"));
     }
 }
 

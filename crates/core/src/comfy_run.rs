@@ -87,6 +87,158 @@ pub fn friendly_execution_error(data: &Value) -> RunFailure {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComfyFolders {
+    pub input_dir: String,
+    pub output_dir: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewRef {
+    pub filename: String,
+    pub subfolder: String,
+    pub folder_type: String,
+}
+
+/// `--input-directory` and `--output-directory` from ComfyUI's `system.argv`.
+pub fn folders_from_system_stats(body: &str) -> ComfyFolders {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return ComfyFolders { input_dir: String::new(), output_dir: String::new() };
+    };
+    let argv = value
+        .pointer("/system/argv")
+        .and_then(|item| item.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let (input_dir, output_dir) = folders_from_argv(&argv);
+    ComfyFolders { input_dir, output_dir }
+}
+
+pub fn folders_from_argv(argv: &[String]) -> (String, String) {
+    let mut input_dir = String::new();
+    let mut output_dir = String::new();
+    let mut index = 0;
+    while index < argv.len() {
+        let arg = argv[index].as_str();
+        if let Some(value) = arg.strip_prefix("--input-directory=") {
+            input_dir = value.to_string();
+        } else if arg == "--input-directory" {
+            if let Some(value) = argv.get(index + 1) {
+                input_dir = value.clone();
+                index += 1;
+            }
+        } else if let Some(value) = arg.strip_prefix("--output-directory=") {
+            output_dir = value.to_string();
+        } else if arg == "--output-directory" {
+            if let Some(value) = argv.get(index + 1) {
+                output_dir = value.clone();
+                index += 1;
+            }
+        }
+        index += 1;
+    }
+    (input_dir, output_dir)
+}
+
+/// A `/view` URL, a bare Comfy filename, or nothing when the source is a local path.
+pub fn view_ref_from_source(source: &str) -> Option<ViewRef> {
+    let source = source.trim();
+    if source.is_empty() {
+        return None;
+    }
+    if source.contains("/view?") || source.contains("/view&") {
+        let query = source.split_once('?').map(|(_, query)| query).unwrap_or("");
+        let mut filename = String::new();
+        let mut subfolder = String::new();
+        let mut folder_type = String::new();
+        for pair in query.split('&') {
+            let Some((key, value)) = pair.split_once('=') else { continue };
+            let value = query_decode(value);
+            match key {
+                "filename" => filename = value,
+                "subfolder" => subfolder = value,
+                "type" => folder_type = value,
+                _ => {}
+            }
+        }
+        if filename.is_empty() {
+            return None;
+        }
+        if folder_type.is_empty() {
+            folder_type = "input".into();
+        }
+        return Some(ViewRef { filename, subfolder, folder_type });
+    }
+    if source.starts_with("http://") || source.starts_with("https://") || is_local_path(source) {
+        return None;
+    }
+    let normalized = source.replace('\\', "/");
+    let (subfolder, filename) = match normalized.rfind('/') {
+        Some(index) => (normalized[..index].to_string(), normalized[index + 1..].to_string()),
+        None => (String::new(), normalized),
+    };
+    if filename.is_empty() {
+        return None;
+    }
+    Some(ViewRef { filename, subfolder, folder_type: "input".into() })
+}
+
+pub fn view_url(origin: &str, view: &ViewRef) -> String {
+    let origin = origin.trim_end_matches('/');
+    format!(
+        "{origin}/view?filename={}&type={}&subfolder={}",
+        query_encode(&view.filename),
+        query_encode(&view.folder_type),
+        query_encode(&view.subfolder)
+    )
+}
+
+fn query_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn query_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = &value[index + 1..index + 3];
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        if bytes[index] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[index]);
+        }
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_local_path(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    (bytes.len() >= 3 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
+        || source.starts_with('/')
+        || source.starts_with("\\\\")
+}
+
 pub fn speech_sentences(text: &str) -> Vec<String> {
     let mut sentences = Vec::new();
     let mut current = String::new();
@@ -216,6 +368,21 @@ mod tests {
         assert!(failure.summary.contains("103:119"));
         assert!(!failure.summary.contains("tensor"));
         assert!(failure.detail.contains("tensor"));
+    }
+
+    #[test]
+    fn system_stats_argv_names_the_shared_input_and_output_dirs() {
+        let body = r#"{"system":{"argv":["python","main.py","--input-directory","C:\\Users\\borna\\AppData\\Local\\Comfy-Desktop\\ComfyUI-Shared\\input","--output-directory","C:\\Users\\borna\\AppData\\Local\\Comfy-Desktop\\ComfyUI-Shared\\output"]}}"#;
+        let folders = folders_from_system_stats(body);
+        assert_eq!(folders.input_dir, r"C:\Users\borna\AppData\Local\Comfy-Desktop\ComfyUI-Shared\input");
+        assert_eq!(folders.output_dir, r"C:\Users\borna\AppData\Local\Comfy-Desktop\ComfyUI-Shared\output");
+        let view = view_ref_from_source("http://127.0.0.1:8188/view?filename=snowboarder.mp4&type=input").unwrap();
+        assert_eq!(view.filename, "snowboarder.mp4");
+        assert_eq!(view.folder_type, "input");
+        let bare = view_ref_from_source("clips/drinking_unicorn.mp4").unwrap();
+        assert_eq!(bare.subfolder, "clips");
+        assert_eq!(bare.filename, "drinking_unicorn.mp4");
+        assert!(view_ref_from_source(r"D:\Comfy\input\snowboarder.mp4").is_none());
     }
 
     #[test]

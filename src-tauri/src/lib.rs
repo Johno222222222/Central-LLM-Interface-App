@@ -178,6 +178,7 @@ pub fn run() {
             comfy_client::list_create_runs,
             comfy_client::run_workflow,
             comfy_client::install_node_pack,
+            comfy_client::preview_media,
             comfy_client::reveal_in_folder,
             comfy_client::create_debug_log,
             comfy_client::list_library,

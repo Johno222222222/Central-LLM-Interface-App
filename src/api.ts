@@ -114,6 +114,7 @@ export const api = {
   runWorkflow,
   installNodePack,
   previewFile,
+  previewMedia,
   openInEditor,
   revealInFolder,
   createDebugLog,
@@ -445,6 +446,11 @@ async function speakText(text: string): Promise<string> {
 async function deleteLibraryFile(path: string): Promise<void> {
   if (!isTauri()) return;
   await invoke("delete_library_file", { path });
+}
+
+async function previewMedia(source: string): Promise<{ mime: string; base64: string }> {
+  if (!isTauri()) throw new Error("File preview runs in the Windows app.");
+  return invoke("preview_media", { source });
 }
 
 async function previewFile(path: string): Promise<{ mime: string; base64: string }> {

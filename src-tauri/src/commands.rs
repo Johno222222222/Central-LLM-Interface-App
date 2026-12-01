@@ -786,6 +786,7 @@ async fn stream_until_loaded<F>(
     request: &central_llm_core::CompletionRequest,
     key: &str,
     flag: &AtomicBool,
+    halt: &AtomicBool,
     mut on_piece: F,
 ) -> Result<central_llm_core::StreamOutcome, central_llm_core::CoreError>
 where
@@ -794,7 +795,7 @@ where
     let mut delay = 400u64;
     let mut attempt = 0u32;
     loop {
-        match stream_completion(client, request, key, flag, &mut on_piece).await {
+        match stream_completion(client, request, key, flag, halt, &mut on_piece).await {
             Err(error) if attempt < 7 && is_model_loading_error(&error.to_string()) => {
                 attempt += 1;
                 tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -876,8 +877,10 @@ async fn run_stream(
         let note = if folder.is_empty() {
             "Code mode is on, but no workspace folder is chosen yet.".to_string()
         } else {
+            let budget = (limit as usize).saturating_mul(4).saturating_mul(60) / 100;
+            let brief = crate::code_workspace::project_brief(std::path::Path::new(folder), budget.max(8_000));
             format!(
-                "Code mode workspace: {folder}. Use code_list first and only read paths it returns. Do not invent paths. Read each file once, then answer. Only call code_edit when the user asked you to create or change a file. Ask first if they did not. code_edit proposes a diff in that workspace and does not write until the user accepts it. Never write under Temp or AppData. shell runs in the workspace folder only after the user approves the command."
+                "Workspace: {folder}. Cite paths from the project files below. Do not say a listed file likely exists. Use a tool only for a file that is not included. code_edit only when the user asked for a change.\n\n{brief}"
             )
         };
         request
@@ -952,6 +955,7 @@ async fn run_stream(
     let mut repeats = RepeatGuard::default();
     let mut steps_used = 0usize;
     let mut force_answer = false;
+    let halt = Arc::new(AtomicBool::new(false));
     for _ in 0..MAX_TOOL_STEPS {
         if flag.load(Ordering::Relaxed) {
             cancelled = true;
@@ -971,10 +975,13 @@ async fn run_stream(
         let save_id = assistant_id.clone();
         let chat_for_delta = chat_id.clone();
         let message_for_delta = assistant_id.clone();
-        let result = stream_until_loaded(&client, &request, &key, &flag, |piece| {
+        let result = stream_until_loaded(&client, &request, &key, &flag, &halt, |piece| {
             match piece {
                 StreamPiece::Text(chunk) => {
                     text.push_str(chunk);
+                    if central_llm_core::is_repetition_loop(&text) {
+                        halt.store(true, Ordering::Relaxed);
+                    }
                     let _ = app.emit(
                         "chat-delta",
                         ChatDelta {
@@ -1035,6 +1042,11 @@ async fn run_stream(
             break;
         }
         final_text = outcome.text;
+        if halt.load(Ordering::Relaxed) && !final_text.contains("Stopped because the reply started repeating") {
+            final_text.push_str("\n\nStopped because the reply started repeating.");
+            final_thinking = outcome.thinking;
+            break;
+        }
         final_thinking = outcome.thinking;
         cancelled = outcome.cancelled;
         if let Some(reason) = outcome.finish_reason.clone() {

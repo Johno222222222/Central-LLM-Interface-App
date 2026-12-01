@@ -165,6 +165,14 @@ fn openai_body(request: &CompletionRequest) -> Value {
         } else {
             json!("none")
         };
+        // Keep a local model from looping the same sentence until max tokens.
+        body["repeat_penalty"] = json!(1.1);
+        body["frequency_penalty"] = json!(0.4);
+        body["presence_penalty"] = json!(0.2);
+        body["dry_multiplier"] = json!(0.8);
+        body["dry_base"] = json!(1.75);
+        body["dry_allowed_length"] = json!(2);
+        body["dry_penalty_last_n"] = json!(256);
     } else if request.settings.think {
         body["reasoning_effort"] = json!(request.settings.effort.api_value());
     }
@@ -555,11 +563,30 @@ fn path_encode(value: &str) -> String {
     out
 }
 
+/// The same 8-word phrase three times means the model is stuck.
+pub fn is_repetition_loop(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < 24 {
+        return false;
+    }
+    let mut counts = std::collections::HashMap::<String, u32>::new();
+    for window in words.windows(8) {
+        let key = window.join(" ").to_ascii_lowercase();
+        let count = counts.entry(key).or_insert(0);
+        *count += 1;
+        if *count >= 3 {
+            return true;
+        }
+    }
+    false
+}
+
 pub async fn stream_completion<F>(
     client: &reqwest::Client,
     request: &CompletionRequest,
     api_key: &str,
     cancel: &AtomicBool,
+    halt: &AtomicBool,
     mut on_piece: F,
 ) -> Result<StreamOutcome, CoreError>
 where
@@ -598,6 +625,10 @@ where
     while let Some(item) = stream.next().await {
         if cancel.load(Ordering::Relaxed) {
             outcome.cancelled = true;
+            break;
+        }
+        if halt.load(Ordering::Relaxed) {
+            outcome.finish_reason = Some("repetition".into());
             break;
         }
         let bytes = item.map_err(|error| CoreError::Message(error.to_string()))?;
@@ -806,6 +837,14 @@ mod tests {
         let on = build_body(&request);
         assert_eq!(on["reasoning_effort"], "high");
         assert_eq!(on["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(on["repeat_penalty"], 1.1);
+        assert_eq!(on["frequency_penalty"], 0.4);
+        assert!(is_repetition_loop(
+            "I will look at the ACharacterBase class in the Source folder. \
+             I will look at the ACharacterBase class in the Source folder. \
+             I will look at the ACharacterBase class in the Source folder."
+        ));
+        assert!(!is_repetition_loop("The class ACharacterBase is in Source/Game/ACharacterBase.h."));
     }
 
     #[test]
@@ -895,6 +934,7 @@ mod tests {
             &request,
             "sk-test",
             &AtomicBool::new(false),
+            &AtomicBool::new(false),
             |_| {},
         )
         .await
@@ -954,7 +994,7 @@ mod tests {
         let mut request = text_request(ProviderId::Ollama);
         request.origin = format!("http://{addr}");
         request.model = "qwen2.5:7b".into();
-        let outcome = stream_completion(&client, &request, "", &AtomicBool::new(false), |_| {})
+        let outcome = stream_completion(&client, &request, "", &AtomicBool::new(false), &AtomicBool::new(false), |_| {})
             .await
             .unwrap();
         assert_eq!(outcome.text, "hi");

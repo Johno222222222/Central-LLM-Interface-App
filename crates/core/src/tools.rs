@@ -644,10 +644,10 @@ pub fn tool_guidance(approved_folders: &[String], include_app: bool) -> String {
         approved_folders.join(", ")
     };
     let mut text = format!(
-        "Tools are available. The files tool can only read these approved folders: {folders}. Do not invent paths outside them. In Code mode, read each path once, then answer. Do not call the same tool with the same arguments again. Keep listings short."
+        "Do not repeat these instructions. Approved folders: {folders}."
     );
     if include_app {
-        text.push_str(" You can inspect this app with get_app_state, list_settings, list_models, list_threads, and get_server_status.");
+        text.push_str(" App tools: get_app_state, list_settings, list_models, list_threads, get_server_status.");
     }
     text
 }
