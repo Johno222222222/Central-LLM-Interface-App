@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, isTauri, onSettingsChanged } from "../api";
 import { applyTheme } from "../theme";
-import { PROVIDERS, type AppSettings, type Appearance, type CatalogModel, type ProviderId, type ProviderStatus, type RuntimeStatus } from "../types";
+import { PROVIDERS, type AppSettings, type Appearance, type CatalogModel, type ComfyStatus, type ProviderId, type ProviderStatus, type RuntimeStatus } from "../types";
 import { contextSteps } from "../components/MessageView";
 import { formatTokens } from "../lib/chatText";
 
@@ -181,6 +181,16 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
           </div>
         </section>
 
+        <section className="card" data-setting="comfy">
+          <h2>ComfyUI</h2>
+          <ComfyCard settings={settings} onChange={setSettings} onNotice={setNotice} />
+        </section>
+
+        <section className="card" data-setting="ollama">
+          <h2>Ollama</h2>
+          <OllamaCard settings={settings} onChange={setSettings} onNotice={setNotice} />
+        </section>
+
         <section className="card" data-setting="modelsDir">
           <h2>Models folder</h2>
           <p>{settings.modelsDir}</p>
@@ -245,10 +255,132 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
   );
 }
 
+function ComfyCard({
+  settings,
+  onChange,
+  onNotice,
+}: {
+  settings: AppSettings;
+  onChange: (settings: AppSettings) => void;
+  onNotice: (text: string) => void;
+}) {
+  const [status, setStatus] = useState<ComfyStatus | null>(null);
+  async function save() {
+    const saved = await api.saveSettings(settings);
+    onChange(saved);
+    const next = await api.comfyStatus();
+    setStatus(next);
+    onNotice(next.detail);
+  }
+  async function browse() {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({ directory: true, multiple: false });
+    if (typeof picked === "string") onChange({ ...settings, comfyPath: picked });
+  }
+  return (
+    <>
+      <p className={status?.connected ? "status-ok" : "muted"}>
+        {status?.detail ?? "Uses the ComfyUI Desktop you already installed. This app does not update it."}
+      </p>
+      <label className="field">
+        Host
+        <input value={settings.comfyHost} onChange={(event) => onChange({ ...settings, comfyHost: event.target.value })} />
+      </label>
+      <label className="field">
+        Port
+        <input
+          type="number"
+          min={1}
+          value={settings.comfyPort}
+          onChange={(event) => onChange({ ...settings, comfyPort: Number(event.target.value) })}
+        />
+      </label>
+      <label className="field">
+        Install path
+        <input value={settings.comfyPath} onChange={(event) => onChange({ ...settings, comfyPath: event.target.value })} />
+      </label>
+      <p className="hint">
+        Default is C:\Users\borna\AppData\Local\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI. Usual port is 8188.
+        Image, video, and LoRA folders on the Models tab use this install when they are left blank.
+      </p>
+      <div className="button-row">
+        <button type="button" className="primary" onClick={() => void save().catch((reason: unknown) => onNotice(String(reason)))}>
+          Check connection
+        </button>
+        <button type="button" className="secondary" onClick={() => void browse()}>
+          Browse
+        </button>
+      </div>
+    </>
+  );
+}
+
+function OllamaCard({
+  settings,
+  onChange,
+  onNotice,
+}: {
+  settings: AppSettings;
+  onChange: (settings: AppSettings) => void;
+  onNotice: (text: string) => void;
+}) {
+  const [result, setResult] = useState<string | null>(null);
+  async function save(next: AppSettings) {
+    const saved = await api.saveSettings(next);
+    onChange(saved);
+  }
+  async function test() {
+    try {
+      const message = await api.testProvider("ollama");
+      setResult(message);
+      onNotice(message);
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : "Ollama is not running. Start the Ollama app, then try again.";
+      setResult(message);
+      onNotice(message);
+    }
+  }
+  return (
+    <>
+      <p className="hint">
+        Local Ollama needs no key. The default address is http://127.0.0.1:11434. Cloud models can also
+        appear here when you are signed in to the Ollama app, under names that end in :cloud.
+      </p>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={settings.ollamaEnabled}
+          onChange={(event) => void save({ ...settings, ollamaEnabled: event.target.checked })}
+        />
+        Use local Ollama
+      </label>
+      <label className="field">
+        Base URL
+        <input
+          value={settings.ollamaUrl}
+          onChange={(event) => onChange({ ...settings, ollamaUrl: event.target.value })}
+          onBlur={() => void save(settings)}
+        />
+      </label>
+      <button type="button" className="secondary" onClick={() => void test()}>
+        Test connection
+      </button>
+      {result ? <p className="hint">{result}</p> : null}
+      <p className="hint">
+        Ollama Cloud uses https://ollama.com. Paste that key in the Ollama Cloud row below. It is stored in
+        Windows Credential Manager as OLLAMA_API_KEY and is never written into a file. A direct cloud model
+        such as glm-5.3-flash is separate from a :cloud tag on the local app.
+      </p>
+    </>
+  );
+}
+
 function ModelContext({ onNotice }: { onNotice: (text: string) => void }) {
   const [models, setModels] = useState<CatalogModel[]>([]);
   useEffect(() => {
-    void api.listModels().then((catalog) => setModels(catalog.filter((model) => model.provider === "local")));
+    void api.listModels().then((catalog) =>
+      setModels(catalog.filter((model) => model.provider === "local" && model.chatCapable !== false)),
+    );
   }, []);
   if (models.length === 0) return null;
   return (

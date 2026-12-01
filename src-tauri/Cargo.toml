@@ -1,6 +1,6 @@
 [package]
 name = "central-llm-interface"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 description = "Central LLM Interface App desktop shell"
 publish = false
@@ -19,9 +19,11 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 base64 = "0.22"
 central-llm-core = { path = "../crates/core" }
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect"] }
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"

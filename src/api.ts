@@ -15,9 +15,15 @@ import {
   type ScreenId,
   type ProviderId,
   type ProviderStatus,
+  type ComfyStatus,
+  type CreateProgress,
+  type CreateRun,
   type RuntimeStatus,
   type SendStarted,
+  type StoredWorkflow,
   type ToolStep,
+  type HfRepo,
+  type WeightFile,
 } from "./types";
 
 export function isTauri(): boolean {
@@ -94,6 +100,24 @@ export const api = {
   saveWebSearchKey,
   clearWebSearchKey,
   testWebSearch,
+  comfyStatus,
+  importWorkflow,
+  listWorkflows,
+  deleteWorkflow,
+  setWorkflowTags,
+  listCreateRuns,
+  runWorkflow,
+  installNodePack,
+  revealInFolder,
+  importWorkflowFolder,
+  moveWorkflow,
+  listWeightFiles,
+  searchHub,
+  hubModel,
+  downloadModel,
+  deleteOllamaModel,
+  deleteLocalModel,
+  listHfCache,
 };
 
 async function getSettings(): Promise<AppSettings> {
@@ -137,8 +161,15 @@ async function clearProviderKey(provider: ProviderId): Promise<void> {
 
 async function testProvider(provider: ProviderId, draft?: string): Promise<string> {
   if (!isTauri()) {
+    if (provider === "ollama") {
+      if (!preview.settings.ollamaEnabled) throw new Error("Ollama is turned off in Settings.");
+      return "Ollama is not running. Start the Ollama app, then try again.";
+    }
     const key = draft?.trim() || preview.keys.get(provider) || "";
     if (!key) throw new Error(`Add a ${provider} key in Settings first.`);
+    if (provider === "ollama-cloud" && key.includes("credit")) {
+      throw new Error("Ollama Cloud needs credits before this can run. Add credits on ollama.com, or use a local model.");
+    }
     if (key.includes("bad") || key.length < 8) {
       throw new Error("That key was rejected. Check it and try again.");
     }
@@ -288,6 +319,168 @@ async function clearWebSearchKey(): Promise<void> {
     return;
   }
   await invoke("clear_web_search_key");
+}
+
+async function comfyStatus(): Promise<ComfyStatus> {
+  if (!isTauri()) {
+    return {
+      connected: false,
+      detail: "ComfyUI Desktop is not running at http://127.0.0.1:8188. Start Desktop, then check again. This app does not update that install.",
+      nodeCount: 0,
+    };
+  }
+  return invoke("comfy_status");
+}
+
+async function importWorkflow(path: string): Promise<StoredWorkflow> {
+  if (!isTauri()) throw new Error("Import a workflow from the Windows app.");
+  return invoke("import_workflow", { path });
+}
+
+async function listWorkflows(): Promise<StoredWorkflow[]> {
+  if (!isTauri()) return structuredClone(previewWorkflows);
+  return invoke("list_workflows");
+}
+
+async function deleteWorkflow(id: string): Promise<void> {
+  if (!isTauri()) {
+    previewWorkflows = previewWorkflows.filter((item) => item.id !== id);
+    return;
+  }
+  await invoke("delete_workflow", { id });
+}
+
+async function setWorkflowTags(id: string, tags: string[]): Promise<void> {
+  if (!isTauri()) {
+    const workflow = previewWorkflows.find((item) => item.id === id);
+    if (workflow) workflow.tags = tags;
+    return;
+  }
+  await invoke("set_workflow_tags", { id, tags });
+}
+
+async function listCreateRuns(workflowId: string): Promise<CreateRun[]> {
+  if (!isTauri()) return [];
+  return invoke("list_create_runs", { workflowId });
+}
+
+async function runWorkflow(workflowId: string, values: { nodeId: string; name: string; value: unknown }[]): Promise<CreateRun> {
+  if (!isTauri()) throw new Error("ComfyUI Desktop is not running. Start it, then try Create again.");
+  return invoke("run_workflow", { workflowId, values });
+}
+
+async function installNodePack(gitUrl: string): Promise<string> {
+  if (!isTauri()) throw new Error("Node packs install from the Windows app.");
+  return invoke("install_node_pack", { gitUrl });
+}
+
+async function revealInFolder(path: string): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("reveal_in_folder", { path });
+}
+
+async function importWorkflowFolder(path: string): Promise<StoredWorkflow[]> {
+  if (!isTauri()) throw new Error("Import runs in the Windows app.");
+  return invoke("import_workflow_folder", { path });
+}
+
+async function moveWorkflow(id: string, direction: number): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("move_workflow", { id, direction });
+}
+
+async function listWeightFiles(): Promise<WeightFile[]> {
+  if (!isTauri()) {
+    return [
+      {
+        kind: "checkpoints",
+        name: "qwen_image_2.1_bf16.safetensors",
+        path: "C:\\Users\\borna\\AppData\\Local\\Comfy-Desktop\\ComfyUI-Shared\\models\\diffusion_models\\qwen_image_2.1_bf16.safetensors",
+        sizeBytes: 6_400_000_000,
+      },
+    ];
+  }
+  return invoke("list_weight_files");
+}
+
+async function searchHub(query: string): Promise<HfRepo[]> {
+  if (!isTauri()) {
+    if (!query.trim()) throw new Error("Type a model name to search.");
+    return [
+      {
+        id: "Qwen/Qwen2.5-7B-Instruct-GGUF",
+        downloads: 1_000_000,
+        pipeline: "text-generation",
+        categories: ["Small and fast"],
+        files: [
+          { name: "qwen2.5-7b-instruct-q4_k_m.gguf", sizeBytes: 4_700_000_000, quant: "Q4_K_M", vision: false },
+          { name: "qwen2.5-7b-instruct-iq2_xxs.gguf", sizeBytes: 2_400_000_000, quant: "IQ2_XXS", vision: false },
+        ],
+        defaultFile: "qwen2.5-7b-instruct-q4_k_m.gguf",
+      },
+    ];
+  }
+  return invoke("search_hub", { query });
+}
+
+async function hubModel(repo: string): Promise<HfRepo> {
+  if (!isTauri()) {
+    const found = (await searchHub(repo))[0];
+    if (!found) throw new Error("Hugging Face did not return that model.");
+    return found;
+  }
+  return invoke("hub_model", { repo });
+}
+
+async function deleteLocalModel(name: string): Promise<number> {
+  if (!isTauri()) {
+    const found = preview.models.find((model) => model.provider === "local" && model.id === name);
+    preview.models = preview.models.filter((model) => !(model.provider === "local" && model.id === name));
+    return found?.sizeBytes ?? 0;
+  }
+  return invoke("delete_local_model", { name });
+}
+
+async function listHfCache(): Promise<import("./types").HfCacheView> {
+  if (!isTauri()) {
+    return { path: "C:\\Users\\borna\\.cache\\huggingface\\hub", bytes: 0, repos: [] };
+  }
+  return invoke("list_hf_cache");
+}
+
+async function deleteOllamaModel(name: string): Promise<void> {
+  if (!isTauri()) {
+    preview.models = preview.models.filter((model) => !(model.provider === "ollama" && model.name === name));
+    return;
+  }
+  await invoke("delete_ollama_model", { name });
+}
+
+async function downloadModel(repo: string, file: string): Promise<string> {
+  if (!isTauri()) {
+    const name = file.split("/").pop() || file;
+    preview.models.unshift({
+      id: name,
+      name,
+      provider: "local",
+      family: "Qwen",
+      contextLimit: 32768,
+      installed: true,
+      path: `${preview.settings.modelsDir}\\${name}`,
+      loaded: false,
+      keySaved: true,
+      sourceLabel: "App folder",
+      sizeBytes: 4_700_000_000,
+    });
+    return `${preview.settings.modelsDir}\\${name}`;
+  }
+  return invoke("download_model", { repo, file });
+}
+
+export async function onCreateProgress(handler: (event: CreateProgress) => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const unlisten = await listen<CreateProgress>("create-progress", (event) => handler(event.payload));
+  return unlisten;
 }
 
 async function testWebSearch(): Promise<string> {
@@ -572,12 +765,36 @@ const seededReply = [
   "Switch models between turns from the picker. This thread stays on this computer.",
 ].join("\n");
 
+let previewWorkflows: StoredWorkflow[] = [
+  {
+    id: "preview-mesh",
+    name: "Image to mesh",
+    format: "api",
+    kind: "3d",
+    tags: ["sample"],
+    inputs: [
+      { nodeId: "1", name: "image", kind: "image", label: "Image", defaultValue: "", options: [] },
+      { nodeId: "2", name: "batch_size", kind: "number", label: "Batch size", defaultValue: 1, min: 1, max: 8, options: [] },
+    ],
+    outputs: [{ nodeId: "3", kind: "3d" }],
+    missingNodes: ["Pixal3D"],
+    graphPath: "",
+    createdAt: "2026-11-23T12:00:00.000Z",
+  },
+];
+
 const preview = {
   settings: {
     llamaServerUrl: "",
     comfyHost: "127.0.0.1",
     comfyPort: 8188,
-    comfyPath: "C:\\Users\\borna\\ComfyUI\\Installs\\ComfyUI\\ComfyUI",
+    comfyPath: "C:\\Users\\borna\\AppData\\Local\\Comfy-Desktop\\ComfyUI-Installs\\ComfyUI\\ComfyUI",
+    imageModelsDir: "",
+    videoModelsDir: "",
+    loraModelsDir: "",
+    comfyModelsDir: "C:\\Users\\borna\\AppData\\Local\\Comfy-Desktop\\ComfyUI-Shared\\models",
+    ollamaUrl: "http://127.0.0.1:11434",
+    ollamaEnabled: true,
     modelsDir: "C:\\Users\\Johno\\AppData\\Roaming\\app.central-llm-interface\\models",
     outputDir: "C:\\Users\\Johno\\AppData\\Roaming\\app.central-llm-interface\\outputs",
     appearance: "dark",
@@ -597,6 +814,7 @@ const preview = {
       "The bundled llama-server was not found. The Windows installer includes it. You can also paste a server URL below.",
   } as RuntimeStatus,
   providers: [
+    { provider: "ollama-cloud", saved: false },
     { provider: "openai", saved: false },
     { provider: "anthropic", saved: false },
     { provider: "gemini", saved: false },
@@ -618,6 +836,38 @@ const preview = {
       path: "C:\\Users\\Johno\\AppData\\Roaming\\app.central-llm-interface\\models\\Qwen2.5-7B-Instruct-Q4_K_M.gguf",
       loaded: false,
       keySaved: true,
+      sizeBytes: 4_700_000_000,
+      sourceLabel: "App folder",
+      chatCapable: true,
+      tags: ["Coding", "Small and fast"],
+    },
+    {
+      id: "chatterbox-q8_0.gguf",
+      name: "chatterbox-q8_0.gguf",
+      provider: "local",
+      family: "TTS",
+      contextLimit: 8192,
+      installed: true,
+      path: "C:\\Users\\Johno\\AppData\\Roaming\\app.central-llm-interface\\models\\chatterbox-q8_0.gguf",
+      loaded: false,
+      keySaved: true,
+      sizeBytes: 1_940_000_000,
+      sourceLabel: "App folder",
+      chatCapable: false,
+      tags: ["Not a chat model"],
+    },
+    {
+      id: "qwen2.5:7b",
+      name: "qwen2.5:7b",
+      provider: "ollama",
+      family: "Qwen",
+      contextLimit: 8192,
+      installed: true,
+      path: null,
+      loaded: false,
+      keySaved: true,
+      sourceLabel: "Ollama",
+      sizeBytes: 4_700_000_000,
     },
     {
       id: "Llama-3.1-8B-Instruct-Q4_K_M.gguf",

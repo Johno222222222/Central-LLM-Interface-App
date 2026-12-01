@@ -70,6 +70,8 @@ pub struct StreamOutcome {
 pub fn default_origin(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::Local => "http://127.0.0.1:17860",
+        ProviderId::Ollama => crate::OLLAMA_DEFAULT_URL,
+        ProviderId::OllamaCloud => "https://ollama.com",
         ProviderId::Openai => "https://api.openai.com",
         ProviderId::Anthropic => "https://api.anthropic.com",
         ProviderId::Gemini => "https://generativelanguage.googleapis.com",
@@ -81,7 +83,7 @@ pub fn default_origin(provider: ProviderId) -> &'static str {
 pub fn completion_url(provider: ProviderId, origin: &str, model: &str) -> String {
     let origin = origin.trim_end_matches('/');
     match provider {
-        ProviderId::Local | ProviderId::Openai | ProviderId::Deepseek => {
+        ProviderId::Local | ProviderId::Ollama | ProviderId::OllamaCloud | ProviderId::Openai | ProviderId::Deepseek => {
             format!("{origin}/v1/chat/completions")
         }
         ProviderId::Openrouter => format!("{origin}/api/v1/chat/completions"),
@@ -99,6 +101,7 @@ pub fn test_url(provider: ProviderId, origin: &str) -> String {
     let origin = origin.trim_end_matches('/');
     match provider {
         ProviderId::Local => format!("{origin}/health"),
+        ProviderId::Ollama | ProviderId::OllamaCloud => format!("{origin}/api/tags"),
         ProviderId::Openai | ProviderId::Anthropic => format!("{origin}/v1/models"),
         ProviderId::Gemini => format!("{origin}/v1beta/models"),
         ProviderId::Deepseek => format!("{origin}/models"),
@@ -108,7 +111,7 @@ pub fn test_url(provider: ProviderId, origin: &str) -> String {
 
 pub fn build_headers(provider: ProviderId, api_key: &str) -> Vec<(String, String)> {
     match provider {
-        ProviderId::Local => Vec::new(),
+        ProviderId::Local | ProviderId::Ollama => Vec::new(),
         ProviderId::Anthropic => vec![
             ("x-api-key".into(), api_key.to_string()),
             ("anthropic-version".into(), "2023-06-01".into()),
@@ -118,7 +121,7 @@ pub fn build_headers(provider: ProviderId, api_key: &str) -> Vec<(String, String
             ("authorization".into(), format!("Bearer {api_key}")),
             ("x-title".into(), "Central LLM Interface App".into()),
         ],
-        ProviderId::Openai | ProviderId::Deepseek => {
+        ProviderId::Openai | ProviderId::Deepseek | ProviderId::OllamaCloud => {
             vec![("authorization".into(), format!("Bearer {api_key}"))]
         }
     }
@@ -131,9 +134,12 @@ pub fn build_body(request: &CompletionRequest) -> Value {
     match request.provider {
         ProviderId::Anthropic => anthropic_body(request),
         ProviderId::Gemini => gemini_body(request),
-        ProviderId::Local | ProviderId::Openai | ProviderId::Deepseek | ProviderId::Openrouter => {
-            openai_body(request)
-        }
+        ProviderId::Local
+        | ProviderId::Ollama
+        | ProviderId::OllamaCloud
+        | ProviderId::Openai
+        | ProviderId::Deepseek
+        | ProviderId::Openrouter => openai_body(request),
     }
 }
 
@@ -411,6 +417,11 @@ pub fn redact(secret: &str, text: &str) -> String {
 }
 
 pub fn friendly_http_error(provider: ProviderId, status: u16, body: &str) -> String {
+    if matches!(provider, ProviderId::Ollama | ProviderId::OllamaCloud) {
+        if let Some(message) = ollama_http_error(status, body) {
+            return message;
+        }
+    }
     let lower = body.to_lowercase();
     if provider == ProviderId::Local
         && (lower.contains("mmproj") || lower.contains("image input is not supported"))
@@ -449,8 +460,31 @@ fn credit_message(provider: ProviderId) -> String {
         ProviderId::Openai => "Your OpenAI account is out of credit. Check billing on OpenAI, or switch models.".into(),
         ProviderId::Anthropic => "Your Anthropic account is out of credit. Check billing, or switch models.".into(),
         ProviderId::Gemini => "Your Gemini account is out of quota. Check the Google AI quota, or switch models.".into(),
-        ProviderId::Local => "The local server refused the request.".into(),
+        ProviderId::Local | ProviderId::Ollama => "The local server refused the request.".into(),
+        ProviderId::OllamaCloud => {
+            "Ollama Cloud needs credits before this can run. Add credits on ollama.com, or use a local model.".into()
+        }
     }
+}
+
+fn ollama_http_error(status: u16, body: &str) -> Option<String> {
+    let detail = extract_error_message(body);
+    let detail = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(" {detail}")
+    };
+    Some(match status {
+        401 => format!(
+            "That Ollama API key was rejected. Create one at ollama.com/settings/keys and paste it in Settings.{detail}"
+        ),
+        402 => "Ollama Cloud needs credits before this can run. Add credits on ollama.com, or use a local model.".into(),
+        404 => format!("Ollama doesn't have a model by that name. Pick one from the model list.{detail}"),
+        429 => format!(
+            "Ollama Cloud hit its usage limit. Wait and try again, or switch to a local model.{detail}"
+        ),
+        _ => return None,
+    })
 }
 
 pub fn friendly_transport(provider: ProviderId, detail: &str) -> String {
@@ -459,6 +493,9 @@ pub fn friendly_transport(provider: ProviderId, detail: &str) -> String {
         && (lower.contains("connection refused") || lower.contains("connect"))
     {
         return "The local llama-server is not running. Check Settings, or point at a server that is already up.".into();
+    }
+    if provider == ProviderId::Ollama {
+        return "Ollama is not running. Start the Ollama app, or check the URL in Settings.".into();
     }
     format!("Could not reach {}. {}", provider.label(), collapse(detail))
 }
@@ -638,6 +675,18 @@ pub async fn test_provider(
         .map_err(|error| CoreError::Message(friendly_transport(provider, &error.to_string())))?;
     let status = response.status();
     if status.is_success() {
+        if matches!(provider, ProviderId::Ollama | ProviderId::OllamaCloud) {
+            let text = response.text().await.unwrap_or_default();
+            let count = crate::studio::ollama_model_count(&text);
+            if count == 0 {
+                return Ok(
+                    "Connected, but no models are pulled yet. Pull one in the Ollama app, then try again."
+                        .into(),
+                );
+            }
+            let noun = if count == 1 { "model" } else { "models" };
+            return Ok(format!("Connected. {count} {noun} available."));
+        }
         return Ok(format!("Connected to {}.", provider.label()));
     }
     let text = response.text().await.unwrap_or_default();
@@ -801,5 +850,94 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(outcome.text, "Hello");
+    }
+
+    async fn serve_once(status: u16, body: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let response = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn ollama_local_streams_from_a_mock_and_reports_an_empty_list() {
+        let tags = r#"{"models":[{"name":"qwen2.5:7b","size":1000,"details":{"family":"qwen2"}}]}"#;
+        let origin = serve_once(200, tags).await;
+        let client = reqwest::Client::new();
+        let message = test_provider(&client, ProviderId::Ollama, &origin, "")
+            .await
+            .unwrap();
+        assert!(message.contains("1 model"));
+
+        let empty = serve_once(200, r#"{"models":[]}"#).await;
+        let message = test_provider(&client, ProviderId::Ollama, &empty, "")
+            .await
+            .unwrap();
+        assert!(message.contains("no models are pulled"));
+
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
+        });
+        let mut request = text_request(ProviderId::Ollama);
+        request.origin = format!("http://{addr}");
+        request.model = "qwen2.5:7b".into();
+        let outcome = stream_completion(&client, &request, "", &AtomicBool::new(false), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(outcome.text, "hi");
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[tokio::test]
+    async fn ollama_cloud_errors_come_from_the_mock_and_hide_the_key() {
+        let client = reqwest::Client::new();
+        let cases = [
+            (401, "rejected"),
+            (402, "credits"),
+            (404, "name"),
+            (429, "usage limit"),
+        ];
+        for (status, needle) in cases {
+            let origin = serve_once(status, r#"{"error":"bad key ollama-secret"}"#).await;
+            let error = test_provider(&client, ProviderId::OllamaCloud, &origin, "ollama-secret")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.to_lowercase().contains(needle), "{error}");
+            assert!(!error.contains("ollama-secret"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ollama_not_running_is_a_plain_message() {
+        let client = reqwest::Client::new();
+        let error = test_provider(&client, ProviderId::Ollama, "http://127.0.0.1:1", "")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Ollama is not running"), "{error}");
     }
 }

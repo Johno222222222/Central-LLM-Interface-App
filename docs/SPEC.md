@@ -15,7 +15,7 @@ Johno likes about 90 percent of the Locally Uncensored interface, especially the
 | Name | Central LLM Interface App |
 | Repo | Public GitHub repo Central-LLM-Interface-App |
 | Hardware | RTX 5070, 12 GB VRAM, Windows |
-| ComfyUI | Existing Desktop install at `C:\Users\borna\ComfyUI\Installs\ComfyUI\ComfyUI` |
+| ComfyUI | Existing Desktop install at `C:\Users\borna\AppData\Local\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI` |
 | Reference app | UE5 Systems Trainer, public repo Johno222222222/UE5-Systems-Trainer |
 | Direction | Player and user perspective, not micro hand-holding. Johno is new to C++ and UE5 and learns fast. This app is not a C++ project, but the same tone applies. |
 
@@ -52,7 +52,7 @@ Tauri 2 with a React and TypeScript UI. A native shell plus a web UI stays famil
 | Shell | Tauri 2 |
 | UI | React and TypeScript |
 | Local chat | Bundled llama.cpp llama-server (CUDA), auto-started, speaking its OpenAI-compatible API. A custom server URL in Settings is optional. |
-| Hosted chat | OpenAI, Anthropic, Gemini, DeepSeek, and OpenRouter as a catch-all |
+| Hosted chat | OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter as a catch-all, and Ollama Cloud |
 | Creative backend | The existing ComfyUI Desktop install, by host and port |
 | 3D preview | three.js, for `.glb` and `.gltf` |
 | Model search | Hugging Face, filtered to GGUF and fit |
@@ -61,7 +61,7 @@ Tauri 2 with a React and TypeScript UI. A native shell plus a web UI stays famil
 | Chat GGUFs | An app-managed folder, not the ComfyUI models folder |
 | Installer | A simple Windows installer with a Start menu shortcut and an uninstaller |
 
-llama.cpp is the default local runtime because GGUF files from Hugging Face are what Johno already uses, sampling and vision `mmproj` files are straightforward, and it does not add a second model manager. Ollama can be an optional backend later. If sampling is sent to Ollama, custom parameters go inside `options`. For OpenAI-compatible endpoints they go top-level.
+llama.cpp is the default local runtime because GGUF files from Hugging Face are what Johno already uses, sampling and vision `mmproj` files are straightforward, and it does not add a second model manager. Ollama is an extra backend: the local app at `http://127.0.0.1:11434`, and Ollama Cloud at `https://ollama.com` with a Bearer key named `OLLAMA_API_KEY` in the OS keychain. Chat uses the OpenAI-compatible `/v1` endpoint, so sampling stays top-level. A signed-in local Ollama app can also run cloud models under `:cloud` names.
 
 ## Architecture
 
@@ -73,7 +73,8 @@ App UI (React and TypeScript)
         v
 Tauri core (Rust)
         |-- Local runtime (llama.cpp, keychain, SQLite)
-        |-- Hosted services (cloud APIs and Hugging Face)
+        |-- Hosted services (cloud APIs, Ollama Cloud, and Hugging Face)
+        |-- Local Ollama (optional, OpenAI-compatible)
         +-- ComfyUI Desktop (HTTP and websocket)
 ```
 
@@ -288,6 +289,12 @@ interface AppSettings {
   comfyHost: string;
   comfyPort: number;
   comfyPath?: string;
+  imageModelsDir?: string; // older per-folder setting, migrated into comfyModelsDir
+  videoModelsDir?: string;
+  loraModelsDir?: string;
+  comfyModelsDir?: string; // one ComfyUI models root; blank detects ComfyUI-Shared\models
+  ollamaUrl?: string; // default http://127.0.0.1:11434
+  ollamaEnabled?: boolean;
   modelsDir: string; // app-managed chat GGUFs, not the ComfyUI folder
   outputDir: string;
   appearance: "system" | "light" | "dark";
@@ -306,7 +313,7 @@ Each slice below is meant to be one cloud-agent run. Stop when that slice's acce
 | v0.1.3 | App awareness: read the app and approve setting changes | 1 |
 | v0.1.4 | Response timers, before Create | 1 |
 | v0.2 | Create with ComfyUI import | 4 |
-| v0.3 | Models browser | 2 |
+| v0.3 | Models browser, Ollama, and Create import fixes | 1 |
 | Later | Benchmark, voice, code, desktop control, then Mac and Linux | As needed |
 | Last | Smart context helper | 1 |
 
@@ -402,11 +409,17 @@ Looking is the screenshot tool from v0.1.1, used on purpose so the model can see
 
 **0.2.4 3D viewer.** A three.js viewer for `.glb` and `.gltf` outputs from Create, 3D, plus a reveal-in-folder action. Done when a mesh from a run can be rotated and zoomed in the app.
 
+Built-in recipes (Generate, Edit, Animate, and the rest) stay later. This slice is the connection, import, generated controls, a run, and the 3D viewer.
+
+Import skips frontend-only nodes (`MarkdownNote`, `Note`, `PrimitiveNode`, `Reroute`, and groups). Queueing does not convert the workflow itself. A hidden view of the running ComfyUI page calls that page's own `app.graphToPrompt`, the same function the Queue button uses, so PrimitiveNode, Reroute, subgraphs, and V3 widgets are handled by ComfyUI. The form is then built from that API prompt. Prompts and media inputs are shown first. Model file pickers stay under Advanced. A rejected run shows ComfyUI's `node_errors` in plain English.
+
 ### v0.3 Models
 
-**0.3.1 Installed list.** List installed chat GGUFs and, when folders are configured, Image, Video, and LoRA files, with size, quant, and source path. Chat GGUFs get a fit badge. Done when an installed local chat model shows up here and in the chat picker.
+**0.3.1 Installed list.** One ComfyUI models folder, not a path per category. Detect `ComfyUI-Shared\models` first, then `extra_model_paths.yaml` or the Desktop config, then the install `models` folder. Show the root, a Change button, and per-category counts and sizes. Real file sizes only; empty `put_*_here` placeholders are skipped. Chat GGUFs in the app models folder are listed with size, a 12 GB fit badge, the same tags as Ollama, and Delete. TTS and embedding GGUFs such as chatterbox get a "Not a chat model" tag and stay out of the chat picker. Hugging Face downloads save in the app models folder, with an Open folder button. The Hugging Face hub cache can be shown read-only. Done when a GGUF in the app folder shows up here, a chat GGUF is in the picker, and ComfyUI's shared models folder is the one being summarized.
 
-**0.3.2 Get new, from Hugging Face.** Search GGUF chat models, with size buckets, the category filters listed above, a quant picker, and an optional vision mmproj add-on. Show Runs on your PC or Tight fit for 12 GB. Do not default to IQ2. Done when Johno can search, see a fit badge, download a small GGUF into the app's models folder (not the ComfyUI folder), and pick it in chat.
+**0.3.2 Get new, from Hugging Face.** Search GGUF chat models, with size buckets, the category filters listed above, a quant picker, and an optional vision mmproj add-on. Show Runs on your PC or Tight fit for 12 GB. Do not default to IQ2. Done when Johno can search, see a fit badge, download a small GGUF into the app's models folder (`%APPDATA%\app.central-llm-interface\models`, not the ComfyUI folder), and pick it in chat.
+
+**Ollama, pulled forward from Later.** Settings has a local Ollama section: base URL (default `http://127.0.0.1:11434`), an enable toggle, and Test connection. Installed models come from `/api/tags` and show in the chat picker by family. Chat streams through the OpenAI-compatible `/v1` endpoint. No key. "Ollama is not running" and "no models are pulled yet" are plain messages. Ollama Cloud uses `https://ollama.com`, `Authorization: Bearer`, and the key `OLLAMA_API_KEY` in the OS keychain (never plaintext, never logged, Rust side only). Cloud models come from `https://ollama.com/api/tags`. `glm-5.3-flash` is the suggested default. HTTP 401, 402, 404, and 429 map to a bad key, a need for credits, a wrong model name, and a usage limit. The same Settings note says a signed-in local Ollama app can run cloud models as `:cloud` tags.
 
 ### Later
 
@@ -418,7 +431,6 @@ Looking is the screenshot tool from v0.1.1, used on purpose so the model can see
 - Plugins: Persona, group chat, Caveman, Neurons, and reverse engineering.
 - Think, reasoning effort, Phone, and Small-Model.
 - Built-in Create recipes, once import is reliable: Image tools, Video and 3D Generate modes (text, image, and multiview), plus Animate, Extend, and the rest of the agreed sub-options.
-- Optional Ollama backend.
 - Desktop look-around and control: screenshots first, then mouse and keyboard with approval of each action.
 - macOS and Linux, near the end, not right after v0.1.
 
@@ -435,7 +447,7 @@ Done when a local chat that runs out of context either continues in a larger win
 ## Decisions
 
 1. App name: Central LLM Interface App.
-2. Stack: Tauri 2 with React and TypeScript, llama.cpp as the default local runtime, and Ollama later. Decided by Jules, changeable. Rationale: Tauri stays lighter than Electron while local models and ComfyUI already use memory, and llama.cpp runs the GGUF files Johno already uses without adding a second model manager.
+2. Stack: Tauri 2 with React and TypeScript, llama.cpp as the default local runtime, and Ollama as an extra local and cloud backend. Decided by Jules, changeable. Rationale: Tauri stays lighter than Electron while local models and ComfyUI already use memory, and llama.cpp runs the GGUF files Johno already uses without adding a second model manager.
 3. Bundle a CUDA llama-server with the app and auto-start it. Settings can still point at a custom server URL. Decided by Jules, changeable. Rationale: a simple Windows installer should just work, without a separate llama.cpp setup, and a Settings override still covers an existing server.
 4. GitHub repo named after the app, Central-LLM-Interface-App, and public.
 5. Windows only for now. macOS and Linux are one of the very last steps, not part of v0.1 and not the step right after it.

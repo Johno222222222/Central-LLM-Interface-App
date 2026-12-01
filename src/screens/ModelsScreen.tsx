@@ -1,0 +1,415 @@
+import { useEffect, useMemo, useState } from "react";
+import { api, isTauri } from "../api";
+import type { AppSettings, CatalogModel, HfCacheView, HfFile, HfRepo, WeightFile } from "../types";
+
+const CATEGORIES = ["Agent/tools", "Sees images", "Coding", "Reasoning", "Small and fast"];
+const BUCKETS = [
+  { id: "any", label: "Any size" },
+  { id: "under4", label: "Under 4 GB" },
+  { id: "4to8", label: "4–8 GB" },
+  { id: "8to12", label: "8–12 GB" },
+  { id: "over12", label: "Over 12 GB" },
+];
+
+function formatBytes(size: number): string {
+  if (!size) return "size unknown";
+  const gb = size / 1024 ** 3;
+  if (gb >= 1) return `${gb.toFixed(1)} GB`;
+  return `${Math.max(1, Math.round(size / 1024 ** 2))} MB`;
+}
+
+function fitLabel(size: number): string {
+  if (!size) return "";
+  if (size <= 8 * 1024 ** 3) return "Runs on your PC";
+  if (size <= 10 * 1024 ** 3) return "Tight fit";
+  return "Too big for 12 GB";
+}
+
+function quantOf(name: string): string {
+  const match = name.toUpperCase().match(/Q\d_K_[MS]|Q\d_0|Q8_0|IQ\d_[A-Z0-9]+|BF16|F16/);
+  return match?.[0] ?? "";
+}
+
+function bucketOf(size: number): string {
+  if (!size) return "any";
+  const gb = size / 1024 ** 3;
+  if (gb < 4) return "under4";
+  if (gb < 8) return "4to8";
+  if (gb <= 12) return "8to12";
+  return "over12";
+}
+
+export function ModelsScreen() {
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [models, setModels] = useState<CatalogModel[]>([]);
+  const [weights, setWeights] = useState<WeightFile[]>([]);
+  const [query, setQuery] = useState("qwen");
+  const [repos, setRepos] = useState<HfRepo[]>([]);
+  const [selected, setSelected] = useState<HfRepo | null>(null);
+  const [file, setFile] = useState("");
+  const [alsoVision, setAlsoVision] = useState(false);
+  const [categories, setCategories] = useState<string[]>([]);
+  const [bucket, setBucket] = useState("any");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<CatalogModel | null>(null);
+  const [cache, setCache] = useState<HfCacheView | null>(null);
+
+  async function reload() {
+    try {
+      const [nextSettings, nextModels, nextWeights] = await Promise.all([
+        api.getSettings(),
+        api.listModels(),
+        api.listWeightFiles(),
+      ]);
+      setSettings(nextSettings);
+      setModels(nextModels);
+      setWeights(nextWeights);
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : "Could not read the models folder.");
+    } finally {
+      setLoaded(true);
+    }
+  }
+
+  useEffect(() => {
+    void reload();
+  }, []);
+
+  const local = models.filter((model) => model.provider === "local" && model.installed);
+  const ollama = models.filter((model) => model.provider === "ollama");
+  const weightGroups = useMemo(() => summarizeWeights(weights), [weights]);
+
+  const visible = useMemo(() => {
+    return repos.filter((repo) => {
+      if (categories.length > 0 && !categories.every((item) => repo.categories.includes(item))) return false;
+      const chosen = repo.files.find((item) => item.name === repo.defaultFile) ?? repo.files.find((item) => !item.vision);
+      if (bucket !== "any" && chosen && bucketOf(chosen.sizeBytes) !== bucket && chosen.sizeBytes) return false;
+      return true;
+    });
+  }, [repos, categories, bucket]);
+
+  async function search() {
+    setBusy(true);
+    setNotice("");
+    try {
+      const found = await api.searchHub(`${query} ${categories.join(" ")}`.trim());
+      setRepos(found);
+      setSelected(null);
+      if (found.length === 0) setNotice("No GGUF models matched that search.");
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : "Hugging Face search failed. Earlier results are still listed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openRepo(repo: HfRepo) {
+    setSelected(repo);
+    setFile(repo.defaultFile);
+    setAlsoVision(false);
+    if (repo.files.length === 0) {
+      try {
+        const full = await api.hubModel(repo.id);
+        setSelected(full);
+        setFile(full.defaultFile);
+      } catch (reason) {
+        setNotice(reason instanceof Error ? reason.message : "Could not load that model's files.");
+      }
+    }
+  }
+
+  async function download() {
+    if (!selected || !file) return;
+    setBusy(true);
+    setNotice("");
+    try {
+      const saved = await api.downloadModel(selected.id, file);
+      const vision = selected.files.find((item) => item.vision);
+      if (alsoVision && vision) {
+        await api.downloadModel(selected.id, vision.name);
+      }
+      await reload();
+      setNotice(`Saved to the app models folder. It is now in the chat picker. ${saved}`);
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : "The download stopped.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeOllama(model: CatalogModel) {
+    setPendingDelete(null);
+    try {
+      await api.deleteOllamaModel(model.name);
+      await reload();
+      const freed = formatBytes(model.sizeBytes ?? 0);
+      setNotice(model.sizeBytes ? `Freed ${freed}.` : `Removed ${model.name}.`);
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : "Ollama could not delete that model.");
+    }
+  }
+
+  async function removeLocal(model: CatalogModel) {
+    setPendingDelete(null);
+    try {
+      const freed = await api.deleteLocalModel(model.id);
+      await reload();
+      setNotice(freed ? `Freed ${formatBytes(freed)}.` : `Removed ${model.name}.`);
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : "Could not delete that file.");
+    }
+  }
+
+  async function changeComfyRoot() {
+    if (!settings) return;
+    if (!isTauri()) {
+      setNotice(settings.comfyModelsDir || "Choose the ComfyUI models folder from the installed app.");
+      return;
+    }
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({ directory: true, multiple: false });
+    if (typeof picked !== "string") return;
+    const next = await api.saveSettings({ ...settings, comfyModelsDir: picked });
+    setSettings(next);
+    setWeights(await api.listWeightFiles());
+  }
+
+  async function openPath(path: string) {
+    if (!isTauri()) {
+      setNotice(path);
+      return;
+    }
+    const { openPath: openFolder } = await import("@tauri-apps/plugin-opener");
+    await openFolder(path);
+  }
+
+  async function showCache() {
+    try {
+      setCache(await api.listHfCache());
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : "Could not read the Hugging Face cache.");
+    }
+  }
+
+  const chosenFile: HfFile | undefined = selected?.files.find((item) => item.name === file);
+  const visionFile = selected?.files.find((item) => item.vision);
+
+  return (
+    <main className="page models-page">
+      <h1>Models</h1>
+      <section className="card">
+        <h2>Hugging Face / local GGUF</h2>
+        <p className="hint">
+          Downloads save in the app models folder
+          {settings ? ` (${settings.modelsDir})` : ""}, not in ComfyUI.
+        </p>
+        {settings ? (
+          <button type="button" className="secondary" onClick={() => void openPath(settings.modelsDir)}>
+            Open folder
+          </button>
+        ) : null}
+        {!loaded ? (
+          <p className="muted">Checking the models folder…</p>
+        ) : local.length === 0 ? (
+          <p className="muted">No GGUF files in {settings?.modelsDir || "the app models folder"}.</p>
+        ) : (
+          <ul className="model-list">
+            {local.map((model) => (
+              <li key={model.id}>
+                <strong>{model.name}</strong>
+                <TagList tags={model.tags} />
+                <span>{formatBytes(model.sizeBytes ?? 0)}</span>
+                {fitLabel(model.sizeBytes ?? 0) ? <span className="fit">{fitLabel(model.sizeBytes ?? 0)}</span> : null}
+                <button type="button" className="secondary" onClick={() => setPendingDelete(model)}>
+                  Delete
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <button type="button" className="secondary" onClick={() => void showCache()}>
+          {cache ? "Refresh Hugging Face cache" : "Show Hugging Face cache"}
+        </button>
+        {cache ? (
+          <p className="hint">
+            Read only. {cache.path} holds {formatBytes(cache.bytes)} from other tools. This app does not delete that cache.
+            {cache.repos.slice(0, 8).map((repo) => ` ${repo.name} ${formatBytes(repo.bytes)}.`)}
+          </p>
+        ) : null}
+        <h3>Ollama</h3>
+        {ollama.length === 0 ? (
+          <p className="muted">No local Ollama models. Start Ollama, pull a model, and turn it on in Settings.</p>
+        ) : (
+          <ul className="model-list">
+            {ollama.map((model) => (
+              <li key={model.id}>
+                <strong>{model.name}</strong>
+                <TagList tags={model.tags} />
+                <span>{model.family}</span>
+                <span>{formatBytes(model.sizeBytes ?? 0)}</span>
+                <button type="button" className="secondary" onClick={() => setPendingDelete(model)}>
+                  Delete
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {pendingDelete ? (
+          <div className="approval-card">
+            <strong>Delete {pendingDelete.name}?</strong>
+            <p>
+              This removes {pendingDelete.name} ({formatBytes(pendingDelete.sizeBytes ?? 0)})
+              {pendingDelete.provider === "ollama" ? " from the local Ollama app." : " from the app models folder."}
+            </p>
+            <div className="choice-row">
+              <button
+                type="button"
+                className="primary"
+                onClick={() => void (pendingDelete.provider === "ollama" ? removeOllama(pendingDelete) : removeLocal(pendingDelete))}
+              >
+                Delete
+              </button>
+              <button type="button" className="secondary" onClick={() => setPendingDelete(null)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : null}
+        <h3>ComfyUI models</h3>
+        <p className="hint">{settings?.comfyModelsDir || "Looking for ComfyUI-Shared\\models"}</p>
+        <div className="choice-row">
+          <button type="button" className="secondary" onClick={() => void changeComfyRoot()}>
+            Change
+          </button>
+          {settings?.comfyModelsDir ? (
+            <button type="button" className="secondary" onClick={() => void openPath(settings.comfyModelsDir)}>
+              Open folder
+            </button>
+          ) : null}
+        </div>
+        {weightGroups.length === 0 ? (
+          <p className="muted">No model files in that folder.</p>
+        ) : (
+          weightGroups.map((category) => (
+            <details key={category.kind}>
+              <summary>
+                {category.kind} · {category.count} {category.count === 1 ? "file" : "files"} · {formatBytes(category.bytes)}
+              </summary>
+              <ul className="model-list">
+                {category.files.map((file) => (
+                  <li key={file.path}>
+                    <strong>{file.name}</strong>
+                    <span>{formatBytes(file.sizeBytes)}</span>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ))
+        )}
+      </section>
+
+      <section className="card">
+        <h2>Get new</h2>
+        <p className="hint">
+          Search Hugging Face for GGUF files. A download goes into the app models folder
+          {settings ? ` (${settings.modelsDir})` : ""}, not into ComfyUI. IQ2 is listed, but the picker starts at Q4_K_M or the next higher quant.
+        </p>
+        <div className="button-row">
+          <input aria-label="Search Hugging Face" value={query} onChange={(event) => setQuery(event.target.value)} />
+          <button type="button" className="primary" disabled={busy} onClick={() => void search()}>
+            Search
+          </button>
+        </div>
+        <div className="chip-row">
+          {CATEGORIES.map((item) => (
+            <button
+              key={item}
+              type="button"
+              className={categories.includes(item) ? "chip on" : "chip"}
+              onClick={() =>
+                setCategories((current) => (current.includes(item) ? current.filter((name) => name !== item) : [...current, item]))
+              }
+            >
+              {item}
+            </button>
+          ))}
+        </div>
+        <label className="field">
+          Size
+          <select value={bucket} onChange={(event) => setBucket(event.target.value)}>
+            {BUCKETS.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <ul className="model-list">
+          {visible.map((repo) => (
+            <li key={repo.id}>
+              <button type="button" className="linkish" onClick={() => void openRepo(repo)}>
+                <strong>{repo.id}</strong>
+              </button>
+              <span>{repo.categories.join(" · ") || repo.pipeline || "GGUF"}</span>
+              <span>{repo.defaultFile ? fitLabel(repo.files.find((item) => item.name === repo.defaultFile)?.sizeBytes ?? 0) : ""}</span>
+            </li>
+          ))}
+        </ul>
+        {selected ? (
+          <div className="download-box">
+            <h3>{selected.id}</h3>
+            <label className="field">
+              Quant
+              <select value={file} onChange={(event) => setFile(event.target.value)}>
+                {selected.files.filter((item) => !item.vision).map((item) => (
+                  <option key={item.name} value={item.name}>
+                    {quantOf(item.name) || item.quant} · {item.name} · {formatBytes(item.sizeBytes)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {chosenFile ? <p className={fitLabel(chosenFile.sizeBytes) === "Too big for 12 GB" ? "hint" : "status-ok"}>{fitLabel(chosenFile.sizeBytes) || "Size unknown"} for 12 GB.</p> : null}
+            {visionFile ? (
+              <label className="check">
+                <input type="checkbox" checked={alsoVision} onChange={(event) => setAlsoVision(event.target.checked)} />
+                Also download the vision projector ({visionFile.name})
+              </label>
+            ) : null}
+            <button type="button" className="primary" disabled={busy || !file} onClick={() => void download()}>
+              Download into the app models folder
+            </button>
+          </div>
+        ) : null}
+        {notice ? <p className="hint">{notice}</p> : null}
+      </section>
+    </main>
+  );
+}
+
+function summarizeWeights(files: WeightFile[]) {
+  const groups = new Map<string, { kind: string; count: number; bytes: number; files: WeightFile[] }>();
+  for (const file of files) {
+    const current = groups.get(file.kind) ?? { kind: file.kind, count: 0, bytes: 0, files: [] };
+    current.count += 1;
+    current.bytes += file.sizeBytes;
+    current.files.push(file);
+    groups.set(file.kind, current);
+  }
+  return [...groups.values()].sort((a, b) => a.kind.localeCompare(b.kind));
+}
+
+function TagList({ tags }: { tags?: string[] }) {
+  if (!tags || tags.length === 0) return null;
+  return (
+    <span className="chip-row">
+      {tags.map((tag) => (
+        <span key={tag} className="chip">
+          {tag}
+        </span>
+      ))}
+    </span>
+  );
+}
+

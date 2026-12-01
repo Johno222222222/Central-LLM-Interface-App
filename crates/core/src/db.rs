@@ -6,8 +6,8 @@ use uuid::Uuid;
 use std::collections::HashMap;
 
 use crate::{
-    AppSettings, Attachment, Chat, ChatMessage, ChatSettings, ChatSummary, CoreError, FeedbackEntry,
-    ProviderId,
+    AppSettings, Attachment, Chat, ChatMessage, ChatSettings, ChatSummary, CoreError, CreateOutput,
+    CreateRun, FeedbackEntry, ProviderId, StoredWorkflow,
 };
 
 pub fn now_stamp() -> String {
@@ -120,11 +120,61 @@ impl Store {
             "thinking_finished_at",
             "thinking_finished_at TEXT NOT NULL DEFAULT ''",
         )?;
+        self.ensure_column(
+            "settings",
+            "ollama_url",
+            "ollama_url TEXT NOT NULL DEFAULT 'http://127.0.0.1:11434'",
+        )?;
+        self.ensure_column(
+            "settings",
+            "ollama_enabled",
+            "ollama_enabled INTEGER NOT NULL DEFAULT 1",
+        )?;
+        self.ensure_column(
+            "settings",
+            "image_models_dir",
+            "image_models_dir TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "settings",
+            "video_models_dir",
+            "video_models_dir TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "settings",
+            "lora_models_dir",
+            "lora_models_dir TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "settings",
+            "comfy_models_dir",
+            "comfy_models_dir TEXT NOT NULL DEFAULT ''",
+        )?;
         self.conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS model_prefs (
                 model_id TEXT PRIMARY KEY,
                 context_length INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS workflows (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                format TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                inputs_json TEXT NOT NULL,
+                outputs_json TEXT NOT NULL,
+                missing_json TEXT NOT NULL,
+                graph_path TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS create_runs (
+                id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                error TEXT NOT NULL,
+                outputs_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS feedback (
                 id TEXT PRIMARY KEY,
@@ -140,26 +190,47 @@ impl Store {
         let count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM settings", [], |row| row.get(0))?;
+        self.ensure_column(
+            "workflows",
+            "missing_files",
+            "missing_files TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        self.ensure_column(
+            "workflows",
+            "sort_order",
+            "sort_order INTEGER NOT NULL DEFAULT 0",
+        )?;
         if count == 0 {
             self.save_settings(defaults)?;
         }
+        self.conn.execute(
+            "UPDATE settings SET comfy_path = ?1 WHERE comfy_path = ?2",
+            rusqlite::params![crate::COMFY_DEFAULT_PATH, crate::COMFY_PREVIOUS_PATH],
+        )?;
         Ok(())
     }
 
     pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
         self.conn.query_row(
-            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json FROM settings WHERE id = 1",
+            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir FROM settings WHERE id = 1",
             [],
             |row| {
                 let appearance: String = row.get(6)?;
                 let extra: String = row.get(9)?;
                 let folders: String = row.get(10)?;
                 let mcp: String = row.get(11)?;
+                let enabled: i64 = row.get(13)?;
                 Ok(AppSettings {
                     llama_server_url: row.get(0)?,
                     comfy_host: row.get(1)?,
                     comfy_port: row.get(2)?,
                     comfy_path: row.get(3)?,
+                    image_models_dir: row.get(14)?,
+                    video_models_dir: row.get(15)?,
+                    lora_models_dir: row.get(16)?,
+                    comfy_models_dir: row.get(17)?,
+                    ollama_url: row.get(12)?,
+                    ollama_enabled: enabled != 0,
                     models_dir: row.get(4)?,
                     output_dir: row.get(5)?,
                     appearance: parse_appearance(&appearance),
@@ -175,8 +246,8 @@ impl Store {
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
         self.conn.execute(
-            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                 llama_server_url = excluded.llama_server_url,
                 comfy_host = excluded.comfy_host,
@@ -189,7 +260,13 @@ impl Store {
                 gpu_layers = excluded.gpu_layers,
                 extra_model_dirs = excluded.extra_model_dirs,
                 approved_folders = excluded.approved_folders,
-                mcp_servers_json = excluded.mcp_servers_json",
+                mcp_servers_json = excluded.mcp_servers_json,
+                ollama_url = excluded.ollama_url,
+                ollama_enabled = excluded.ollama_enabled,
+                image_models_dir = excluded.image_models_dir,
+                video_models_dir = excluded.video_models_dir,
+                lora_models_dir = excluded.lora_models_dir,
+                comfy_models_dir = excluded.comfy_models_dir",
             params![
                 settings.llama_server_url,
                 settings.comfy_host,
@@ -203,6 +280,12 @@ impl Store {
                 serde_json::to_string(&settings.extra_model_dirs).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(&settings.approved_folders).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(&settings.mcp_servers).unwrap_or_else(|_| "[]".into()),
+                settings.ollama_url,
+                if settings.ollama_enabled { 1 } else { 0 },
+                settings.image_models_dir,
+                settings.video_models_dir,
+                settings.lora_models_dir,
+                settings.comfy_models_dir,
             ],
         )?;
         Ok(())
@@ -570,6 +653,138 @@ impl Store {
             .execute(&format!("ALTER TABLE {table} ADD COLUMN {definition}"), [])?;
         Ok(())
     }
+}
+
+impl Store {
+    pub fn insert_workflow(&self, workflow: &StoredWorkflow) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO workflows (id, name, format, kind, tags_json, inputs_json, outputs_json, missing_json, graph_path, created_at, missing_files, sort_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                workflow.id,
+                workflow.name,
+                workflow.format,
+                workflow.kind,
+                serde_json::to_string(&workflow.tags)?,
+                serde_json::to_string(&workflow.inputs)?,
+                serde_json::to_string(&workflow.outputs)?,
+                serde_json::to_string(&workflow.missing_nodes)?,
+                workflow.graph_path,
+                workflow.created_at,
+                serde_json::to_string(&workflow.missing_files)?,
+                workflow.sort_order,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_workflows(&self) -> Result<Vec<StoredWorkflow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, format, kind, tags_json, inputs_json, outputs_json, missing_json, graph_path, created_at, missing_files, sort_order
+             FROM workflows ORDER BY sort_order ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map([], workflow_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn set_workflow_tags(&self, id: &str, tags: &[String]) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE workflows SET tags_json = ?1 WHERE id = ?2",
+            params![serde_json::to_string(tags)?, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn move_workflow(&self, id: &str, direction: i64) -> Result<(), CoreError> {
+        let workflows = self.list_workflows()?;
+        let Some(index) = workflows.iter().position(|item| item.id == id) else {
+            return Ok(());
+        };
+        let other = if direction < 0 { index.checked_sub(1) } else { index.checked_add(1).filter(|item| *item < workflows.len()) };
+        let Some(other) = other else { return Ok(()) };
+        let left = &workflows[index];
+        let right = &workflows[other];
+        let left_order = if left.sort_order == right.sort_order { other as i64 } else { right.sort_order };
+        let right_order = if left.sort_order == right.sort_order { index as i64 } else { left.sort_order };
+        self.conn.execute("UPDATE workflows SET sort_order = ?1 WHERE id = ?2", params![left_order, left.id])?;
+        self.conn.execute("UPDATE workflows SET sort_order = ?1 WHERE id = ?2", params![right_order, right.id])?;
+        Ok(())
+    }
+
+    pub fn next_workflow_order(&self) -> Result<i64, CoreError> {
+        let value: i64 = self.conn.query_row("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM workflows", [], |row| row.get(0))?;
+        Ok(value)
+    }
+
+    pub fn delete_workflow(&self, id: &str) -> Result<(), CoreError> {
+        self.conn.execute("DELETE FROM workflows WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn insert_run(&self, run: &CreateRun) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO create_runs (id, workflow_id, status, error, outputs_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                run.id,
+                run.workflow_id,
+                run.status,
+                run.error,
+                serde_json::to_string(&run.outputs)?,
+                run.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_run(&self, id: &str, status: &str, error: &str, outputs: &[CreateOutput]) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE create_runs SET status = ?1, error = ?2, outputs_json = ?3 WHERE id = ?4",
+            params![status, error, serde_json::to_string(outputs)?, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_runs(&self, workflow_id: &str) -> Result<Vec<CreateRun>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, workflow_id, status, error, outputs_json, created_at FROM create_runs
+             WHERE workflow_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![workflow_id], |row| {
+            let outputs: String = row.get(4)?;
+            Ok(CreateRun {
+                id: row.get(0)?,
+                workflow_id: row.get(1)?,
+                status: row.get(2)?,
+                error: row.get(3)?,
+                outputs: serde_json::from_str(&outputs).unwrap_or_default(),
+                created_at: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+}
+
+fn workflow_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredWorkflow> {
+    let tags: String = row.get(4)?;
+    let inputs: String = row.get(5)?;
+    let outputs: String = row.get(6)?;
+    let missing: String = row.get(7)?;
+    let files: String = row.get(10).unwrap_or_else(|_| "[]".into());
+    Ok(StoredWorkflow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        format: row.get(2)?,
+        kind: row.get(3)?,
+        tags: serde_json::from_str(&tags).unwrap_or_default(),
+        inputs: serde_json::from_str(&inputs).unwrap_or_default(),
+        outputs: serde_json::from_str(&outputs).unwrap_or_default(),
+        missing_nodes: serde_json::from_str(&missing).unwrap_or_default(),
+        missing_files: serde_json::from_str(&files).unwrap_or_default(),
+        graph_path: row.get(8)?,
+        created_at: row.get(9)?,
+        sort_order: row.get(11).unwrap_or(0),
+    })
 }
 
 fn appearance_name(appearance: crate::Appearance) -> &'static str {

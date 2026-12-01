@@ -74,7 +74,12 @@ pub fn parse_sse_block(provider: ProviderId, block: &str) -> Vec<StreamPiece> {
     match provider {
         ProviderId::Anthropic => pieces_from_anthropic(&value),
         ProviderId::Gemini => pieces_from_gemini(&value),
-        ProviderId::Local | ProviderId::Openai | ProviderId::Deepseek | ProviderId::Openrouter => {
+        ProviderId::Local
+        | ProviderId::Ollama
+        | ProviderId::OllamaCloud
+        | ProviderId::Openai
+        | ProviderId::Deepseek
+        | ProviderId::Openrouter => {
             pieces_from_openai(&value)
         }
     }

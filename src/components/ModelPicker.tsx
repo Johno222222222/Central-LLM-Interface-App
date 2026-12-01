@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { api } from "../api";
-import { groupModels, providerLabel } from "../lib/chatText";
+import { chatPickerModels, groupModels, providerLabel } from "../lib/chatText";
 import type { CatalogModel, ProviderId } from "../types";
 
 export function ModelPicker({
@@ -24,9 +24,10 @@ export function ModelPicker({
   const selected = models.find((model) => model.id === selectedId);
   const groups = useMemo(() => {
     const needle = query.trim().toLowerCase();
+    const visible = chatPickerModels(models);
     const filtered = needle
-      ? models.filter((model) => `${model.name} ${model.family}`.toLowerCase().includes(needle))
-      : models;
+      ? visible.filter((model) => `${model.name} ${model.family}`.toLowerCase().includes(needle))
+      : visible;
     return groupModels(filtered);
   }, [models, query]);
 

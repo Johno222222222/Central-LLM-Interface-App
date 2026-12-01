@@ -1,4 +1,6 @@
 mod app_tools;
+mod comfy_client;
+mod comfy_frontend;
 mod commands;
 mod keychain;
 mod runtime;
@@ -107,6 +109,9 @@ pub fn run() {
             commands::restart_runtime,
             commands::set_models_dir,
             commands::list_models,
+            commands::delete_ollama_model,
+            commands::delete_local_model,
+            commands::list_hf_cache,
             commands::refresh_hosted_models,
             commands::unload_all_models,
             commands::list_chats,
@@ -131,6 +136,21 @@ pub fn run() {
             commands::save_web_search_key,
             commands::clear_web_search_key,
             commands::test_web_search,
+            commands::list_weight_files,
+            commands::search_hub,
+            commands::hub_model,
+            commands::download_model,
+            comfy_client::comfy_status,
+            comfy_client::import_workflow,
+            comfy_client::list_workflows,
+            comfy_client::set_workflow_tags,
+            comfy_client::delete_workflow,
+            comfy_client::import_workflow_folder,
+            comfy_client::move_workflow,
+            comfy_client::list_create_runs,
+            comfy_client::run_workflow,
+            comfy_client::install_node_pack,
+            comfy_client::reveal_in_folder,
         ])
         .build(tauri::generate_context!())
         .expect("Central LLM Interface App failed to start")

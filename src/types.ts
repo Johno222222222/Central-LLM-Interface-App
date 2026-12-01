@@ -1,5 +1,7 @@
 export type ProviderId =
   | "local"
+  | "ollama"
+  | "ollama-cloud"
   | "openai"
   | "anthropic"
   | "gemini"
@@ -58,6 +60,12 @@ export interface AppSettings {
   comfyHost: string;
   comfyPort: number;
   comfyPath: string;
+  imageModelsDir: string;
+  videoModelsDir: string;
+  loraModelsDir: string;
+  comfyModelsDir: string;
+  ollamaUrl: string;
+  ollamaEnabled: boolean;
   modelsDir: string;
   outputDir: string;
   appearance: Appearance;
@@ -121,6 +129,84 @@ export interface CatalogModel {
   contextMax?: number;
   contextAuto?: number;
   mmprojPath?: string | null;
+  sizeBytes?: number;
+  tags?: string[];
+  chatCapable?: boolean;
+}
+
+export interface HfCacheRepo {
+  name: string;
+  bytes: number;
+}
+
+export interface HfCacheView {
+  path: string;
+  bytes: number;
+  repos: HfCacheRepo[];
+}
+
+export type CreateKind = "image" | "video" | "music" | "3d";
+
+export interface WorkflowInput {
+  nodeId: string;
+  name: string;
+  kind: string;
+  label: string;
+  defaultValue: unknown;
+  min?: number | null;
+  max?: number | null;
+  options: string[];
+  advanced?: boolean;
+  targets?: { nodeId: string; name: string }[];
+}
+
+export interface WorkflowOutput {
+  nodeId: string;
+  kind: string;
+}
+
+export interface StoredWorkflow {
+  id: string;
+  name: string;
+  format: string;
+  kind: CreateKind | string;
+  tags: string[];
+  inputs: WorkflowInput[];
+  outputs: WorkflowOutput[];
+  missingNodes: string[];
+  missingFiles?: string[];
+  graphPath: string;
+  createdAt: string;
+}
+
+export interface CreateOutput {
+  filename: string;
+  kind: string;
+  path: string;
+}
+
+export interface CreateRun {
+  id: string;
+  workflowId: string;
+  status: string;
+  error: string;
+  outputs: CreateOutput[];
+  createdAt: string;
+}
+
+export interface ComfyStatus {
+  connected: boolean;
+  detail: string;
+  nodeCount: number;
+}
+
+export interface CreateProgress {
+  runId: string;
+  status: string;
+  value: number;
+  max: number;
+  node: string;
+  message: string;
 }
 
 export interface ProviderStatus {
@@ -167,7 +253,31 @@ export interface SendStarted {
   title: string;
 }
 
+export interface WeightFile {
+  kind: "image" | "video" | "lora" | string;
+  name: string;
+  path: string;
+  sizeBytes: number;
+}
+
+export interface HfFile {
+  name: string;
+  sizeBytes: number;
+  quant: string;
+  vision: boolean;
+}
+
+export interface HfRepo {
+  id: string;
+  downloads: number;
+  pipeline: string;
+  categories: string[];
+  files: HfFile[];
+  defaultFile: string;
+}
+
 export const PROVIDERS: { id: ProviderId; label: string; hint: string }[] = [
+  { id: "ollama-cloud", label: "Ollama Cloud", hint: "ollama.com · key stays in Windows Credential Manager" },
   { id: "openai", label: "OpenAI", hint: "api.openai.com" },
   { id: "anthropic", label: "Anthropic", hint: "api.anthropic.com" },
   { id: "gemini", label: "Gemini", hint: "Google AI Studio" },

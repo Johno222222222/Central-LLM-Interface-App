@@ -4,7 +4,8 @@ import { contextSteps, MessageView } from "../components/MessageView";
 import { ToolsMenu } from "../components/ToolsMenu";
 import { ModelPicker } from "../components/ModelPicker";
 import { SamplingPopover } from "../components/SamplingPopover";
-import { cycleEffort, effortLabel, estimateTokens, formatContext } from "../lib/chatText";
+import { askDelete, deleteAfterYes } from "../lib/confirm";
+import { assistantErrorText, chatPickerModels, cycleEffort, effortLabel, estimateTokens, formatContext } from "../lib/chatText";
 import type { Attachment, CatalogModel, Chat, ChatMessage, ChatSummary } from "../types";
 
 export function ChatScreen() {
@@ -78,7 +79,7 @@ export function ChatScreen() {
               message.id === event.messageId
                 ? {
                     ...message,
-                    content: event.status === "error" && event.error && !message.content ? event.error : message.content,
+                    content: assistantErrorText(message.content, event.status || "", event.error),
                     status: event.status || (event.cancelled ? "stopped" : "done"),
                     stopReason: event.stopReason || "",
                     finishedAt: event.finishedAt || new Date().toISOString(),
@@ -136,7 +137,7 @@ export function ChatScreen() {
 
   async function newChat() {
     const provider = chat?.provider ?? "local";
-    const modelId = chat?.modelId || models.find((model) => model.provider === "local")?.id || "";
+    const modelId = chat?.modelId || chatPickerModels(models).find((model) => model.provider === "local")?.id || "";
     const created = await api.createChat(provider, modelId);
     setChats((list) => [created, ...list.filter((item) => item.id !== created.id)]);
     setChat(created);
@@ -145,8 +146,10 @@ export function ChatScreen() {
   }
 
   async function removeChat(id: string) {
-    if (!window.confirm("Delete this chat?")) return;
-    await api.deleteChat(id);
+    const removed = await deleteAfterYes(askDelete("Delete this chat?"), async () => {
+      await api.deleteChat(id);
+    });
+    if (!removed) return;
     const list = chats.filter((item) => item.id !== id);
     setChats(list);
     if (chatId === id) setChat(list[0] ? await api.getChat(list[0].id) : null);
@@ -349,7 +352,6 @@ export function ChatScreen() {
                 />
               </label>
             ) : null}
-            <span className="spacer" />
             <button
               type="button"
               className={chat?.settings.think ? "chip on" : "chip"}
@@ -381,6 +383,9 @@ export function ChatScreen() {
             </button>
             <button type="button" className="chip" disabled title="Coming later">
               Voice
+            </button>
+            <button type="button" className="chip" disabled={!chat} onClick={() => setSampling((value) => !value)}>
+              Sampling
             </button>
           </div>
           {pending.length > 0 ? (
@@ -432,9 +437,6 @@ export function ChatScreen() {
                 }
               }}
             />
-            <button type="button" className="chip" disabled={!chat} onClick={() => setSampling((value) => !value)}>
-              Sampling
-            </button>
             {streamingId ? (
               <button type="button" className="send" onClick={() => chat && void api.stopGeneration(chat.id)}>
                 Stop

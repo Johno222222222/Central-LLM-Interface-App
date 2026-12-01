@@ -6,6 +6,84 @@ use serde_json::Value;
 use crate::gguf::read_gguf_meta;
 use crate::{CatalogModel, CoreError, LoadedModel, ProviderId};
 
+const EASY_FIT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Tags shared with the Models tab: Agent/tools, Sees images, Coding, Reasoning, Small and fast, Embedding.
+pub fn model_tags(name: &str, size_bytes: u64, capabilities: &[String], has_vision: bool) -> Vec<String> {
+    let lower = name.to_ascii_lowercase();
+    let caps: Vec<String> = capabilities.iter().map(|item| item.to_ascii_lowercase()).collect();
+    let has = |needle: &str| caps.iter().any(|item| item == needle);
+    let mut tags = Vec::new();
+    if has("tools") || lower.contains("tool") || lower.contains("agent") {
+        tags.push("Agent/tools".into());
+    }
+    if has("vision") || has_vision || looks_like_vision(name) {
+        tags.push("Sees images".into());
+    }
+    if ["coder", "code", "devstral", "starcoder", "codellama"]
+        .iter()
+        .any(|token| lower.contains(token))
+    {
+        tags.push("Coding".into());
+    }
+    if has("thinking") || lower.contains("reason") || lower.contains("thinking") || lower.contains("-r1") {
+        tags.push("Reasoning".into());
+    }
+    let small_params = parameter_billions(&lower).is_some_and(|size| size <= 8.0);
+    let small_file = size_bytes > 0 && size_bytes <= EASY_FIT_BYTES;
+    if small_file || (small_params && (size_bytes == 0 || small_file)) {
+        tags.push("Small and fast".into());
+    }
+    let embedding_only = has("embedding") && !has("completion") && !has("tools") && !has("vision");
+    if embedding_only || (caps.is_empty() && (lower.contains("embed") || lower.contains("bge-") || lower.contains("e5-"))) {
+        tags.push("Embedding".into());
+    }
+    tags
+}
+
+/// Chat GGUFs can be loaded by llama-server. TTS and embedding files cannot.
+pub fn is_chat_gguf(architecture: Option<&str>, name: &str) -> bool {
+    let arch = architecture.unwrap_or("").to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
+    const TOKENS: &[&str] = &[
+        "chatterbox",
+        "whisper",
+        "tts",
+        "bark",
+        "parler",
+        "encodec",
+        "wavtokenizer",
+        "embedding",
+        "embed",
+        "bge-",
+        "e5-",
+        "nomic-embed",
+        "bert",
+    ];
+    !TOKENS.iter().any(|token| name.contains(token) || arch.contains(token))
+}
+
+fn parameter_billions(name: &str) -> Option<f32> {
+    let bytes = name.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_digit() {
+            let start = index;
+            while index < bytes.len() && (bytes[index].is_ascii_digit() || bytes[index] == b'.') {
+                index += 1;
+            }
+            if index < bytes.len() && (bytes[index] == b'b' || bytes[index] == b'B') {
+                let number = &name[start..index];
+                if let Ok(value) = number.parse::<f32>() {
+                    return Some(value);
+                }
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
 pub fn family_from_filename(name: &str) -> String {
     let n = name.to_lowercase();
     const FAMILIES: &[(&str, &str)] = &[
@@ -41,6 +119,9 @@ pub fn family_for_model_id(provider: ProviderId, model_id: &str) -> String {
     let bare = id.rsplit('/').next().unwrap_or(&id);
     match provider {
         ProviderId::Local => family_from_filename(model_id),
+        ProviderId::Ollama | ProviderId::OllamaCloud => {
+            family_from_filename(model_id.split(':').next().unwrap_or(model_id))
+        }
         ProviderId::Openrouter => match id.split('/').next() {
             Some("openai") => "OpenAI".into(),
             Some("anthropic") => "Anthropic".into(),
@@ -95,7 +176,8 @@ fn title_word(value: &str) -> String {
 pub fn default_context_limit(provider: ProviderId, model_id: &str) -> u32 {
     let id = model_id.to_lowercase();
     match provider {
-        ProviderId::Local => 8_192,
+        ProviderId::Local | ProviderId::Ollama => 8_192,
+        ProviderId::OllamaCloud => 128_000,
         ProviderId::Anthropic => 200_000,
         ProviderId::Gemini => {
             if id.contains("flash") {
@@ -112,6 +194,7 @@ pub fn default_context_limit(provider: ProviderId, model_id: &str) -> u32 {
 
 pub fn hosted_catalog() -> Vec<CatalogModel> {
     const SEEDS: &[(ProviderId, &str, &str, u32)] = &[
+        (ProviderId::OllamaCloud, "GLM", "glm-5.3-flash", 128_000),
         (ProviderId::Openai, "GPT-4.1", "gpt-4.1", 128_000),
         (ProviderId::Openai, "GPT-4.1", "gpt-4.1-mini", 128_000),
         (ProviderId::Openai, "GPT-4o", "gpt-4o", 128_000),
@@ -171,6 +254,9 @@ pub fn hosted_catalog() -> Vec<CatalogModel> {
             context_max: *context,
             context_auto: *context,
             mmproj_path: None,
+            size_bytes: 0,
+            tags: model_tags(id, 0, &[], false),
+            chat_capable: true,
         })
         .collect()
 }
@@ -222,6 +308,12 @@ fn walk_gguf(dir: &Path, label: &str, depth: u32, models: &mut Vec<CatalogModel>
             continue;
         }
         let meta = read_gguf_meta(&path);
+        let size_bytes = entry.metadata().map(|item| item.len()).unwrap_or(0);
+        let chat_capable = is_chat_gguf(meta.as_ref().and_then(|item| item.architecture.as_deref()), name);
+        let mut tags = model_tags(name, size_bytes, &[], false);
+        if !chat_capable {
+            tags.push("Not a chat model".into());
+        }
         models.push(CatalogModel {
             id: name.to_string(),
             name: name.to_string(),
@@ -242,6 +334,9 @@ fn walk_gguf(dir: &Path, label: &str, depth: u32, models: &mut Vec<CatalogModel>
                 .unwrap_or(8_192),
             context_auto: 0,
             mmproj_path: None,
+            size_bytes,
+            tags,
+            chat_capable,
         });
     }
 }
@@ -273,10 +368,9 @@ pub fn write_models_preset(
     gpu_layers: u32,
 ) -> Result<(), CoreError> {
     let mut text = format!("version = 1\n\n[*]\nn-gpu-layers = {gpu_layers}\nc = {context}\n\n");
-    for model in models
-        .iter()
-        .filter(|model| model.provider == ProviderId::Local)
-    {
+    for model in models.iter().filter(|model| {
+        model.provider == ProviderId::Local && model.chat_capable
+    }) {
         let Some(file) = &model.path else {
             continue;
         };
@@ -439,6 +533,9 @@ pub fn catalog_from_ids(provider: ProviderId, ids: &[String]) -> Vec<CatalogMode
             context_max: default_context_limit(provider, id),
             context_auto: default_context_limit(provider, id),
             mmproj_path: None,
+            size_bytes: 0,
+            tags: model_tags(id, 0, &[], false),
+            chat_capable: true,
             id: id.clone(),
         })
         .collect()
@@ -639,6 +736,9 @@ pub fn fit_local_models(
             continue;
         };
         model.mmproj_path = pair_mmproj(&path, projectors);
+        if model.mmproj_path.is_some() && !model.tags.iter().any(|tag| tag == "Sees images") {
+            model.tags.insert(0, "Sees images".into());
+        }
         let bytes = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         let meta = read_gguf_meta(Path::new(&path)).unwrap_or(crate::gguf::GgufMeta {
             architecture: None,
@@ -697,6 +797,26 @@ pub fn loaded_ids(models: &[LoadedModel]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::model_tags;
+
+    #[test]
+    fn tags_follow_capabilities_name_and_size() {
+        let tags = model_tags(
+            "qwen2.5-coder:7b",
+            4_000_000_000,
+            &["completion".into(), "tools".into(), "thinking".into()],
+            false,
+        );
+        assert!(tags.contains(&"Agent/tools".into()));
+        assert!(tags.contains(&"Coding".into()));
+        assert!(tags.contains(&"Reasoning".into()));
+        assert!(tags.contains(&"Small and fast".into()));
+        let embed = model_tags("nomic-embed-text", 200_000_000, &["embedding".into()], false);
+        assert_eq!(embed, vec!["Small and fast".to_string(), "Embedding".to_string()]);
+        let vision = model_tags("llava:7b", 5_000_000_000, &["vision".into(), "completion".into()], false);
+        assert!(vision.contains(&"Sees images".into()));
+    }
+
     use super::*;
 
     #[test]
@@ -813,5 +933,28 @@ mod tests {
         );
         assert!(looks_like_vision(model));
         assert!(!looks_like_vision("Qwen2.5-7B-Instruct-Q4_K_M.gguf"));
+    }
+
+    #[test]
+    fn chatterbox_is_not_a_chat_model_and_stays_out_of_the_llama_preset() {
+        assert!(is_chat_gguf(Some("qwen35"), "Qwen3.5-9B.Q4_K_M.gguf"));
+        assert!(!is_chat_gguf(Some("chatterbox"), "chatterbox-q8_0.gguf"));
+        assert!(!is_chat_gguf(None, "chatterbox-q8_0.gguf"));
+        let root = std::env::temp_dir().join(format!("cllm-chat-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Qwen3.5-9B.Q4_K_M.gguf"), b"gguf").unwrap();
+        std::fs::write(root.join("chatterbox-q8_0.gguf"), b"gguf").unwrap();
+        let models = scan_gguf_dir(&root);
+        let chatter = models.iter().find(|model| model.name.contains("chatterbox")).unwrap();
+        assert!(!chatter.chat_capable);
+        assert!(chatter.tags.iter().any(|tag| tag == "Not a chat model"));
+        let qwen = models.iter().find(|model| model.name.contains("Qwen")).unwrap();
+        assert!(qwen.chat_capable);
+        let preset = root.join("preset.ini");
+        write_models_preset(&preset, &models, 8192, 99).unwrap();
+        let text = std::fs::read_to_string(&preset).unwrap();
+        assert!(text.contains("Qwen3.5-9B.Q4_K_M.gguf"));
+        assert!(!text.contains("chatterbox"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

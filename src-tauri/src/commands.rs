@@ -4,15 +4,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
+use futures_util::StreamExt;
 use std::collections::HashMap;
 
 use central_llm_core::{
     catalog_from_ids, clamp_context_step, classify_reply, default_context_limit, default_origin,
-    estimate_thread_tokens, friendly_http_error, hosted_catalog, loaded_ids, looks_like_vision,
-    new_message, parse_model_ids, parse_router_models, redact, stream_completion, test_provider,
+    estimate_thread_tokens, friendly_http_error, hosted_catalog, huggingface_cache_dir, is_chat_gguf,
+    loaded_ids, looks_like_vision, new_message, parse_model_ids, parse_router_models, path_is_inside,
+    read_hf_cache, redact, resolve_comfy_models_root, scan_weight_dir, stream_completion, test_provider,
     test_url, title_from_message, tool_guidance, AppSettings, Attachment, CatalogModel, Chat,
-    ChatMessage, ChatSettings, ChatSummary, CompletionRequest, ImagePart, OutgoingMessage,
-    ProviderId, ProviderStatus, StreamPiece, ToolStep, BRAVE_SEARCH_ACCOUNT, MAX_TOOL_ROUNDS,
+    ChatMessage, ChatSettings, ChatSummary, CompletionRequest, HfCacheView, ImagePart, OutgoingMessage,
+    ProviderId, ProviderStatus, StreamPiece, ToolStep, WeightFile, BRAVE_SEARCH_ACCOUNT, MAX_TOOL_ROUNDS,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -81,9 +83,24 @@ fn guard<T>(mutex: &std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>,
 
 #[tauri::command]
 pub fn get_settings(state: State<AppState>) -> Result<AppSettings, String> {
-    guard(&state.store)?
-        .get_settings()
-        .map_err(|error| error.to_string())
+    let store = guard(&state.store)?;
+    let mut settings = store.get_settings().map_err(|error| error.to_string())?;
+    if settings.comfy_models_dir.trim().is_empty() {
+        settings.comfy_models_dir = comfy_models_root(&settings);
+        if !settings.comfy_models_dir.trim().is_empty() {
+            let _ = store.save_settings(&settings);
+        }
+    }
+    Ok(settings)
+}
+
+fn comfy_models_root(settings: &AppSettings) -> String {
+    let legacy = [
+        settings.image_models_dir.clone(),
+        settings.video_models_dir.clone(),
+        settings.lora_models_dir.clone(),
+    ];
+    resolve_comfy_models_root(Path::new(&settings.comfy_path), &settings.comfy_models_dir, &legacy)
 }
 
 #[tauri::command]
@@ -141,11 +158,7 @@ pub async fn test_provider_connection(
     } else {
         String::new()
     };
-    let origin = if provider == ProviderId::Local {
-        local_origin(&state)?
-    } else {
-        default_origin(provider).to_string()
-    };
+    let origin = provider_origin(&state, provider)?;
     test_provider(&state.client, provider, &origin, &key)
         .await
         .map_err(|error| error.to_string())
@@ -256,8 +269,132 @@ pub async fn list_models(state: State<'_, AppState>) -> Result<Vec<CatalogModel>
             .has_key(model.provider.slug())
             .unwrap_or(false);
     }
+    if settings.ollama_enabled {
+        let origin = settings.ollama_url.trim().trim_end_matches('/').to_string();
+        let listed = tokio::time::timeout(Duration::from_secs(4), get_text(&state, &format!("{origin}/api/tags"), "")).await;
+        if let Ok(Ok(text)) = listed {
+            let mut ollama = central_llm_core::ollama_models(ProviderId::Ollama, &text);
+            for model in &mut ollama {
+                let capabilities = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    ollama_capabilities(&state, &origin, &model.name),
+                )
+                .await;
+                if let Ok(Some(capabilities)) = capabilities {
+                    model.tags = central_llm_core::model_tags(&model.name, model.size_bytes, &capabilities, false);
+                }
+            }
+            local.extend(ollama);
+        }
+    }
+    if let Ok(Some(key)) = KeychainStore.get_key(ProviderId::OllamaCloud.slug()) {
+        if let Ok(text) = get_text(&state, "https://ollama.com/api/tags", &key).await {
+            let mut cloud = central_llm_core::ollama_models(ProviderId::OllamaCloud, &text);
+            if !cloud.is_empty() {
+                hosted.retain(|model| model.provider != ProviderId::OllamaCloud);
+                for model in &mut cloud {
+                    model.key_saved = true;
+                }
+                hosted.extend(cloud);
+            }
+        }
+    }
     local.extend(hosted);
     Ok(local)
+}
+
+#[tauri::command]
+pub async fn delete_local_model(app: AppHandle, state: State<'_, AppState>, name: String) -> Result<u64, String> {
+    let name = name.trim();
+    if name.is_empty() || name.contains("..") {
+        return Err("Choose a GGUF file to delete.".into());
+    }
+    let settings = guard(&state.store)?
+        .get_settings()
+        .map_err(|error| error.to_string())?;
+    let overrides = guard(&state.store)?
+        .model_context_overrides()
+        .unwrap_or_default();
+    let models = runtime::prepared_models(&settings, &overrides);
+    let model = models
+        .iter()
+        .find(|item| item.provider == ProviderId::Local && (item.id == name || item.name == name))
+        .ok_or_else(|| "That file is not in the app models folder.".to_string())?;
+    let path = model
+        .path
+        .clone()
+        .ok_or_else(|| "That model has no file to delete.".to_string())?;
+    let mut allowed = std::iter::once(settings.models_dir.as_str()).chain(settings.extra_model_dirs.iter().map(String::as_str));
+    if !allowed.any(|dir| path_is_inside(Path::new(dir), Path::new(&path))) {
+        return Err("That file is outside the models folder.".into());
+    }
+    let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(model.size_bytes);
+    std::fs::remove_file(&path).map_err(|error| format!("Could not delete {path}. {error}"))?;
+    if let Ok(mut process) = state.llama.lock() {
+        let overrides = guard(&state.store)?
+            .model_context_overrides()
+            .unwrap_or_default();
+        runtime::force_restart(&mut process);
+        let _ = sync_runtime(&app, &mut process, &settings, &overrides);
+    }
+    Ok(bytes)
+}
+
+#[tauri::command]
+pub fn list_hf_cache() -> HfCacheView {
+    read_hf_cache(&huggingface_cache_dir())
+}
+
+#[tauri::command]
+pub async fn delete_ollama_model(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
+        return Err("Choose an Ollama model to delete.".into());
+    }
+    let settings = guard(&state.store)?
+        .get_settings()
+        .map_err(|error| error.to_string())?;
+    if !settings.ollama_enabled {
+        return Err("Ollama is turned off in Settings.".into());
+    }
+    let origin = settings.ollama_url.trim().trim_end_matches('/');
+    let response = state
+        .client
+        .delete(format!("{origin}/api/delete"))
+        .json(&serde_json::json!({ "model": name }))
+        .send()
+        .await
+        .map_err(|_| "Ollama is not running. Start the Ollama app, then try again.".to_string())?;
+    if response.status().is_success() {
+        return Ok(());
+    }
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    Err(match status.as_u16() {
+        404 => format!("Ollama does not have a model named {name}."),
+        _ => format!("Ollama could not delete {name} (HTTP {status}). {body}"),
+    })
+}
+
+async fn ollama_capabilities(state: &AppState, origin: &str, name: &str) -> Option<Vec<String>> {
+    let response = state
+        .client
+        .post(format!("{origin}/api/show"))
+        .json(&serde_json::json!({ "model": name }))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: Value = response.json().await.ok()?;
+    Some(
+        body.get("capabilities")?
+            .as_array()?
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect(),
+    )
 }
 
 #[tauri::command]
@@ -285,6 +422,13 @@ pub async fn refresh_hosted_models(
     let body = response.text().await.unwrap_or_default();
     if !status.is_success() {
         return Err(friendly_http_error(provider, status.as_u16(), &redact(&key, &body)));
+    }
+    if provider == ProviderId::OllamaCloud {
+        let mut models = central_llm_core::ollama_models(provider, &body);
+        for model in &mut models {
+            model.key_saved = true;
+        }
+        return Ok(models);
     }
     let ids = parse_model_ids(provider, &body).map_err(|error| error.to_string())?;
     let mut models = catalog_from_ids(provider, &ids);
@@ -458,11 +602,7 @@ pub async fn send_message(
     let settings = guard(&state.store)?
         .get_settings()
         .map_err(|error| error.to_string())?;
-    let origin = if chat.provider == ProviderId::Local {
-        local_origin(&state)?
-    } else {
-        default_origin(chat.provider).to_string()
-    };
+    let origin = provider_origin(&state, chat.provider)?;
     let key = if chat.provider.needs_key() {
         KeychainStore
             .get_key(chat.provider.slug())
@@ -618,6 +758,35 @@ async fn run_stream(
     let Some(settings) = settings else {
         return;
     };
+    if request.provider == ProviderId::Local {
+        let overrides = app
+            .state::<AppState>()
+            .store
+            .lock()
+            .ok()
+            .and_then(|store| store.model_context_overrides().ok())
+            .unwrap_or_default();
+        let models = runtime::prepared_models(&settings, &overrides);
+        let known = models.iter().find(|model| model.id == request.model || model.name == request.model);
+        let refuse = match known {
+            Some(model) => !model.chat_capable,
+            None => !is_chat_gguf(None, &request.model),
+        };
+        if refuse {
+            error_before_stream(
+                &app,
+                &chat_id,
+                &assistant_id,
+                &title,
+                limit,
+                &format!(
+                    "{} is not a chat model. TTS and embedding GGUFs stay in the models folder and are left out of the chat picker.",
+                    request.model
+                ),
+            );
+            return;
+        }
+    }
     request.tools = collect_tools(&request.settings.tools, &settings);
     if !request.tools.is_empty() {
         request.messages.insert(
@@ -701,10 +870,20 @@ async fn run_stream(
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(failure) => {
-                error = Some(failure.to_string());
+                error = Some(explain_model_error(&app, request.provider, failure.to_string()));
                 break;
             }
         };
+        if outcome.error.is_some() && outcome.tool_calls.is_empty() {
+            error = Some(explain_model_error(
+                &app,
+                request.provider,
+                outcome.error.clone().unwrap_or_default(),
+            ));
+            final_text = outcome.text;
+            final_thinking = outcome.thinking;
+            break;
+        }
         final_text = outcome.text;
         final_thinking = outcome.thinking;
         cancelled = outcome.cancelled;
@@ -801,6 +980,23 @@ async fn run_stream(
     if thinking_open && thinking_finished_at.is_empty() {
         thinking_finished_at = central_llm_core::now_stamp();
     }
+    if error.is_none()
+        && !cancelled
+        && final_text.trim().is_empty()
+        && final_thinking.trim().is_empty()
+        && steps.is_empty()
+    {
+        let message = if request.provider == ProviderId::Local {
+            "llama-server returned an empty reply.".to_string()
+        } else if request.provider == ProviderId::Ollama || request.provider == ProviderId::OllamaCloud {
+            "Ollama returned an empty reply.".to_string()
+        } else {
+            String::new()
+        };
+        if !message.is_empty() {
+            error = Some(explain_model_error(&app, request.provider, message));
+        }
+    }
     let reply_end = classify_reply(
         cancelled,
         error.as_deref(),
@@ -852,6 +1048,75 @@ async fn run_stream(
             finished_at,
             thinking_started_at,
             thinking_finished_at,
+        },
+    );
+}
+
+fn explain_model_error(app: &AppHandle, provider: ProviderId, message: String) -> String {
+    if provider != ProviderId::Local {
+        return message;
+    }
+    let excerpt = llama_log_excerpt(app);
+    if excerpt.is_empty() || message.contains(excerpt.trim()) {
+        message
+    } else {
+        format!("{message}\n{excerpt}")
+    }
+}
+
+fn llama_log_excerpt(app: &AppHandle) -> String {
+    let Some(path) = app.path().app_data_dir().ok().map(|dir| dir.join("llama-server.log")) else {
+        return String::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let mut lines: Vec<&str> = text
+        .lines()
+        .rev()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("error")
+                || lower.contains("fail")
+                || lower.contains("unknown")
+                || lower.contains("architecture")
+        })
+        .take(6)
+        .collect();
+    lines.reverse();
+    lines.join("\n")
+}
+
+fn error_before_stream(
+    app: &AppHandle,
+    chat_id: &str,
+    assistant_id: &str,
+    title: &str,
+    limit: u32,
+    message: &str,
+) {
+    let finished_at = central_llm_core::now_stamp();
+    if let Ok(store) = app.state::<AppState>().store.lock() {
+        let _ = store.save_reply_meta(assistant_id, "error", message, &finished_at, "", "");
+        let _ = store.update_message(assistant_id, message, None);
+    }
+    let _ = app.emit(
+        "chat-done",
+        ChatDone {
+            chat_id: chat_id.to_string(),
+            message_id: assistant_id.to_string(),
+            text: String::new(),
+            thinking: String::new(),
+            context_used: 0,
+            context_limit: limit,
+            error: Some(message.to_string()),
+            cancelled: false,
+            title: title.to_string(),
+            status: "error".into(),
+            stop_reason: message.to_string(),
+            finished_at,
+            thinking_started_at: String::new(),
+            thinking_finished_at: String::new(),
         },
     );
 }
@@ -992,6 +1257,200 @@ fn status_from(state: &AppState) -> Result<RuntimeStatus, String> {
         binary_path: process.binary_path.clone(),
         detail: process.detail.clone(),
     })
+}
+
+fn provider_origin(state: &AppState, provider: ProviderId) -> Result<String, String> {
+    match provider {
+        ProviderId::Local => local_origin(state),
+        ProviderId::Ollama => {
+            let settings = guard(&state.store)?
+                .get_settings()
+                .map_err(|error| error.to_string())?;
+            if !settings.ollama_enabled {
+                return Err("Ollama is turned off in Settings.".into());
+            }
+            let url = settings.ollama_url.trim().trim_end_matches('/');
+            if url.is_empty() {
+                Ok(central_llm_core::OLLAMA_DEFAULT_URL.to_string())
+            } else {
+                Ok(url.to_string())
+            }
+        }
+        other => Ok(default_origin(other).to_string()),
+    }
+}
+
+async fn get_text(state: &AppState, url: &str, api_key: &str) -> Result<String, String> {
+    let mut request = state.client.get(url);
+    if !api_key.is_empty() {
+        request = request.header("authorization", format!("Bearer {api_key}"));
+    }
+    let response = request.send().await.map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(response.status().to_string());
+    }
+    response.text().await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn list_weight_files(state: State<'_, AppState>) -> Result<Vec<WeightFile>, String> {
+    let settings = guard(&state.store)?
+        .get_settings()
+        .map_err(|error| error.to_string())?;
+    let root = comfy_models_root(&settings);
+    let mut files = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Ok(files);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(folder) = path.file_name().and_then(|item| item.to_str()) else {
+            continue;
+        };
+        if folder.starts_with('.') {
+            continue;
+        }
+        files.extend(scan_weight_dir(&weight_kind(folder), &path));
+    }
+    files.sort_by(|a, b| {
+        a.kind
+            .to_lowercase()
+            .cmp(&b.kind.to_lowercase())
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(files)
+}
+
+fn weight_kind(folder: &str) -> String {
+    match folder.to_ascii_lowercase().as_str() {
+        "checkpoints" | "checkpoint" => "checkpoints".into(),
+        "diffusion_models" | "diffusion" | "video" => "diffusion".into(),
+        "loras" | "lora" => "lora".into(),
+        "upscale_models" | "upscale" => "upscale".into(),
+        "text_encoders" | "text_encoder" => "text_encoders".into(),
+        "vae" => "vae".into(),
+        "clip" => "clip".into(),
+        "unet" => "unet".into(),
+        other => other.to_string(),
+    }
+}
+
+#[tauri::command]
+pub async fn search_hub(state: State<'_, AppState>, query: String) -> Result<Vec<central_llm_core::HfRepo>, String> {
+    let query = query.trim();
+    let search = if query.is_empty() { "gguf".to_string() } else { query.to_string() };
+    let url = format!(
+        "https://huggingface.co/api/models?search={}&filter=gguf&limit=12&sort=downloads&direction=-1",
+        urlencoding(&search)
+    );
+    let text = get_text(&state, &url, "").await.map_err(|error| format!("Hugging Face search failed. {error}"))?;
+    let mut repos = central_llm_core::parse_hf_repos(&text);
+    for repo in repos.iter_mut().take(8) {
+        if repo.files.iter().any(|file| file.size_bytes > 0) {
+            continue;
+        }
+        let tree = format!(
+            "https://huggingface.co/api/models/{}/tree/main?recursive=1",
+            repo.id.split('/').map(urlencoding).collect::<Vec<_>>().join("/")
+        );
+        if let Ok(body) = get_text(&state, &tree, "").await {
+            if let Ok(rows) = serde_json::from_str::<Vec<Value>>(&body) {
+                for file in &mut repo.files {
+                    if let Some(size) = rows.iter().find(|row| row.get("path").and_then(|item| item.as_str()) == Some(file.name.as_str()))
+                        .and_then(|row| row.get("size"))
+                        .and_then(|item| item.as_u64())
+                    {
+                        file.size_bytes = size;
+                    }
+                }
+                if repo.files.is_empty() {
+                    repo.files = rows
+                        .iter()
+                        .filter_map(|row| {
+                            let path = row.get("path").and_then(|item| item.as_str())?;
+                            if !path.to_ascii_lowercase().ends_with(".gguf") {
+                                return None;
+                            }
+                            Some(central_llm_core::HfFile {
+                                name: path.to_string(),
+                                size_bytes: row.get("size").and_then(|item| item.as_u64()).unwrap_or(0),
+                                quant: central_llm_core::quant_label(path),
+                                vision: path.to_ascii_lowercase().contains("mmproj"),
+                            })
+                        })
+                        .collect();
+                    if let Some(name) = central_llm_core::prefer_quant(&repo.files) {
+                        repo.default_file = name;
+                    }
+                }
+            }
+        }
+    }
+    Ok(repos)
+}
+
+#[tauri::command]
+pub async fn hub_model(state: State<'_, AppState>, repo: String) -> Result<central_llm_core::HfRepo, String> {
+    let repo = repo.trim().trim_matches('/');
+    if !repo.contains('/') || repo.contains("..") {
+        return Err("Choose a Hugging Face model.".into());
+    }
+    let url = format!("https://huggingface.co/api/models/{}", repo.split('/').map(urlencoding).collect::<Vec<_>>().join("/"));
+    let text = get_text(&state, &url, "").await?;
+    central_llm_core::parse_hf_repos(&text)
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Hugging Face did not return that model.".to_string())
+}
+
+#[tauri::command]
+pub async fn download_model(
+    state: State<'_, AppState>,
+    repo: String,
+    file: String,
+) -> Result<String, String> {
+    let settings = guard(&state.store)?
+        .get_settings()
+        .map_err(|error| error.to_string())?;
+    let dest = central_llm_core::download_destination(Path::new(&settings.models_dir), &file)?;
+    let url = central_llm_core::hf_resolve_url(&repo, &file)?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let response = state
+        .client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|error| format!("Could not download that file. {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Hugging Face returned HTTP {} for that file.",
+            response.status()
+        ));
+    }
+    let mut stream = response.bytes_stream();
+    let mut file = std::fs::File::create(&dest).map_err(|error| error.to_string())?;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| format!("The download stopped. {error}"))?;
+        std::io::Write::write_all(&mut file, &chunk).map_err(|error| error.to_string())?;
+    }
+    Ok(dest.display().to_string())
+}
+
+fn urlencoding(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn local_origin(state: &AppState) -> Result<String, String> {
@@ -1199,11 +1658,7 @@ fn spawn_reply(app: AppHandle, state: &AppState, chat_id: &str) -> Result<SendSt
         &chat.model_id,
         chat_has_images(&chat),
     )?;
-    let origin = if chat.provider == ProviderId::Local {
-        local_origin(state)?
-    } else {
-        default_origin(chat.provider).to_string()
-    };
+    let origin = provider_origin(state, chat.provider)?;
     let key = if chat.provider.needs_key() {
         KeychainStore
             .get_key(chat.provider.slug())
