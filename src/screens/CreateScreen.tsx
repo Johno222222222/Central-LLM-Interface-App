@@ -6,11 +6,11 @@ import { SplatView } from "../components/SplatView";
 import { askConfirm, deleteAfterYes } from "../lib/confirm";
 import type { ComfyStatus, CreateKind, CreateOutput, CreateRun, LibraryItem, StoredWorkflow, WorkflowInput } from "../types";
 
-const HEADERS: { id: CreateKind; label: string; later: string }[] = [
-  { id: "image", label: "Image", later: "Generate, Edit, Cutout, Enhance, and Character come after import is solid." },
-  { id: "video", label: "Video", later: "Text, image, and multiview video, plus Animate and Extend, come later." },
-  { id: "music", label: "Music", later: "A built-in music recipe comes later." },
-  { id: "3d", label: "3D", later: "Text, image, and multiview 3D recipes come later. Imported mesh workflows are here." },
+const HEADERS: { id: CreateKind; label: string }[] = [
+  { id: "image", label: "Image" },
+  { id: "video", label: "Video" },
+  { id: "music", label: "Music" },
+  { id: "3d", label: "3D" },
 ];
 
 export function CreateScreen() {
@@ -184,9 +184,10 @@ export function CreateScreen() {
 
   return (
     <main className="page create-page">
-      <p className="eyebrow">Create</p>
-      <h1>Create</h1>
-      <p className={status?.connected ? "status-ok" : "muted"}>{status?.detail ?? "Checking ComfyUI…"}</p>
+      <div className="create-heading">
+        <h1>Create</h1>
+        <p className={status?.connected ? "status-ok" : "muted"}>{status?.detail ?? "Checking ComfyUI…"}</p>
+      </div>
       <div className="choice-row">
         {HEADERS.map((item) => (
           <button key={item.id} type="button" className={kind === item.id ? "choice on" : "choice"} onClick={() => setKind(item.id)}>
@@ -194,7 +195,6 @@ export function CreateScreen() {
           </button>
         ))}
       </div>
-      <p className="hint">{header.later}</p>
       <section className="viewport" aria-label="Latest output">
         <p className="hint">{busy ? progress : viewport ? viewport.filename : "No output yet"}</p>
         {viewport ? (
@@ -206,32 +206,33 @@ export function CreateScreen() {
       <div className="create-layout">
         <section className="card">
           <h2>Workflows</h2>
-          <div className="button-row">
+          <div className="button-row import-row">
             <button type="button" className="secondary" onClick={() => void importFile()}>
               Import workflow
             </button>
             <button type="button" className="secondary" onClick={() => void importFolder()}>
               Import folder
             </button>
+            <button type="button" className="secondary" onClick={() => void importComfyFolder()}>
+              Import ComfyUI workflows
+            </button>
           </div>
-          <button type="button" className="secondary" onClick={() => void importComfyFolder()}>
-            Import ComfyUI workflows
-          </button>
           {visible.length === 0 ? <p className="muted">No {header.label.toLowerCase()} workflows yet.</p> : null}
           <div className="workflow-list">
             {visible.map((workflow, index) => (
-              <div key={workflow.id} className="workflow-row">
+              <div key={workflow.id} className="workflow-item">
                 <button
                   type="button"
                   className={workflow.id === selectedId ? "chat-open on" : "chat-open"}
                   onClick={() => choose(workflow)}
                 >
                   <strong>{workflow.name}</strong>
-                  <span>{workflow.kind}</span>
                 </button>
-                <button type="button" className="secondary" disabled={index === 0} onClick={() => void shift(workflow.id, -1)} aria-label="Move up">↑</button>
-                <button type="button" className="secondary" disabled={index === visible.length - 1} onClick={() => void shift(workflow.id, 1)} aria-label="Move down">↓</button>
-                <button type="button" className="secondary" onClick={() => void remove(workflow.id)}>Remove</button>
+                <div className="workflow-actions">
+                  <button type="button" className="secondary micro-btn" disabled={index === 0} onClick={() => void shift(workflow.id, -1)} aria-label="Move up">↑</button>
+                  <button type="button" className="secondary micro-btn" disabled={index === visible.length - 1} onClick={() => void shift(workflow.id, 1)} aria-label="Move down">↓</button>
+                  <button type="button" className="secondary micro-btn" onClick={() => void remove(workflow.id)}>Remove</button>
+                </div>
               </div>
             ))}
           </div>
@@ -475,10 +476,10 @@ function LibraryPanel({
               <strong>{item.filename}</strong>
             </button>
             <div className="choice-row">
-              <button type="button" className="secondary" onClick={() => void api.revealInFolder(item.path)}>
+              <button type="button" className="secondary micro-btn" onClick={() => void api.revealInFolder(item.path)}>
                 Reveal
               </button>
-              <button type="button" className="secondary" onClick={() => void remove(item)}>
+              <button type="button" className="secondary micro-btn" onClick={() => void remove(item)}>
                 Delete
               </button>
             </div>

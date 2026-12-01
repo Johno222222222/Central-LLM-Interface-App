@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type Dispatch, type PointerEvent, type Ref
 import { api, isTauri, onSettingsChanged, subscribe } from "../api";
 import { contextSteps, MessageView } from "../components/MessageView";
 import { ToolsMenu } from "../components/ToolsMenu";
+import { CodePanel } from "../components/CodePanel";
 import { ModelPicker } from "../components/ModelPicker";
 import { SamplingPopover } from "../components/SamplingPopover";
 import { askDelete, deleteAfterYes } from "../lib/confirm";
@@ -408,6 +409,7 @@ export function ChatScreen() {
         </div>
       </aside>
       <section className="thread">
+        <div className={chat?.settings.code ? "thread-split" : "thread-split solo"}>
         <div className="messages">
           {chat && chat.messages.length > 0 ? (
             chat.messages.map((message: ChatMessage) => (
@@ -436,6 +438,15 @@ export function ChatScreen() {
               <p className="muted">Pick a model, then send a message. Threads stay on this computer.</p>
             </div>
           )}
+        </div>
+        {chat?.settings.code ? (
+          <CodePanel
+            chat={chat}
+            revision={chat.messages.length}
+            onWorkspace={(path) => void saveSettings({ ...chat.settings, workspace: path })}
+            onError={setError}
+          />
+        ) : null}
         </div>
         <form
           className="composer"
@@ -499,7 +510,12 @@ export function ChatScreen() {
             >
               Effort: {effortLabel(chat?.settings.effort ?? "default")}
             </button>
-            <button type="button" className="chip" disabled title="Coming later">
+            <button
+              type="button"
+              className={chat?.settings.code ? "chip on" : "chip"}
+              disabled={!chat}
+              onClick={() => chat && void saveSettings({ ...chat.settings, code: !chat.settings.code })}
+            >
               Code
             </button>
             <button

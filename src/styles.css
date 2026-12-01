@@ -13,6 +13,9 @@
   --danger: #e07a7a;
   --ok: #8fbf96;
   --shadow: 0 18px 50px rgba(0, 0, 0, 0.38);
+  --space-2: 8px;
+  --pill-gap: calc(var(--space-2) / 2);
+  --control-height: 38px;
   font-family: "Segoe UI", "Segoe UI Variable", system-ui, sans-serif;
   font-size: 14px;
   line-height: 1.45;
@@ -296,7 +299,35 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   background: var(--bg-sunken);
 }
 .viewport .mesh-view, .viewport img, .viewport video { width: 100%; max-height: 420px; object-fit: contain; }
-.create-layout { display: grid; grid-template-columns: 240px minmax(0, 1fr) 260px; gap: 16px; align-items: start; }
+.create-layout { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(240px, 0.8fr) minmax(0, 1.35fr); gap: 16px; align-items: start; }
+.create-heading { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+.create-heading h1, .create-heading p { margin: 0; }
+.create-page .choice-row,
+.create-page .button-row,
+.models-page .choice-row,
+.models-page .button-row,
+.models-page .model-list,
+.models-page .model-list li,
+.models-page .chip-row,
+.models-page .download-box { gap: var(--pill-gap); }
+.models-page { font-size: 12px; }
+.models-page h1 { font-size: 31px; }
+.models-page .card h2 { font-size: 15px; }
+.models-page .model-list li { align-items: center; }
+.import-row { flex-wrap: nowrap; }
+.import-row .secondary { flex: 1 1 0; height: 28px; font-size: 11px; padding: 0 6px; white-space: nowrap; }
+.workflow-item { display: flex; flex-direction: column; align-items: stretch; gap: 2px; }
+.workflow-actions { display: flex; gap: var(--pill-gap); }
+.micro-btn { height: calc(var(--control-height) / 3); font-size: calc(1em / 3); padding: 0 4px; border-radius: 4px; line-height: 1; }
+.thread-split { display: flex; min-height: 0; flex: 1; }
+.thread-split .messages { flex: 1; }
+.code-panel { width: min(460px, 46%); border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; padding: 8px; gap: 8px; }
+.code-toolbar, .code-body { display: flex; gap: 8px; align-items: center; }
+.code-body { align-items: stretch; min-height: 0; flex: 1; }
+.code-tree { list-style: none; margin: 0; padding: 0; width: 140px; overflow: auto; font-size: 11px; }
+.code-editor { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.hunk-list { list-style: none; margin: 0; padding: 0; max-height: 140px; overflow: auto; }
+.thread-split.solo .messages { width: 100%; }
 .library-list { display: flex; flex-direction: column; gap: 10px; max-height: 640px; overflow: auto; font-size: 12px; }
 .create-page .gallery img, .create-page .gallery video { max-width: 100%; border-radius: 10px; }
 .create-page figure { margin: 12px 0; }

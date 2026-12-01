@@ -36,6 +36,10 @@ The App toggle (on by default) exposes `get_app_state`, `list_settings`, `list_m
 
 Reads return plain text and do not ask. `list_settings` reports each provider key as set or not set. `update_settings` is in `approval_for`, so every change waits for Approve or Deny and shows the old and new value. The whitelist lives in `crates/core/src/app_awareness.rs`. It refuses API keys, approved folders, shell approval mode, and any attempt to turn Shell or Files on.
 
+## Code mode
+
+When a chat's Code toggle is on, `code_list`, `code_read`, `code_search`, and `code_edit` are added even if Files is off. They only touch the workspace folder chosen in that chat. `code_edit` stores a diff and does not write. The Code panel accepts or rejects hunks. Shell is also offered, and each command still needs Approve. The process is created with `CREATE_NO_WINDOW` and the app job object, with the workspace as its working directory.
+
 ## Reserved names
 
 These names are already in `approval_for` and are not built yet. Use them when their milestone arrives so the approval behavior stays the same.

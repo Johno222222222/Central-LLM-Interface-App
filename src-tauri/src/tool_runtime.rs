@@ -4,9 +4,10 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use central_llm_core::{
-    brave_search_url, html_to_text, mcp_initialize, mcp_initialized_notification, mcp_tool_name,
-    mcp_tools_call, mcp_tools_list, parse_mcp_tool_list, path_is_inside, public_http_url,
-    AppSettings, McpBuffer, McpServerConfig, ToolSpec, BRAVE_SEARCH_ACCOUNT,
+    brave_search_url, builtin_tools, code_tools, enabled_builtin, html_to_text, mcp_initialize,
+    mcp_initialized_notification, mcp_tool_name, mcp_tools_call, mcp_tools_list, parse_mcp_tool_list,
+    path_is_inside, public_http_url, AppSettings, ChatSettings, McpBuffer, McpServerConfig, ToolSpec,
+    BRAVE_SEARCH_ACCOUNT,
 };
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
@@ -14,12 +15,21 @@ use tauri::{AppHandle, Manager};
 use crate::keychain::KeychainStore;
 use crate::AppState;
 
-pub fn collect_tools(
-    toggles: &central_llm_core::ToolToggles,
-    settings: &AppSettings,
-) -> Vec<ToolSpec> {
-    let mut tools = central_llm_core::enabled_builtin(toggles);
-    if toggles.mcp {
+pub fn collect_tools(chat: &ChatSettings, settings: &AppSettings) -> Vec<ToolSpec> {
+    let mut tools = enabled_builtin(&chat.tools);
+    if chat.code {
+        for tool in code_tools() {
+            if !tools.iter().any(|item| item.name == tool.name) {
+                tools.push(tool);
+            }
+        }
+        if !tools.iter().any(|item| item.name == "shell") {
+            if let Some(shell) = builtin_tools().into_iter().find(|tool| tool.name == "shell") {
+                tools.push(shell);
+            }
+        }
+    }
+    if chat.tools.mcp {
         for server in settings.mcp_servers.iter().filter(|server| server.enabled) {
             if let Ok(found) = mcp_list(server) {
                 for mut tool in found {
@@ -63,6 +73,9 @@ pub async fn run_tool(
             )
             .await
         }
+        "code_list" | "code_read" | "code_search" | "code_edit" => {
+            return code_tool(app, chat_id, name, &args);
+        }
         "files" => files(
             settings,
             args.get("action")
@@ -76,6 +89,7 @@ pub async fn run_tool(
             args.get("command")
                 .and_then(|item| item.as_str())
                 .unwrap_or(""),
+            crate::code_workspace::chat_workspace(app, chat_id).ok().as_deref(),
         ),
         "screenshot" => screenshot(&app.state::<AppState>().data_dir),
         "get_app_state" => crate::app_tools::app_state_text(app, chat_id),
@@ -213,7 +227,37 @@ fn files(settings: &AppSettings, action: &str, path: &str) -> String {
     }
 }
 
-fn shell(command: &str) -> String {
+fn code_tool(app: &AppHandle, chat_id: &str, name: &str, args: &Value) -> String {
+    let root = match crate::code_workspace::chat_workspace(app, chat_id) {
+        Ok(root) => root,
+        Err(error) => return error,
+    };
+    match name {
+        "code_list" => crate::code_workspace::list_tree(&workspace_child(&root, args.get("path").and_then(|item| item.as_str()).unwrap_or(""))),
+        "code_read" => crate::code_workspace::read_workspace_file(
+            &root,
+            args.get("path").and_then(|item| item.as_str()).unwrap_or(""),
+        ),
+        "code_search" => crate::code_workspace::search_workspace(
+            &root,
+            args.get("query").and_then(|item| item.as_str()).unwrap_or(""),
+        ),
+        "code_edit" => crate::code_workspace::propose_edit(
+            app,
+            chat_id,
+            &root,
+            args.get("path").and_then(|item| item.as_str()).unwrap_or(""),
+            args.get("content").and_then(|item| item.as_str()).unwrap_or(""),
+        ),
+        _ => format!("Unknown tool {name}."),
+    }
+}
+
+fn workspace_child(root: &std::path::Path, relative: &str) -> std::path::PathBuf {
+    central_llm_core::workspace_file(root, relative).unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn shell(command: &str, cwd: Option<&std::path::Path>) -> String {
     if command.trim().is_empty() {
         return "There was no command to run.".into();
     }
@@ -226,12 +270,11 @@ fn shell(command: &str) -> String {
         cmd.args(["-c", command]);
         cmd
     };
-    hide_console(&mut process);
-    let mut child = match process
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+    if let Some(cwd) = cwd {
+        process.current_dir(cwd);
+    }
+    process.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match crate::runtime::spawn_hidden(process) {
         Ok(child) => child,
         Err(error) => return format!("Could not run that command. {error}"),
     };

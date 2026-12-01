@@ -817,7 +817,18 @@ async fn run_stream(
             return;
         }
     }
-    request.tools = collect_tools(&request.settings.tools, &settings);
+    request.tools = collect_tools(&request.settings, &settings);
+    if request.settings.code {
+        let folder = request.settings.workspace.trim();
+        let note = if folder.is_empty() {
+            "Code mode is on, but no workspace folder is chosen yet.".to_string()
+        } else {
+            format!(
+                "Code mode workspace: {folder}. Use code_list, code_read, and code_search with paths relative to that folder. code_edit proposes a diff and does not write until the user accepts it. shell runs in that folder only after the user approves the command."
+            )
+        };
+        request.messages.insert(0, OutgoingMessage::text("system", note));
+    }
     if !request.tools.is_empty() {
         request.messages.insert(
             0,

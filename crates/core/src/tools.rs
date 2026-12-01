@@ -144,6 +144,60 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
     ]
 }
 
+pub fn code_tools() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "code_list".into(),
+            title: "List workspace".into(),
+            description: "List files in the Code mode workspace. Paths are relative to that folder.".into(),
+            parameters: object_schema(
+                json!({
+                    "path": {"type": "string", "description": "Relative folder. Empty lists the workspace root."}
+                }),
+                &[],
+            ),
+            risky: false,
+        },
+        ToolSpec {
+            name: "code_read".into(),
+            title: "Read file".into(),
+            description: "Read a text file in the Code mode workspace.".into(),
+            parameters: object_schema(
+                json!({
+                    "path": {"type": "string", "description": "Relative file path"}
+                }),
+                &["path"],
+            ),
+            risky: false,
+        },
+        ToolSpec {
+            name: "code_search".into(),
+            title: "Search workspace".into(),
+            description: "Search text files in the Code mode workspace.".into(),
+            parameters: object_schema(
+                json!({
+                    "query": {"type": "string", "description": "Text to find"}
+                }),
+                &["query"],
+            ),
+            risky: false,
+        },
+        ToolSpec {
+            name: "code_edit".into(),
+            title: "Propose edit".into(),
+            description: "Propose a full new version of a workspace file. Does not write. The user accepts or rejects the diff.".into(),
+            parameters: object_schema(
+                json!({
+                    "path": {"type": "string", "description": "Relative file path"},
+                    "content": {"type": "string", "description": "The complete new file contents"}
+                }),
+                &["path", "content"],
+            ),
+            risky: false,
+        },
+    ]
+}
+
 pub fn enabled_builtin(toggles: &ToolToggles) -> Vec<ToolSpec> {
     builtin_tools()
         .into_iter()

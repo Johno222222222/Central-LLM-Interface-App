@@ -2,6 +2,7 @@ mod app_tools;
 mod bench;
 mod comfy_client;
 mod comfy_frontend;
+mod code_workspace;
 mod commands;
 mod keychain;
 mod runtime;
@@ -171,6 +172,10 @@ pub fn run() {
             voice::list_voices,
             voice::transcribe_wav,
             voice::speak_text,
+            code_workspace::list_code_tree,
+            code_workspace::read_code_file,
+            code_workspace::list_code_edits,
+            code_workspace::resolve_code_edit,
         ])
         .build(tauri::generate_context!())
         .expect("Central LLM Interface App failed to start")

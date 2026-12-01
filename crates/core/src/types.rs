@@ -152,6 +152,9 @@ pub struct ChatSettings {
     pub sandbox: bool,
     #[serde(default)]
     pub code: bool,
+    /// Folder Code mode may read and edit.
+    #[serde(default)]
+    pub workspace: String,
     #[serde(default)]
     pub voice: bool,
     #[serde(default)]
@@ -244,6 +247,7 @@ impl Default for ChatSettings {
             agent: false,
             sandbox: false,
             code: false,
+            workspace: String::new(),
             voice: false,
             think: false,
             effort: Effort::Default,
