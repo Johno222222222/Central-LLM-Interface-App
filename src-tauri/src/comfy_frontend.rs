@@ -67,7 +67,8 @@ async fn convert_in_window(
     tokio::time::sleep(Duration::from_millis(800)).await;
     let bytes = serde_json::to_vec(graph).map_err(|error| error.to_string())?;
     let encoded = base64_encode(&bytes);
-    let override_bytes = serde_json::to_vec(&override_payload(overrides)).map_err(|error| error.to_string())?;
+    let override_bytes =
+        serde_json::to_vec(&override_payload(overrides)).map_err(|error| error.to_string())?;
     let overrides_encoded = base64_encode(&override_bytes);
     let start = conversion_script(&encoded, &overrides_encoded);
     eval_raw(window, &start).await?;
@@ -82,7 +83,8 @@ async fn convert_in_window(
             tokio::time::sleep(Duration::from_millis(300)).await;
             continue;
         }
-        let parsed: Value = serde_json::from_str(&text).unwrap_or(json!({ "ok": false, "error": text }));
+        let parsed: Value =
+            serde_json::from_str(&text).unwrap_or(json!({ "ok": false, "error": text }));
         if parsed.get("ok").and_then(|item| item.as_bool()) == Some(true) {
             if parsed.get("source").and_then(|item| item.as_str()) != Some("graphToPrompt") {
                 return Err(NOT_READY.into());
@@ -98,7 +100,10 @@ async fn convert_in_window(
             match inline_primitives(&mut prompt) {
                 Ok(notes) => {
                     if notes.is_empty() {
-                        append_create_log(app, "graphToPrompt finished. No primitive nodes needed inlining.");
+                        append_create_log(
+                            app,
+                            "graphToPrompt finished. No primitive nodes needed inlining.",
+                        );
                     }
                     for note in &notes {
                         append_create_log(app, note);
@@ -226,15 +231,24 @@ fn conversion_script(workflow_b64: &str, overrides_b64: &str) -> String {
     )
 }
 
-fn append_create_log(app: &AppHandle, line: &str) {
-    let Some(path) = app.path().app_data_dir().ok().map(|dir| dir.join("create-debug.log")) else {
+pub(crate) fn append_create_log(app: &AppHandle, line: &str) {
+    let Some(path) = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join("create-debug.log"))
+    else {
         return;
     };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let stamp = central_llm_core::now_stamp();
-    let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    let mut file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         Ok(file) => file,
         Err(_) => return,
     };
@@ -243,7 +257,10 @@ fn append_create_log(app: &AppHandle, line: &str) {
 }
 
 pub fn create_debug_log_path(app: &AppHandle) -> Result<String, String> {
-    let dir = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let path = dir.join("create-debug.log");
     if !path.exists() {
@@ -266,7 +283,11 @@ fn workflow_document(graph: &Value) -> Value {
 
 fn looks_like_api_prompt(value: &Value) -> bool {
     value.as_object().is_some_and(|object| {
-        object.values().any(|node| node.get("class_type").and_then(|item| item.as_str()).is_some())
+        object.values().any(|node| {
+            node.get("class_type")
+                .and_then(|item| item.as_str())
+                .is_some()
+        })
     })
 }
 
@@ -284,7 +305,9 @@ fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::new();
     let mut index = 0;
     while index + 3 <= bytes.len() {
-        let value = ((bytes[index] as u32) << 16) | ((bytes[index + 1] as u32) << 8) | bytes[index + 2] as u32;
+        let value = ((bytes[index] as u32) << 16)
+            | ((bytes[index + 1] as u32) << 8)
+            | bytes[index + 2] as u32;
         out.push(TABLE[((value >> 18) & 63) as usize] as char);
         out.push(TABLE[((value >> 12) & 63) as usize] as char);
         out.push(TABLE[((value >> 6) & 63) as usize] as char);

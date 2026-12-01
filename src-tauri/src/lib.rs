@@ -6,6 +6,7 @@ mod commands;
 mod keychain;
 mod runtime;
 mod tool_runtime;
+mod voice;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -167,6 +168,9 @@ pub fn run() {
             comfy_client::create_debug_log,
             comfy_client::list_library,
             comfy_client::delete_library_file,
+            voice::list_voices,
+            voice::transcribe_wav,
+            voice::speak_text,
         ])
         .build(tauri::generate_context!())
         .expect("Central LLM Interface App failed to start")

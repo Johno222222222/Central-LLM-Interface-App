@@ -5,6 +5,10 @@
   ; nsExec does not open a console window. A missing process is not a failure.
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM llama-server.exe'
   Pop $0
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM whisper-cli.exe'
+  Pop $0
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM piper.exe'
+  Pop $0
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM central-llm-interface.exe'
   Pop $0
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM "Central LLM Interface App.exe"'

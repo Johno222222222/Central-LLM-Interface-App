@@ -289,6 +289,29 @@ pub struct AppSettings {
     pub approved_folders: Vec<String>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    /// Speak assistant replies with the local TTS voice.
+    #[serde(default)]
+    pub speak_replies: bool,
+    /// Put the transcript in the box and send it.
+    #[serde(default = "default_true")]
+    pub voice_auto_send: bool,
+    /// Whisper ggml name, such as base.en. Speech-to-text runs on the CPU.
+    #[serde(default = "default_stt_model")]
+    pub stt_model: String,
+    /// Piper voice id. Chatterbox GGUF is listed when the file is present.
+    #[serde(default = "default_tts_voice")]
+    pub tts_voice: String,
+    /// Empty uses the system default microphone.
+    #[serde(default)]
+    pub mic_device: String,
+}
+
+fn default_stt_model() -> String {
+    "base.en".into()
+}
+
+fn default_tts_voice() -> String {
+    "en_US-lessac-medium".into()
 }
 
 impl AppSettings {
@@ -312,6 +335,11 @@ impl AppSettings {
             extra_model_dirs: Vec::new(),
             approved_folders: Vec::new(),
             mcp_servers: Vec::new(),
+            speak_replies: false,
+            voice_auto_send: true,
+            stt_model: default_stt_model(),
+            tts_voice: default_tts_voice(),
+            mic_device: String::new(),
         }
     }
 }

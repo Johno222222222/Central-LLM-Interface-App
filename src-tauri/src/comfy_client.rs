@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use central_llm_core::{
-    apply_prompt_overrides, batch_warning, class_types_of_prompt, form_from_api_prompt, kind_from_class_types,
-    missing_class_types, missing_model_files, CreateOutput, CreateRun, InputValue, StoredWorkflow,
+    apply_prompt_overrides, batch_warning, class_types_of_prompt, form_from_api_prompt,
+    kind_from_class_types, missing_class_types, missing_model_files, CreateOutput, CreateRun,
+    InputValue, StoredWorkflow,
 };
 use futures_util::StreamExt;
 use serde::Serialize;
@@ -65,7 +66,8 @@ pub async fn comfy_status(state: State<'_, AppState>) -> Result<ComfyStatus, Str
 pub async fn import_workflow(app: AppHandle, path: String) -> Result<StoredWorkflow, String> {
     let state = app.state::<AppState>();
     let bytes = std::fs::read(&path).map_err(|_| "Could not read that workflow.".to_string())?;
-    let graph: Value = serde_json::from_slice(&bytes).map_err(|_| "That file is not JSON.".to_string())?;
+    let graph: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "That file is not JSON.".to_string())?;
     let settings = state
         .store
         .lock()
@@ -82,7 +84,11 @@ pub async fn import_workflow(app: AppHandle, path: String) -> Result<StoredWorkf
         .map(|item| missing_class_types(&class_types, item))
         .unwrap_or_default();
     let missing_files = missing_model_files(&inputs);
-    let format = if graph.get("nodes").is_some() { "ui" } else { "api" };
+    let format = if graph.get("nodes").is_some() {
+        "ui"
+    } else {
+        "api"
+    };
     let kind = kind_from_class_types(&class_types);
     let id = new_id();
     let dir = state.data_dir.join("workflows");
@@ -153,7 +159,11 @@ pub fn list_workflows(state: State<AppState>) -> Result<Vec<StoredWorkflow>, Str
 }
 
 #[tauri::command]
-pub fn set_workflow_tags(state: State<AppState>, id: String, tags: Vec<String>) -> Result<(), String> {
+pub fn set_workflow_tags(
+    state: State<AppState>,
+    id: String,
+    tags: Vec<String>,
+) -> Result<(), String> {
     state
         .store
         .lock()
@@ -163,12 +173,19 @@ pub fn set_workflow_tags(state: State<AppState>, id: String, tags: Vec<String>) 
 }
 
 #[tauri::command]
-pub async fn import_workflow_folder(app: AppHandle, path: String) -> Result<Vec<StoredWorkflow>, String> {
+pub async fn import_workflow_folder(
+    app: AppHandle,
+    path: String,
+) -> Result<Vec<StoredWorkflow>, String> {
     let mut imported = Vec::new();
-    let entries = std::fs::read_dir(&path).map_err(|_| "Could not read that folder.".to_string())?;
+    let entries =
+        std::fs::read_dir(&path).map_err(|_| "Could not read that folder.".to_string())?;
     for entry in entries.flatten() {
         let file = entry.path();
-        let is_json = file.extension().and_then(|item| item.to_str()).is_some_and(|item| item.eq_ignore_ascii_case("json"));
+        let is_json = file
+            .extension()
+            .and_then(|item| item.to_str())
+            .is_some_and(|item| item.eq_ignore_ascii_case("json"));
         if !is_json {
             continue;
         }
@@ -202,7 +219,9 @@ pub fn delete_workflow(state: State<AppState>, id: String) -> Result<(), String>
         .into_iter()
         .find(|item| item.id == id)
         .map(|item| item.graph_path);
-    store.delete_workflow(&id).map_err(|error| error.to_string())?;
+    store
+        .delete_workflow(&id)
+        .map_err(|error| error.to_string())?;
     drop(store);
     if let Some(path) = path {
         let _ = std::fs::remove_file(path);
@@ -211,7 +230,10 @@ pub fn delete_workflow(state: State<AppState>, id: String) -> Result<(), String>
 }
 
 #[tauri::command]
-pub fn list_create_runs(state: State<AppState>, workflow_id: String) -> Result<Vec<CreateRun>, String> {
+pub fn list_create_runs(
+    state: State<AppState>,
+    workflow_id: String,
+) -> Result<Vec<CreateRun>, String> {
     state
         .store
         .lock()
@@ -245,9 +267,12 @@ pub async fn run_workflow(
     let origin = comfy_origin(&settings);
     let _info = fetch_object_info(&state.client, &origin)
         .await
-        .ok_or_else(|| format!("ComfyUI Desktop is not running at {origin}. Start it, then try Create again."))?;
+        .ok_or_else(|| {
+            format!("ComfyUI Desktop is not running at {origin}. Start it, then try Create again.")
+        })?;
     let graph: Value = serde_json::from_slice(
-        &std::fs::read(&workflow.graph_path).map_err(|_| "The workflow file is missing.".to_string())?,
+        &std::fs::read(&workflow.graph_path)
+            .map_err(|_| "The workflow file is missing.".to_string())?,
     )
     .map_err(|_| "The workflow file is not JSON.".to_string())?;
     let mut values = values;
@@ -255,7 +280,10 @@ pub async fn run_workflow(
         if !matches!(input.kind.as_str(), "image" | "video" | "audio") {
             continue;
         }
-        let Some(change) = values.iter_mut().find(|item| item.node_id == input.node_id && item.name == input.name) else {
+        let Some(change) = values
+            .iter_mut()
+            .find(|item| item.node_id == input.node_id && item.name == input.name)
+        else {
             continue;
         };
         let Some(path) = change.value.as_str() else {
@@ -267,8 +295,10 @@ pub async fn run_workflow(
         let uploaded = upload_input(&state.client, &origin, Path::new(path)).await?;
         change.value = Value::String(uploaded);
     }
-    let mut prompt = crate::comfy_frontend::convert_with_frontend(&app, &origin, &graph, &values).await?;
+    let mut prompt =
+        crate::comfy_frontend::convert_with_frontend(&app, &origin, &graph, &values).await?;
     apply_prompt_overrides(&mut prompt, &values);
+    free_gpu_for_comfy(&app, &state, &origin).await;
     let client_id = new_id();
     let run_id = new_id();
     let run = CreateRun {
@@ -289,12 +319,8 @@ pub async fn run_workflow(
     emit_progress(&app, &run_id, "running", 0, 1, "", "Queued in ComfyUI.");
     let ws_origin = origin.replacen("http", "ws", 1);
     let ws_url = format!("{ws_origin}/ws?clientId={client_id}");
-    let progress_app = app.clone();
-    let progress_run = run_id.clone();
-    tokio::spawn(async move {
-        watch_socket(&progress_app, &progress_run, &ws_url).await;
-    });
-    let outputs = wait_for_outputs(&app, &state.client, &origin, &prompt_id, &run_id).await?;
+    let outputs =
+        wait_for_outputs(&app, &state.client, &origin, &prompt_id, &run_id, &ws_url).await?;
     let saved = save_outputs(&state, &origin, &run_id, &outputs).await?;
     state
         .store
@@ -311,7 +337,10 @@ pub async fn run_workflow(
 }
 
 #[tauri::command]
-pub async fn install_node_pack(state: State<'_, AppState>, git_url: String) -> Result<String, String> {
+pub async fn install_node_pack(
+    state: State<'_, AppState>,
+    git_url: String,
+) -> Result<String, String> {
     let url = git_url.trim();
     if !url.starts_with("https://") || url.contains(' ') || url.contains("..") {
         return Err("Paste an https git URL for the node pack.".into());
@@ -329,11 +358,14 @@ pub async fn install_node_pack(state: State<'_, AppState>, git_url: String) -> R
     let name = git_repo_name(url);
     let dest = custom.join(&name);
     if dest.exists() {
-        return Err(format!("{name} is already in custom_nodes. Restart ComfyUI Desktop to load it."));
+        return Err(format!(
+            "{name} is already in custom_nodes. Restart ComfyUI Desktop to load it."
+        ));
     }
     let mut command = std::process::Command::new("git");
     command.args(["clone", "--depth", "1", url, &dest.display().to_string()]);
-    let mut child = spawn_hidden(command).map_err(|error| format!("Could not start git. {error}"))?;
+    let mut child =
+        spawn_hidden(command).map_err(|error| format!("Could not start git. {error}"))?;
     let started = Instant::now();
     loop {
         match child.try_wait() {
@@ -395,7 +427,10 @@ pub fn delete_library_file(state: State<AppState>, path: String) -> Result<(), S
         PathBuf::from(&settings.output_dir),
         PathBuf::from(&settings.comfy_path).join("output"),
     ];
-    if !allowed.iter().any(|root| central_llm_core::path_is_inside(root, &file)) {
+    if !allowed
+        .iter()
+        .any(|root| central_llm_core::path_is_inside(root, &file))
+    {
         return Err("That file is outside the output folders.".into());
     }
     std::fs::remove_file(&file).map_err(|error| format!("Could not delete {path}. {error}"))?;
@@ -472,14 +507,22 @@ pub fn reveal_in_folder(path: String) -> Result<(), String> {
 }
 
 async fn fetch_object_info(client: &reqwest::Client, origin: &str) -> Option<Value> {
-    let response = client.get(format!("{origin}/object_info")).send().await.ok()?;
+    let response = client
+        .get(format!("{origin}/object_info"))
+        .send()
+        .await
+        .ok()?;
     if !response.status().is_success() {
         return None;
     }
     response.json().await.ok()
 }
 
-async fn upload_input(client: &reqwest::Client, origin: &str, path: &Path) -> Result<String, String> {
+async fn upload_input(
+    client: &reqwest::Client,
+    origin: &str,
+    path: &Path,
+) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
     if bytes.len() > 200_000_000 {
         return Err("That input is larger than 200 MB.".into());
@@ -500,7 +543,10 @@ async fn upload_input(client: &reqwest::Client, origin: &str, path: &Path) -> Re
         .await
         .map_err(|error| format!("Could not upload that file to ComfyUI. {error}"))?;
     if !response.status().is_success() {
-        return Err(format!("ComfyUI rejected the upload (HTTP {}).", response.status()));
+        return Err(format!(
+            "ComfyUI rejected the upload (HTTP {}).",
+            response.status()
+        ));
     }
     let body: Value = response.json().await.unwrap_or(json!({}));
     Ok(body
@@ -510,7 +556,12 @@ async fn upload_input(client: &reqwest::Client, origin: &str, path: &Path) -> Re
         .to_string())
 }
 
-async fn queue_prompt(client: &reqwest::Client, origin: &str, prompt: &Value, client_id: &str) -> Result<String, String> {
+async fn queue_prompt(
+    client: &reqwest::Client,
+    origin: &str,
+    prompt: &Value,
+    client_id: &str,
+) -> Result<String, String> {
     let response = client
         .post(format!("{origin}/prompt"))
         .json(&json!({ "prompt": prompt, "client_id": client_id }))
@@ -519,7 +570,12 @@ async fn queue_prompt(client: &reqwest::Client, origin: &str, prompt: &Value, cl
         .map_err(|error| format!("Could not queue the workflow. {error}"))?;
     let status = response.status();
     let body: Value = response.json().await.unwrap_or(json!({}));
-    if !status.is_success() || body.get("node_errors").and_then(|item| item.as_object()).is_some_and(|item| !item.is_empty()) {
+    if !status.is_success()
+        || body
+            .get("node_errors")
+            .and_then(|item| item.as_object())
+            .is_some_and(|item| !item.is_empty())
+    {
         return Err(central_llm_core::explain_queue_error(&body));
     }
     body.get("prompt_id")
@@ -528,83 +584,261 @@ async fn queue_prompt(client: &reqwest::Client, origin: &str, prompt: &Value, cl
         .ok_or_else(|| "ComfyUI did not return a prompt id.".into())
 }
 
+async fn free_gpu_for_comfy(app: &AppHandle, state: &AppState, origin: &str) {
+    let freed = state
+        .client
+        .post(format!("{origin}/free"))
+        .json(&json!({ "unload_models": true, "free_memory": true }))
+        .send()
+        .await;
+    crate::comfy_frontend::append_create_log(
+        app,
+        &format!(
+            "Asked ComfyUI to free GPU memory ({}).",
+            if freed.is_ok() { "ok" } else { "no response" }
+        ),
+    );
+    let Ok(llama) = crate::commands::local_origin(state) else {
+        return;
+    };
+    let Ok(response) = state.client.get(format!("{llama}/models")).send().await else {
+        return;
+    };
+    let Ok(body) = response.json::<Value>().await else {
+        return;
+    };
+    for id in central_llm_core::loaded_ids(&central_llm_core::parse_router_models(&body)) {
+        let _ = state
+            .client
+            .post(format!("{llama}/models/unload"))
+            .json(&json!({ "model": id }))
+            .send()
+            .await;
+        crate::comfy_frontend::append_create_log(
+            app,
+            &format!("Unloaded llama-server model {id} before Create."),
+        );
+    }
+}
+
 async fn wait_for_outputs(
     app: &AppHandle,
     client: &reqwest::Client,
     origin: &str,
     prompt_id: &str,
     run_id: &str,
+    ws_url: &str,
 ) -> Result<Vec<(String, String, String)>, String> {
-    let deadline = Instant::now() + Duration::from_secs(600);
+    let mut socket = connect_async(ws_url).await.ok().map(|(stream, _)| stream);
+    let started = Instant::now();
+    let mut last_progress = Instant::now();
+    let mut last_node = String::new();
+    let mut files = Vec::new();
+    let mut connect_failures = 0u32;
+    let mut saw_success = false;
     loop {
-        if Instant::now() > deadline {
-            return Err("ComfyUI did not finish within 10 minutes.".into());
-        }
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        let response = match client.get(format!("{origin}/history/{prompt_id}")).send().await {
-            Ok(response) => response,
-            Err(_) => continue,
-        };
-        let body: Value = response.json().await.unwrap_or(json!({}));
-        let Some(entry) = body.get(prompt_id) else {
-            continue;
-        };
-        let status = entry.pointer("/status/status_str").and_then(|item| item.as_str()).unwrap_or("");
-        if status == "error" {
-            let message = entry
-                .pointer("/status/messages")
-                .map(|item| item.to_string())
-                .unwrap_or_else(|| "ComfyUI reported an error.".into());
+        if started.elapsed() > Duration::from_secs(15 * 60) {
+            let message = format!(
+                "ComfyUI did not finish within 15 minutes{}.",
+                node_suffix(&last_node)
+            );
+            crate::comfy_frontend::append_create_log(app, &message);
             return Err(message);
         }
-        let mut files = Vec::new();
-        if let Some(outputs) = entry.get("outputs") {
-            collect_files(outputs, &mut files);
+        if saw_success && files.is_empty() && last_progress.elapsed() > Duration::from_secs(4) {
+            let message = "ComfyUI finished without an output file.".to_string();
+            crate::comfy_frontend::append_create_log(app, &message);
+            return Err(message);
         }
-        if !files.is_empty() || status == "success" {
-            if files.is_empty() {
-                return Err("ComfyUI finished without an output file.".into());
-            }
-            emit_progress(app, run_id, "running", 1, 1, "", "Fetching outputs.");
+        if !files.is_empty() && (saw_success || last_progress.elapsed() > Duration::from_secs(8)) {
+            crate::comfy_frontend::append_create_log(
+                app,
+                &format!(
+                    "Create finished with {} file(s). Last node {last_node}.",
+                    files.len()
+                ),
+            );
+            emit_progress(
+                app,
+                run_id,
+                "running",
+                1,
+                1,
+                &last_node,
+                "Fetching outputs.",
+            );
             return Ok(files);
         }
+        if files.is_empty()
+            && !last_node.is_empty()
+            && last_progress.elapsed() > Duration::from_secs(8 * 60)
+        {
+            let message = format!(
+                "ComfyUI is still on node {node} and has not produced a file for 8 minutes. The run was stopped.",
+                node = if last_node.is_empty() { "unknown" } else { last_node.as_str() }
+            );
+            crate::comfy_frontend::append_create_log(app, &message);
+            return Err(message);
+        }
+        if let Some(stream) = socket.as_mut() {
+            match tokio::time::timeout(Duration::from_millis(700), stream.next()).await {
+                Ok(Some(Ok(message))) => {
+                    if let Some(text) = message.to_text().ok().filter(|item| !item.is_empty()) {
+                        if let Ok(value) = serde_json::from_str::<Value>(text) {
+                            handle_ws(
+                                app,
+                                run_id,
+                                prompt_id,
+                                &value,
+                                &mut files,
+                                &mut last_node,
+                                &mut last_progress,
+                                &mut saw_success,
+                            )?;
+                        }
+                    }
+                    continue;
+                }
+                Ok(Some(Err(_)) | None) => {
+                    socket = None;
+                }
+                Err(_) => {}
+            }
+        }
+        match client
+            .get(format!("{origin}/history/{prompt_id}"))
+            .send()
+            .await
+        {
+            Ok(response) => {
+                connect_failures = 0;
+                let body: Value = response.json().await.unwrap_or(json!({}));
+                if let Some(entry) = body.get(prompt_id) {
+                    if central_llm_core::history_failed(entry) {
+                        let failure = central_llm_core::failure_from_history(entry);
+                        crate::comfy_frontend::append_create_log(app, &failure.detail);
+                        return Err(failure.summary);
+                    }
+                    files.extend(central_llm_core::output_files(
+                        entry.get("outputs").unwrap_or(entry),
+                    ));
+                    files.sort();
+                    files.dedup();
+                    if central_llm_core::history_finished(entry) {
+                        saw_success = true;
+                    }
+                }
+            }
+            Err(error) => {
+                connect_failures += 1;
+                crate::comfy_frontend::append_create_log(
+                    app,
+                    &format!("ComfyUI history request failed. {error}"),
+                );
+                if connect_failures >= 3 {
+                    return Err("ComfyUI crashed or restarted. Start ComfyUI Desktop, then press Create to try again.".into());
+                }
+            }
+        }
+        if socket.is_none() {
+            socket = connect_async(ws_url).await.ok().map(|(stream, _)| stream);
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
     }
 }
 
-async fn watch_socket(app: &AppHandle, run_id: &str, url: &str) {
-    let Ok((mut socket, _)) = connect_async(url).await else {
-        return;
-    };
-    let deadline = Instant::now() + Duration::from_secs(600);
-    while Instant::now() < deadline {
-        let next = tokio::time::timeout(Duration::from_secs(15), socket.next()).await;
-        let Ok(Some(Ok(message))) = next else {
-            if next.is_err() {
-                continue;
-            }
-            break;
-        };
-        let text = message.to_text().unwrap_or("");
-        if text.is_empty() {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(text) else {
-            continue;
-        };
-        let kind = value.get("type").and_then(|item| item.as_str()).unwrap_or("");
-        let data = value.get("data").cloned().unwrap_or(json!({}));
-        if kind == "progress" {
-            let value = data.get("value").and_then(|item| item.as_u64()).unwrap_or(0) as u32;
-            let max = data.get("max").and_then(|item| item.as_u64()).unwrap_or(1) as u32;
-            let node = data.get("node").and_then(|item| item.as_str()).unwrap_or("").to_string();
-            emit_progress(app, run_id, "running", value, max.max(1), &node, "ComfyUI is working.");
-        } else if kind == "execution_error" {
-            emit_progress(app, run_id, "error", 0, 1, "", "ComfyUI reported an error.");
-            break;
-        } else if kind == "execution_success" {
-            break;
-        }
+fn node_suffix(node: &str) -> String {
+    if node.is_empty() {
+        String::new()
+    } else {
+        format!(" (last node {node})")
     }
+}
+
+fn handle_ws(
+    app: &AppHandle,
+    run_id: &str,
+    prompt_id: &str,
+    value: &Value,
+    files: &mut Vec<(String, String, String)>,
+    last_node: &mut String,
+    last_progress: &mut Instant,
+    saw_success: &mut bool,
+) -> Result<(), String> {
+    let kind = value
+        .get("type")
+        .and_then(|item| item.as_str())
+        .unwrap_or("");
+    let data = value.get("data").cloned().unwrap_or(json!({}));
+    let event_prompt = data
+        .get("prompt_id")
+        .and_then(|item| item.as_str())
+        .unwrap_or("");
+    if !event_prompt.is_empty() && event_prompt != prompt_id {
+        return Ok(());
+    }
+    match kind {
+        "progress" | "executing" => {
+            if kind == "executing"
+                && data
+                    .get("node")
+                    .and_then(|item| item.as_str())
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                if !last_node.is_empty() {
+                    *saw_success = true;
+                    *last_progress = Instant::now();
+                }
+                return Ok(());
+            }
+            let node = data
+                .get("node")
+                .and_then(|item| item.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !node.is_empty() {
+                *last_node = node.clone();
+            }
+            *last_progress = Instant::now();
+            let value = data
+                .get("value")
+                .and_then(|item| item.as_u64())
+                .unwrap_or(0) as u32;
+            let max = data.get("max").and_then(|item| item.as_u64()).unwrap_or(1) as u32;
+            emit_progress(
+                app,
+                run_id,
+                "running",
+                value,
+                max.max(1),
+                &node,
+                "ComfyUI is working.",
+            );
+        }
+        "executed" => {
+            *last_progress = Instant::now();
+            if let Some(node) = data.get("node").and_then(|item| item.as_str()) {
+                *last_node = node.to_string();
+            }
+            if let Some(output) = data.get("output") {
+                files.extend(central_llm_core::output_files(output));
+                files.sort();
+                files.dedup();
+            }
+        }
+        "execution_success" => {
+            *saw_success = true;
+            *last_progress = Instant::now();
+        }
+        "execution_error" => {
+            let failure = central_llm_core::friendly_execution_error(&data);
+            crate::comfy_frontend::append_create_log(app, &failure.detail);
+            return Err(failure.summary);
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn save_outputs(
@@ -619,7 +853,9 @@ async fn save_outputs(
         .map_err(|_| "The app is busy.")?
         .get_settings()
         .map_err(|error| error.to_string())?;
-    let dir = PathBuf::from(&settings.output_dir).join("create").join(run_id);
+    let dir = PathBuf::from(&settings.output_dir)
+        .join("create")
+        .join(run_id);
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let mut saved = Vec::new();
     for (filename, subfolder, folder_type) in files {
@@ -653,27 +889,6 @@ async fn save_outputs(
     Ok(saved)
 }
 
-fn collect_files(value: &Value, out: &mut Vec<(String, String, String)>) {
-    match value {
-        Value::Object(map) => {
-            if let Some(filename) = map.get("filename").and_then(|item| item.as_str()) {
-                let subfolder = map.get("subfolder").and_then(|item| item.as_str()).unwrap_or("");
-                let folder_type = map.get("type").and_then(|item| item.as_str()).unwrap_or("output");
-                out.push((filename.to_string(), subfolder.to_string(), folder_type.to_string()));
-            }
-            for child in map.values() {
-                collect_files(child, out);
-            }
-        }
-        Value::Array(items) => {
-            for child in items {
-                collect_files(child, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn kind_for_file(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".glb")
@@ -705,11 +920,25 @@ fn git_repo_name(url: &str) -> String {
         .filter(|item| !item.is_empty())
         .unwrap_or("node-pack")
         .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '-' })
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
         .collect()
 }
 
-fn emit_progress(app: &AppHandle, run_id: &str, status: &str, value: u32, max: u32, node: &str, message: &str) {
+fn emit_progress(
+    app: &AppHandle,
+    run_id: &str,
+    status: &str,
+    value: u32,
+    max: u32,
+    node: &str,
+    message: &str,
+) {
     let _ = app.emit(
         "create-progress",
         CreateProgress {
@@ -735,7 +964,9 @@ fn query_encode(value: &str) -> String {
     let mut out = String::new();
     for byte in value.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
             _ => out.push_str(&format!("%{byte:02X}")),
         }
     }

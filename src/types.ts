@@ -74,6 +74,11 @@ export interface AppSettings {
   extraModelDirs: string[];
   approvedFolders: string[];
   mcpServers: McpServerConfig[];
+  speakReplies: boolean;
+  voiceAutoSend: boolean;
+  sttModel: string;
+  ttsVoice: string;
+  micDevice: string;
 }
 
 export interface Attachment {

@@ -13,6 +13,8 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
   const [contextLength, setContextLength] = useState(8192);
   const [gpuLayers, setGpuLayers] = useState(99);
   const [notice, setNotice] = useState<string | null>(null);
+  const [voices, setVoices] = useState<{ id: string; label: string; available: boolean; note: string }[]>([]);
+  const [mics, setMics] = useState<{ deviceId: string; label: string }[]>([]);
 
   useEffect(() => {
     void (async () => {
@@ -28,6 +30,15 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
       setContextLength(nextSettings.contextLength);
       setGpuLayers(nextSettings.gpuLayers);
       applyTheme(nextSettings.appearance);
+      setVoices(await api.listVoices());
+      if (navigator.mediaDevices?.enumerateDevices) {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        setMics(
+          devices
+            .filter((device) => device.kind === "audioinput")
+            .map((device) => ({ deviceId: device.deviceId, label: device.label || "Microphone" })),
+        );
+      }
     })();
     let stop = () => {};
     void onSettingsChanged(() => {
@@ -54,6 +65,11 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
         <p className="muted">Loading settings…</p>
       </main>
     );
+  }
+
+  async function persist(next: AppSettings) {
+    const saved = await api.saveSettings(next);
+    setSettings(saved);
   }
 
   async function chooseAppearance(appearance: Appearance) {
@@ -112,6 +128,67 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
         <p className="muted">
           Keys stay in Windows Credential Manager. Chat models live in this app&apos;s folder, not in ComfyUI.
         </p>
+
+        <section className="card" data-setting="voice">
+          <h2>Voice</h2>
+          <p className="hint">
+            Speech-to-text uses Whisper on the CPU. Spoken replies use Piper on the CPU. Neither stays on the 12 GB card with chat or ComfyUI.
+            Chatterbox GGUF is listed when the file is in the models folder. This build does not run it.
+          </p>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={settings.speakReplies}
+              onChange={(event) => void persist({ ...settings, speakReplies: event.target.checked })}
+            />
+            Speak replies
+          </label>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={settings.voiceAutoSend}
+              onChange={(event) => void persist({ ...settings, voiceAutoSend: event.target.checked })}
+            />
+            Send the transcript when I let go of the mic
+          </label>
+          <label className="field">
+            Speech-to-text model
+            <select value={settings.sttModel} onChange={(event) => void persist({ ...settings, sttModel: event.target.value })}>
+              {["tiny.en", "base.en", "small.en"].map((model) => (
+                <option key={model} value={model}>
+                  {model} (CPU, downloaded on first use)
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            Spoken voice
+            <select value={settings.ttsVoice} onChange={(event) => void persist({ ...settings, ttsVoice: event.target.value })}>
+              {(voices.length > 0 ? voices : [{ id: settings.ttsVoice, label: settings.ttsVoice, available: true, note: "" }]).map(
+                (voice) => (
+                  <option key={voice.id} value={voice.id}>
+                    {voice.label}
+                    {voice.available ? "" : " — not bundled"}
+                  </option>
+                ),
+              )}
+            </select>
+          </label>
+          {voices.find((voice) => voice.id === settings.ttsVoice)?.note ? (
+            <p className="hint">{voices.find((voice) => voice.id === settings.ttsVoice)?.note}</p>
+          ) : null}
+          <label className="field">
+            Microphone
+            <select value={settings.micDevice} onChange={(event) => void persist({ ...settings, micDevice: event.target.value })}>
+              <option value="">System default</option>
+              {mics.map((mic) => (
+                <option key={mic.deviceId} value={mic.deviceId}>
+                  {mic.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        </section>
 
         <section className="card" data-setting="appearance">
           <h2>Appearance</h2>

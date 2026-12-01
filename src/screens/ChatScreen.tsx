@@ -6,7 +6,8 @@ import { ModelPicker } from "../components/ModelPicker";
 import { SamplingPopover } from "../components/SamplingPopover";
 import { askDelete, deleteAfterYes } from "../lib/confirm";
 import { assistantErrorText, chatPickerModels, cycleEffort, effortLabel, estimateTokens, formatContext } from "../lib/chatText";
-import type { Attachment, CatalogModel, Chat, ChatMessage, ChatSummary } from "../types";
+import { encodeWav, wavBase64 } from "../lib/wav";
+import type { AppSettings, Attachment, CatalogModel, Chat, ChatMessage, ChatSummary } from "../types";
 
 export function ChatScreen() {
   const [chats, setChats] = useState<ChatSummary[]>([]);
@@ -19,6 +20,14 @@ export function ChatScreen() {
   const [sampling, setSampling] = useState(false);
   const [pendingApproval, setPendingApproval] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [listening, setListening] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const recorder = useRef<MediaRecorder | null>(null);
+  const audio = useRef<HTMLAudioElement | null>(null);
+  const spoken = useRef("");
+  const speakOn = useRef(false);
+  const stopSpeech = useRef(false);
+  const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
   const buffers = useRef(new Map<string, { text: string; thinking: string }>());
   const fileRef = useRef<HTMLInputElement>(null);
   const chatId = chat?.id;
@@ -33,6 +42,7 @@ export function ChatScreen() {
         current.text += event.text;
         current.thinking += event.thinking;
         buffers.current.set(event.messageId, current);
+        for (const sentence of takeSentences(spoken, current.text, false)) sayRef.current(sentence);
         setChat((existing) => {
           const painted = paint(existing, event.messageId, buffers.current);
           if (!painted || !event.thinking) return painted;
@@ -98,6 +108,8 @@ export function ChatScreen() {
           ),
         );
         if (event.status === "error" && event.error) setError(event.error);
+        const finished = buffers.current.get(event.messageId)?.text ?? "";
+        for (const sentence of takeSentences(spoken, finished, true)) sayRef.current(sentence);
       },
     }).then((unlisten) => {
       if (!alive) unlisten();
@@ -127,6 +139,9 @@ export function ChatScreen() {
       setChats(list);
       setModels(catalog);
       if (list[0]) setChat(await api.getChat(list[0].id));
+      const settings = await api.getSettings();
+      setAppSettings(settings);
+      speakOn.current = settings.speakReplies;
     })().catch((reason: unknown) => setError(messageOf(reason)));
   }, []);
 
@@ -173,12 +188,12 @@ export function ChatScreen() {
     await api.updateChatSettings(chat.id, next);
   }
 
-  async function send() {
+  async function sendText(text: string) {
     if (!chat || streamingId) return;
     setError(null);
     try {
       if (editingId) {
-        const started = await api.editMessage(chat.id, editingId, draft);
+        const started = await api.editMessage(chat.id, editingId, text);
         const editedId = editingId;
         setEditingId(null);
         setDraft("");
@@ -187,7 +202,7 @@ export function ChatScreen() {
           if (!current) return current;
           const index = current.messages.findIndex((message) => message.id === editedId);
           const kept = index < 0 ? current.messages : current.messages.slice(0, index);
-          const edited = index < 0 ? null : { ...current.messages[index], content: draft };
+          const edited = index < 0 ? null : { ...current.messages[index], content: text };
           return {
             ...current,
             messages: edited ? [...kept, edited, started.assistant] : [...current.messages, started.assistant],
@@ -197,11 +212,13 @@ export function ChatScreen() {
       }
       const started = await api.sendMessage(
         chat.id,
-        draft,
+        text,
         pending.map((file) => file.path),
       );
       setDraft("");
       setPending([]);
+      spoken.current = "";
+      stopSpeech.current = false;
       setStreamingId(started.assistant.id);
       setChat((current) => {
         if (!current) return current;
@@ -219,6 +236,78 @@ export function ChatScreen() {
       setStreamingId(null);
       setError(messageOf(reason));
     }
+  }
+
+  function send() {
+    void sendText(draft);
+  }
+
+  const sayRef = useRef<(sentence: string) => void>(() => {});
+  const speakChain = useRef(Promise.resolve());
+  sayRef.current = (sentence) => {
+    if (!sentence) return;
+    speakChain.current = speakChain.current.then(async () => {
+      if (!speakOn.current || stopSpeech.current) return;
+      setSpeaking(true);
+      try {
+        const path = await api.speakText(sentence);
+        await playWav(path, audio, stopSpeech);
+      } catch (reason) {
+        setError(messageOf(reason));
+      } finally {
+        setSpeaking(false);
+      }
+    });
+  };
+
+  async function holdMic() {
+    if (!chat || listening) return;
+    setError(null);
+    try {
+      const device = appSettings?.micDevice;
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: device ? { deviceId: { exact: device } } : true,
+      });
+      const rec = new MediaRecorder(stream);
+      const chunks: Blob[] = [];
+      rec.ondataavailable = (event) => {
+        if (event.data.size > 0) chunks.push(event.data);
+      };
+      rec.onstop = () => {
+        stream.getTracks().forEach((track) => track.stop());
+        setListening(false);
+        void blobToTranscript(new Blob(chunks, { type: rec.mimeType }))
+          .then((text) => {
+            setDraft(text);
+            if (appSettings?.voiceAutoSend !== false) void sendText(text);
+          })
+          .catch((reason: unknown) => setError(messageOf(reason)));
+      };
+      recorder.current = rec;
+      rec.start();
+      setListening(true);
+    } catch (reason) {
+      setError(messageOf(reason));
+    }
+  }
+
+  function releaseMic() {
+    if (recorder.current && recorder.current.state !== "inactive") recorder.current.stop();
+  }
+
+  function stopTalking() {
+    stopSpeech.current = true;
+    audio.current?.pause();
+    setSpeaking(false);
+  }
+
+  async function toggleSpeak() {
+    if (!appSettings) return;
+    const next = !appSettings.speakReplies;
+    const saved = await api.saveSettings({ ...appSettings, speakReplies: next });
+    setAppSettings(saved);
+    speakOn.current = saved.speakReplies;
+    if (!next) stopTalking();
   }
 
   async function retry(message: ChatMessage, modelId?: string) {
@@ -381,9 +470,30 @@ export function ChatScreen() {
             <button type="button" className="chip" disabled title="Coming later">
               Code
             </button>
-            <button type="button" className="chip" disabled title="Coming later">
-              Voice
+            <button
+              type="button"
+              className={listening ? "chip on" : "chip"}
+              disabled={!chat || Boolean(streamingId)}
+              onMouseDown={() => void holdMic()}
+              onMouseUp={releaseMic}
+              onMouseLeave={releaseMic}
+              title="Hold to talk. The transcript goes into the box."
+            >
+              {listening ? "Listening…" : "Mic"}
             </button>
+            <button
+              type="button"
+              className={appSettings?.speakReplies ? "chip on" : "chip"}
+              disabled={!chat}
+              onClick={() => void toggleSpeak()}
+            >
+              {appSettings?.speakReplies ? "Speaking on" : "Speak replies"}
+            </button>
+            {speaking ? (
+              <button type="button" className="chip" onClick={stopTalking}>
+                Stop
+              </button>
+            ) : null}
             <button type="button" className="chip" disabled={!chat} onClick={() => setSampling((value) => !value)}>
               Sampling
             </button>
@@ -525,4 +635,54 @@ async function attachImage(
 
 function messageOf(reason: unknown): string {
   return reason instanceof Error ? reason.message : "Something went wrong.";
+}
+
+function takeSentences(spoken: { current: string }, full: string, done: boolean): string[] {
+  const sentences: string[] = [];
+  let rest = full.slice(spoken.current.length);
+  const pattern = /^[\s\S]*?[.!?](?:\s|$)/;
+  while (pattern.test(rest)) {
+    const match = rest.match(pattern);
+    if (!match) break;
+    spoken.current += match[0];
+    rest = rest.slice(match[0].length);
+    const sentence = match[0].trim();
+    if (sentence) sentences.push(sentence);
+  }
+  if (done && rest.trim()) {
+    spoken.current = full;
+    sentences.push(rest.trim());
+  }
+  return sentences;
+}
+
+async function blobToTranscript(blob: Blob): Promise<string> {
+  const context = new AudioContext({ sampleRate: 16000 });
+  const decoded = await context.decodeAudioData(await blob.arrayBuffer());
+  const wav = encodeWav(decoded.getChannelData(0), decoded.sampleRate);
+  await context.close();
+  return api.transcribeWav(wavBase64(wav));
+}
+
+async function playWav(
+  path: string,
+  audio: RefObject<HTMLAudioElement | null>,
+  stop: RefObject<boolean>,
+) {
+  if (stop.current) return;
+  const { convertFileSrc } = await import("@tauri-apps/api/core");
+  const player = new Audio(convertFileSrc(path));
+  audio.current = player;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    player.onended = finish;
+    player.onerror = finish;
+    player.onpause = finish;
+    void player.play().catch(() => finish());
+  });
 }

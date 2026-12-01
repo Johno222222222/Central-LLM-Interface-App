@@ -6,8 +6,8 @@ use uuid::Uuid;
 use std::collections::HashMap;
 
 use crate::{
-    AppSettings, Attachment, BenchResult, Chat, ChatMessage, ChatSettings, ChatSummary, CoreError, CreateOutput,
-    CreateRun, FeedbackEntry, ProviderId, StoredWorkflow,
+    AppSettings, Attachment, BenchResult, Chat, ChatMessage, ChatSettings, ChatSummary, CoreError,
+    CreateOutput, CreateRun, FeedbackEntry, ProviderId, StoredWorkflow,
 };
 
 pub fn now_stamp() -> String {
@@ -150,6 +150,31 @@ impl Store {
             "comfy_models_dir",
             "comfy_models_dir TEXT NOT NULL DEFAULT ''",
         )?;
+        self.ensure_column(
+            "settings",
+            "speak_replies",
+            "speak_replies INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.ensure_column(
+            "settings",
+            "voice_auto_send",
+            "voice_auto_send INTEGER NOT NULL DEFAULT 1",
+        )?;
+        self.ensure_column(
+            "settings",
+            "stt_model",
+            "stt_model TEXT NOT NULL DEFAULT 'base.en'",
+        )?;
+        self.ensure_column(
+            "settings",
+            "tts_voice",
+            "tts_voice TEXT NOT NULL DEFAULT 'en_US-lessac-medium'",
+        )?;
+        self.ensure_column(
+            "settings",
+            "mic_device",
+            "mic_device TEXT NOT NULL DEFAULT ''",
+        )?;
         self.conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS model_prefs (
@@ -231,7 +256,7 @@ impl Store {
 
     pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
         self.conn.query_row(
-            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir FROM settings WHERE id = 1",
+            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device FROM settings WHERE id = 1",
             [],
             |row| {
                 let appearance: String = row.get(6)?;
@@ -239,6 +264,8 @@ impl Store {
                 let folders: String = row.get(10)?;
                 let mcp: String = row.get(11)?;
                 let enabled: i64 = row.get(13)?;
+                let speak: i64 = row.get(18)?;
+                let auto_send: i64 = row.get(19)?;
                 Ok(AppSettings {
                     llama_server_url: row.get(0)?,
                     comfy_host: row.get(1)?,
@@ -258,6 +285,11 @@ impl Store {
                     extra_model_dirs: serde_json::from_str(&extra).unwrap_or_default(),
                     approved_folders: serde_json::from_str(&folders).unwrap_or_default(),
                     mcp_servers: serde_json::from_str(&mcp).unwrap_or_default(),
+                    speak_replies: speak != 0,
+                    voice_auto_send: auto_send != 0,
+                    stt_model: row.get(20)?,
+                    tts_voice: row.get(21)?,
+                    mic_device: row.get(22)?,
                 })
             },
         ).map_err(CoreError::from)
@@ -265,8 +297,8 @@ impl Store {
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
         self.conn.execute(
-            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
              ON CONFLICT(id) DO UPDATE SET
                 llama_server_url = excluded.llama_server_url,
                 comfy_host = excluded.comfy_host,
@@ -285,7 +317,12 @@ impl Store {
                 image_models_dir = excluded.image_models_dir,
                 video_models_dir = excluded.video_models_dir,
                 lora_models_dir = excluded.lora_models_dir,
-                comfy_models_dir = excluded.comfy_models_dir",
+                comfy_models_dir = excluded.comfy_models_dir,
+                speak_replies = excluded.speak_replies,
+                voice_auto_send = excluded.voice_auto_send,
+                stt_model = excluded.stt_model,
+                tts_voice = excluded.tts_voice,
+                mic_device = excluded.mic_device",
             params![
                 settings.llama_server_url,
                 settings.comfy_host,
@@ -305,6 +342,11 @@ impl Store {
                 settings.video_models_dir,
                 settings.lora_models_dir,
                 settings.comfy_models_dir,
+                if settings.speak_replies { 1 } else { 0 },
+                if settings.voice_auto_send { 1 } else { 0 },
+                settings.stt_model,
+                settings.tts_voice,
+                settings.mic_device,
             ],
         )?;
         Ok(())
@@ -719,24 +761,47 @@ impl Store {
         let Some(index) = workflows.iter().position(|item| item.id == id) else {
             return Ok(());
         };
-        let other = if direction < 0 { index.checked_sub(1) } else { index.checked_add(1).filter(|item| *item < workflows.len()) };
+        let other = if direction < 0 {
+            index.checked_sub(1)
+        } else {
+            index.checked_add(1).filter(|item| *item < workflows.len())
+        };
         let Some(other) = other else { return Ok(()) };
         let left = &workflows[index];
         let right = &workflows[other];
-        let left_order = if left.sort_order == right.sort_order { other as i64 } else { right.sort_order };
-        let right_order = if left.sort_order == right.sort_order { index as i64 } else { left.sort_order };
-        self.conn.execute("UPDATE workflows SET sort_order = ?1 WHERE id = ?2", params![left_order, left.id])?;
-        self.conn.execute("UPDATE workflows SET sort_order = ?1 WHERE id = ?2", params![right_order, right.id])?;
+        let left_order = if left.sort_order == right.sort_order {
+            other as i64
+        } else {
+            right.sort_order
+        };
+        let right_order = if left.sort_order == right.sort_order {
+            index as i64
+        } else {
+            left.sort_order
+        };
+        self.conn.execute(
+            "UPDATE workflows SET sort_order = ?1 WHERE id = ?2",
+            params![left_order, left.id],
+        )?;
+        self.conn.execute(
+            "UPDATE workflows SET sort_order = ?1 WHERE id = ?2",
+            params![right_order, right.id],
+        )?;
         Ok(())
     }
 
     pub fn next_workflow_order(&self) -> Result<i64, CoreError> {
-        let value: i64 = self.conn.query_row("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM workflows", [], |row| row.get(0))?;
+        let value: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM workflows",
+            [],
+            |row| row.get(0),
+        )?;
         Ok(value)
     }
 
     pub fn delete_workflow(&self, id: &str) -> Result<(), CoreError> {
-        self.conn.execute("DELETE FROM workflows WHERE id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM workflows WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -821,7 +886,13 @@ impl Store {
         Ok(())
     }
 
-    pub fn update_run(&self, id: &str, status: &str, error: &str, outputs: &[CreateOutput]) -> Result<(), CoreError> {
+    pub fn update_run(
+        &self,
+        id: &str,
+        status: &str,
+        error: &str,
+        outputs: &[CreateOutput],
+    ) -> Result<(), CoreError> {
         self.conn.execute(
             "UPDATE create_runs SET status = ?1, error = ?2, outputs_json = ?3 WHERE id = ?4",
             params![status, error, serde_json::to_string(outputs)?, id],
@@ -995,7 +1066,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cllm-bench-db-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("studio.db");
-        let defaults = AppSettings::fresh(dir.join("models").display().to_string(), dir.join("out").display().to_string());
+        let defaults = AppSettings::fresh(
+            dir.join("models").display().to_string(),
+            dir.join("out").display().to_string(),
+        );
         let row = BenchResult {
             id: "row-1".into(),
             created_at: "2026-12-01T00:00:00Z".into(),
