@@ -10,11 +10,26 @@ New-Item -ItemType Directory -Force -Path $WhisperDest | Out-Null
 New-Item -ItemType Directory -Force -Path $PiperDest | Out-Null
 New-Item -ItemType Directory -Force -Path $AudioDest | Out-Null
 
+function Save-Url($Url, $Zip) {
+    $last = $null
+    for ($try = 1; $try -le 4; $try++) {
+        try {
+            if (Test-Path $Zip) { Remove-Item -Force $Zip }
+            Invoke-WebRequest -Uri $Url -OutFile $Zip
+            return
+        } catch {
+            $last = $_
+            Write-Host "Download failed (try ${try}): $($_.Exception.Message)"
+            Start-Sleep -Seconds (2 * $try)
+        }
+    }
+    throw $last
+}
+
 function Expand-Zip($Url, $Dest) {
     $Zip = Join-Path $env:TEMP ([IO.Path]::GetFileName($Url))
-    if (Test-Path $Zip) { Remove-Item -Force $Zip }
     Write-Host "Downloading $Url"
-    Invoke-WebRequest -Uri $Url -OutFile $Zip
+    Save-Url $Url $Zip
     Expand-Archive -Path $Zip -DestinationPath $Dest -Force
 }
 
