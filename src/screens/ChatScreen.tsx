@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState, type Dispatch, type PointerEvent, type RefObject, type SetStateAction } from "react";
+import { useEffect, useRef, useState, type ClipboardEvent, type Dispatch, type DragEvent, type PointerEvent, type RefObject, type SetStateAction } from "react";
 import { api, isTauri, onDesktopSession, onSettingsChanged, subscribe } from "../api";
 import { AgentMenu } from "../components/AgentMenu";
 import { DESKTOP_PREVIEW_SHOT, DesktopApproval, DesktopBanner } from "../components/DesktopApproval";
 import { KnowledgeMenu } from "../components/KnowledgeMenu";
 import { PersonaMenu } from "../components/PersonaMenu";
-import { contextSteps, MessageView } from "../components/MessageView";
+import { contextSteps, mediaUrlForPath, MessageView } from "../components/MessageView";
+import { ProjectSidebar } from "../components/ProjectSidebar";
 import { ToolsMenu } from "../components/ToolsMenu";
 import { CodePanel } from "../components/CodePanel";
 import { ModelPicker } from "../components/ModelPicker";
@@ -14,14 +15,18 @@ import { askDelete, deleteAfterYes } from "../lib/confirm";
 import { previewHash, previewSearch } from "../lib/studioPreview";
 import { assistantErrorText, chatPickerModels, cycleEffort, effortLabel, estimateTokens, formatContext } from "../lib/chatText";
 import { encodeWav, wavBase64 } from "../lib/wav";
-import type { AppSettings, Attachment, CatalogModel, Chat, ChatMessage, ChatSearchHit, ChatSummary } from "../types";
+import type { AppSettings, Attachment, CatalogModel, Chat, ChatMessage, ChatSearchHit, ChatSummary, Project } from "../types";
 
 export function ChatScreen() {
   const [chats, setChats] = useState<ChatSummary[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState("");
   const [chat, setChat] = useState<Chat | null>(null);
   const [models, setModels] = useState<CatalogModel[]>([]);
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState<Attachment[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const [lightbox, setLightbox] = useState<{ src: string; name: string } | null>(null);
   const [streamingId, setStreamingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sampling, setSampling] = useState(false);
@@ -190,8 +195,9 @@ export function ChatScreen() {
   useEffect(() => {
     let stop = () => {};
     void onSettingsChanged(() => {
-      if (!chatId) return;
-      void api.getChat(chatId).then(setChat).catch(() => undefined);
+      if (chatId) void api.getChat(chatId).then(setChat).catch(() => undefined);
+      void api.listChats().then(setChats).catch(() => undefined);
+      void api.listProjects().then(setProjects).catch(() => undefined);
       void api.listModels().then(setModels).catch(() => undefined);
     }).then((unlisten) => {
       stop = unlisten;
@@ -200,10 +206,61 @@ export function ChatScreen() {
   }, [chatId]);
 
   useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setLightbox(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightbox]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let alive = true;
+    let stop = () => {};
+    void import("@tauri-apps/api/webview")
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((event) => {
+          if (!alive) return;
+          if (event.payload.type === "over") {
+            setDragging(true);
+          } else if (event.payload.type === "leave") {
+            setDragging(false);
+          } else if (event.payload.type === "drop") {
+            setDragging(false);
+            const imagePaths = event.payload.paths.filter((p) =>
+              /\.(png|jpe?g|gif|webp)$/i.test(p),
+            );
+            for (const path of imagePaths) {
+              void api
+                .stageAttachment(path)
+                .then((staged) => setPending((files) => [...files, staged]))
+                .catch((reason: unknown) => setError(messageOf(reason)));
+            }
+          }
+        }),
+      )
+      .then((unlisten) => {
+        if (!alive) unlisten();
+        else stop = unlisten;
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+      stop();
+    };
+  }, []);
+
+  useEffect(() => {
     void (async () => {
-      const [list, catalog] = await Promise.all([api.listChats(), api.listModels()]);
+      const [list, catalog, projectList] = await Promise.all([
+        api.listChats(),
+        api.listModels(),
+        api.listProjects(),
+      ]);
       setChats(list);
       setModels(catalog);
+      setProjects(projectList);
       if (list[0]) setChat(await api.getChat(list[0].id));
       const settings = await api.getSettings();
       setAppSettings(settings);
@@ -211,6 +268,15 @@ export function ChatScreen() {
       setVoices(await api.listVoices());
     })().catch((reason: unknown) => setError(messageOf(reason)));
   }, []);
+
+  async function refreshProjects() {
+    const [nextProjects, nextChats] = await Promise.all([api.listProjects(), api.listChats()]);
+    setProjects(nextProjects);
+    setChats(nextChats);
+    if (chatId) {
+      void api.getChat(chatId).then(setChat).catch(() => undefined);
+    }
+  }
 
   async function openChat(id: string) {
     setError(null);
@@ -220,7 +286,7 @@ export function ChatScreen() {
   async function newChat() {
     const provider = chat?.provider ?? "local";
     const modelId = chat?.modelId || chatPickerModels(models).find((model) => model.provider === "local")?.id || "";
-    const created = await api.createChat(provider, modelId);
+    const created = await api.createChat(provider, modelId, activeProjectId || undefined);
     setChats((list) => [created, ...list.filter((item) => item.id !== created.id)]);
     setChat(created);
     setDraft("");
@@ -255,9 +321,22 @@ export function ChatScreen() {
     await api.updateChatSettings(chat.id, next);
   }
 
-  async function sendText(text: string) {
+  async function sendText(rawText: string) {
     if (!chat || streamingId) return;
     setError(null);
+    let text = rawText;
+    // Support `/plan <prompt>` slash command directly from composer
+    if (/^\/plan(?:\s|$)/i.test(text.trim())) {
+      const stripped = text.trim().replace(/^\/plan\s*/i, "");
+      if (!chat.settings.plan) {
+        await saveSettings({ ...chat.settings, plan: true });
+      }
+      if (!stripped) {
+        setDraft("");
+        return;
+      }
+      text = stripped;
+    }
     try {
       if (editingId) {
         const started = await api.editMessage(chat.id, editingId, text);
@@ -307,6 +386,115 @@ export function ChatScreen() {
 
   function send() {
     void sendText(draft);
+  }
+
+  async function approvePlan(message: ChatMessage) {
+    if (!chat || streamingId) return;
+    try {
+      await api.setMessagePlanState(message.id, "approved");
+      const nextSettings = { ...chat.settings, plan: false };
+      await api.updateChatSettings(chat.id, nextSettings);
+      setChat((current) =>
+        current
+          ? {
+              ...current,
+              settings: nextSettings,
+              messages: current.messages.map((item) =>
+                item.id === message.id ? { ...item, planState: "approved" } : item,
+              ),
+            }
+          : current,
+      );
+      await sendText("Approved. Execute the plan above now.");
+    } catch (reason) {
+      setError(messageOf(reason));
+    }
+  }
+
+  async function revisePlan(message: ChatMessage, feedback: string) {
+    if (!chat || streamingId) return;
+    try {
+      await api.setMessagePlanState(message.id, "revised");
+      const nextSettings = { ...chat.settings, plan: true };
+      await api.updateChatSettings(chat.id, nextSettings);
+      setChat((current) =>
+        current
+          ? {
+              ...current,
+              settings: nextSettings,
+              messages: current.messages.map((item) =>
+                item.id === message.id ? { ...item, planState: "revised" } : item,
+              ),
+            }
+          : current,
+      );
+      await sendText(`Revise the plan based on this feedback:\n${feedback}`);
+    } catch (reason) {
+      setError(messageOf(reason));
+    }
+  }
+
+  async function stageFileBlob(file: File) {
+    if (!file.type.startsWith("image/")) return;
+    try {
+      const base64 = await fileToBase64(file);
+      const staged = await api.stageAttachmentBytes(
+        file.name || `clipboard-${Date.now()}.png`,
+        file.type || "image/png",
+        base64,
+      );
+      setPending((files) => [...files, staged]);
+    } catch (reason) {
+      setError(messageOf(reason));
+    }
+  }
+
+  function handlePaste(event: ClipboardEvent<HTMLElement>) {
+    const items = event.clipboardData?.items;
+    if (!items) return;
+    const imageFiles: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.type.startsWith("image/")) {
+        const file = item.getAsFile();
+        if (file) imageFiles.push(file);
+      }
+    }
+    if (imageFiles.length === 0) return;
+    event.preventDefault();
+    for (const file of imageFiles) {
+      void stageFileBlob(file);
+    }
+  }
+
+  function handleDragOver(event: DragEvent<HTMLElement>) {
+    event.preventDefault();
+    setDragging(true);
+  }
+
+  function handleDragLeave(event: DragEvent<HTMLElement>) {
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    setDragging(false);
+  }
+
+  function handleDrop(event: DragEvent<HTMLElement>) {
+    event.preventDefault();
+    setDragging(false);
+    const files = Array.from(event.dataTransfer?.files ?? []).filter((file) =>
+      file.type.startsWith("image/"),
+    );
+    for (const file of files) {
+      void stageFileBlob(file);
+    }
+  }
+
+  async function assignChatProject(targetChatId: string, projectId: string) {
+    try {
+      const updated = await api.setChatProject(targetChatId, projectId);
+      setChats((list) => list.map((item) => (item.id === updated.id ? { ...item, projectId: updated.projectId } : item)));
+      if (chat?.id === updated.id) setChat(updated);
+    } catch (reason) {
+      setError(messageOf(reason));
+    }
   }
 
   const sayRef = useRef<(sentence: string) => void>(() => {});
@@ -524,13 +712,25 @@ export function ChatScreen() {
     }, 200);
     return () => window.clearTimeout(handle);
   }, [chatQuery]);
+  const visibleChats = activeProjectId
+    ? chats.filter((item) => item.projectId === activeProjectId)
+    : chats;
+
   return (
     <div className="chat-shell">
       {desktopActive ? <DesktopBanner onStop={() => void api.stopDesktop()} /> : null}
       <aside className="sidebar">
         <button type="button" className="new-chat" onClick={() => void newChat()}>
-          New chat
+          {activeProjectId ? "New project chat" : "New chat"}
         </button>
+        <ProjectSidebar
+          projects={projects}
+          chats={chats}
+          activeProjectId={activeProjectId}
+          onSelectProject={setActiveProjectId}
+          onProjectsChanged={refreshProjects}
+          onError={(msg) => setError(msg)}
+        />
         <input
           className="chat-search"
           aria-label="Search chats"
@@ -549,11 +749,16 @@ export function ChatScreen() {
           </div>
         ) : null}
         <div className="chat-list">
-          {chats.map((item) => (
+          {visibleChats.map((item) => (
             <div key={item.id} className={item.id === chatId ? "chat-row active" : "chat-row"}>
               <button type="button" className="chat-open" onClick={() => void openChat(item.id)}>
                 <strong>{item.title}</strong>
-                <span>{item.modelId || "No model"}</span>
+                <span>
+                  {item.modelId || "No model"}
+                  {item.projectId && !activeProjectId
+                    ? ` · ${projects.find((p) => p.id === item.projectId)?.name ?? "Project"}`
+                    : ""}
+                </span>
               </button>
               <button type="button" className="icon-btn" aria-label={`Delete ${item.title}`} onClick={() => void removeChat(item.id)}>
                 ×
@@ -561,6 +766,20 @@ export function ChatScreen() {
             </div>
           ))}
         </div>
+        {chat && projects.length > 0 ? (
+          <div className="chat-project-assign">
+            <PillSelect
+              label="Chat project"
+              placement="up"
+              value={chat.projectId || ""}
+              options={[
+                { id: "", label: "No project" },
+                ...projects.map((p) => ({ id: p.id, label: `Project: ${p.name}` })),
+              ]}
+              onChange={(projectId) => void assignChatProject(chat.id, projectId)}
+            />
+          </div>
+        ) : null}
       </aside>
       <section className="thread">
         <div className={chat?.settings.code ? "thread-split" : "thread-split solo"}>
@@ -579,6 +798,9 @@ export function ChatScreen() {
                 }}
                 onRetry={(item, modelId) => void retry(item, modelId)}
                 onBranch={(item) => void branch(item)}
+                onZoomImage={(src, name) => setLightbox({ src, name })}
+                onApprovePlan={(item) => void approvePlan(item)}
+                onRevisePlan={(item, feedback) => void revisePlan(item, feedback)}
                 now={now}
                 onFeedback={(item, rating, note) => {
                   if (!chat) return;
@@ -589,7 +811,7 @@ export function ChatScreen() {
           ) : (
             <div className="empty-thread">
               <h1>Chat</h1>
-              <p className="muted">Pick a model, then send a message. Threads stay on this computer.</p>
+              <p className="muted">Pick a model, then send a message. Paste screenshots with Ctrl+V or drop images here.</p>
             </div>
           )}
         </div>
@@ -606,7 +828,11 @@ export function ChatScreen() {
         ) : null}
         </div>
         <form
-          className="composer"
+          className={dragging ? "composer drag-over" : "composer"}
+          onPaste={handlePaste}
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
           onSubmit={(event) => {
             event.preventDefault();
             void send();
@@ -669,6 +895,15 @@ export function ChatScreen() {
             </button>
           </div>
           <div className="composer-line">
+            <button
+              type="button"
+              className={chat?.settings.plan ? "chip on" : "chip"}
+              disabled={!chat}
+              title="Investigate read-only and draft a Plan card before making edits (/plan)"
+              onClick={() => chat && void saveSettings({ ...chat.settings, plan: !chat.settings.plan })}
+            >
+              Plan
+            </button>
             <button
               type="button"
               className={chat?.settings.code ? "chip on" : "chip"}
@@ -760,15 +995,30 @@ export function ChatScreen() {
             </button>
           </div>
           {pending.length > 0 ? (
-            <div className="chip-row">
-              {pending.map((file) => (
-                <span key={file.path} className="pending-file">
-                  {file.name}
-                  <button type="button" onClick={() => setPending((files) => files.filter((item) => item.path !== file.path))}>
-                    ×
-                  </button>
-                </span>
-              ))}
+            <div className="chip-row pending-thumbs">
+              {pending.map((file) => {
+                const src = mediaUrlForPath(file.path);
+                return (
+                  <span key={file.path} className="pending-file pending-thumb-chip">
+                    <button
+                      type="button"
+                      className="pending-thumb-zoom"
+                      title={`Zoom ${file.name}`}
+                      onClick={() => setLightbox({ src, name: file.name })}
+                    >
+                      <img src={src} alt={file.name} />
+                      <span>{file.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${file.name}`}
+                      onClick={() => setPending((files) => files.filter((item) => item.path !== file.path))}
+                    >
+                      ×
+                    </button>
+                  </span>
+                );
+              })}
             </div>
           ) : null}
           {sampling && chat ? (
@@ -839,8 +1089,40 @@ export function ChatScreen() {
           {error ? <p className="banner">{error}</p> : null}
         </form>
       </section>
+      {lightbox ? (
+        <div
+          className="lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightbox.name}
+          onClick={() => setLightbox(null)}
+        >
+          <div className="lightbox-frame" onClick={(event) => event.stopPropagation()}>
+            <div className="lightbox-bar">
+              <span>{lightbox.name}</span>
+              <button type="button" className="secondary row-btn" onClick={() => setLightbox(null)}>
+                Close
+              </button>
+            </div>
+            <img src={lightbox.src} alt={lightbox.name} />
+          </div>
+        </div>
+      ) : null}
     </div>
   );
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const comma = result.indexOf(",");
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error("Could not read image."));
+    reader.readAsDataURL(file);
+  });
 }
 
 function useTicker(active: boolean) {

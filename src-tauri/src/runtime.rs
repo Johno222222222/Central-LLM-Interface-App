@@ -62,6 +62,14 @@ pub fn release_for_other_model(process: &mut LlamaProcess) {
     process.detail = "llama-server is stopped so another model can use the GPU.".into();
 }
 
+pub fn loaded_model_id(process: &LlamaProcess) -> Option<String> {
+    if process.mode == "bundled" && process.child.is_some() && !process.loaded_model.trim().is_empty() {
+        Some(process.loaded_model.clone())
+    } else {
+        None
+    }
+}
+
 pub fn child_pid(process: &LlamaProcess) -> Option<u32> {
     process.child.as_ref().map(|child| child.id())
 }

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use crate::{
     search_chats, AgentProfile, AppSettings, Attachment, BenchResult, Chat, ChatMessage, ChatSearchHit,
     ChatSettings, ChatSummary, CoreError, CreateOutput, CreateRun, FeedbackEntry, KbChunk, KbCollection,
-    MemoryFact, Persona, ProviderId, StoredWorkflow,
+    MemoryFact, Persona, Project, ProviderId, ScheduledTask, StoredWorkflow,
 };
 
 pub fn now_stamp() -> String {
@@ -205,6 +205,26 @@ impl Store {
             "agent_step_cap",
             "agent_step_cap INTEGER NOT NULL DEFAULT 25",
         )?;
+        self.ensure_column(
+            "settings",
+            "minimize_to_tray",
+            "minimize_to_tray INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.ensure_column(
+            "chats",
+            "project_id",
+            "project_id TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "messages",
+            "plan_mode",
+            "plan_mode INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.ensure_column(
+            "messages",
+            "plan_state",
+            "plan_state TEXT NOT NULL DEFAULT ''",
+        )?;
         self.conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS model_prefs (
@@ -290,6 +310,35 @@ impl Store {
                 body TEXT NOT NULL,
                 embedding_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                workspace TEXT NOT NULL DEFAULT '',
+                kb_collection_id TEXT NOT NULL DEFAULT '',
+                instructions TEXT NOT NULL DEFAULT '',
+                comfy_subfolder TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS schedules (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                schedule_kind TEXT NOT NULL DEFAULT 'interval',
+                interval_minutes INTEGER NOT NULL DEFAULT 60,
+                daily_time TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
+                model_id TEXT NOT NULL DEFAULT '',
+                project_id TEXT NOT NULL DEFAULT '',
+                agent_id TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_run_at TEXT NOT NULL DEFAULT '',
+                last_status TEXT NOT NULL DEFAULT '',
+                last_output TEXT NOT NULL DEFAULT '',
+                last_chat_id TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
             ",
         )?;
         let count: i64 = self
@@ -343,7 +392,7 @@ impl Store {
 
     pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
         self.conn.query_row(
-            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap FROM settings WHERE id = 1",
+            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray FROM settings WHERE id = 1",
             [],
             |row| {
                 let appearance: String = row.get(6)?;
@@ -356,6 +405,7 @@ impl Store {
                 let calculator: i64 = row.get(24)?;
                 let weather: i64 = row.get(25)?;
                 let memory_auto: i64 = row.get(26)?;
+                let minimize_to_tray: i64 = row.get(28)?;
                 Ok(AppSettings {
                     llama_server_url: row.get(0)?,
                     comfy_host: row.get(1)?,
@@ -385,6 +435,7 @@ impl Store {
                     weather_enabled: weather != 0,
                     memory_auto: memory_auto != 0,
                     agent_step_cap: row.get::<_, u32>(27)?.clamp(1, 100),
+                    minimize_to_tray: minimize_to_tray != 0,
                 })
             },
         ).map_err(CoreError::from)
@@ -392,8 +443,8 @@ impl Store {
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
         self.conn.execute(
-            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
+            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
              ON CONFLICT(id) DO UPDATE SET
                 llama_server_url = excluded.llama_server_url,
                 comfy_host = excluded.comfy_host,
@@ -422,7 +473,8 @@ impl Store {
                 calculator_enabled = excluded.calculator_enabled,
                 weather_enabled = excluded.weather_enabled,
                 memory_auto = excluded.memory_auto,
-                agent_step_cap = excluded.agent_step_cap",
+                agent_step_cap = excluded.agent_step_cap,
+                minimize_to_tray = excluded.minimize_to_tray",
             params![
                 settings.llama_server_url,
                 settings.comfy_host,
@@ -452,6 +504,7 @@ impl Store {
                 if settings.weather_enabled { 1 } else { 0 },
                 if settings.memory_auto { 1 } else { 0 },
                 settings.agent_step_cap.clamp(1, 100),
+                if settings.minimize_to_tray { 1 } else { 0 },
             ],
         )?;
         Ok(())
@@ -459,7 +512,7 @@ impl Store {
 
     pub fn list_chats(&self) -> Result<Vec<ChatSummary>, CoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, created_at, updated_at, model_id, provider, context_used, context_limit
+            "SELECT id, title, created_at, updated_at, model_id, provider, context_used, context_limit, project_id
              FROM chats ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -472,6 +525,7 @@ impl Store {
                 provider: parse_provider(&row.get::<_, String>(5)?),
                 context_used: row.get(6)?,
                 context_limit: row.get(7)?,
+                project_id: row.get(8)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
@@ -481,7 +535,7 @@ impl Store {
         let summary = self.chat_summary(id)?;
         let settings = self.chat_settings(id)?;
         let mut stmt = self.conn.prepare(
-            "SELECT id, role, content, thinking, attachments_json, created_at, provider, model_id, tools_json, status, stop_reason, finished_at, thinking_started_at, thinking_finished_at
+            "SELECT id, role, content, thinking, attachments_json, created_at, provider, model_id, tools_json, status, stop_reason, finished_at, thinking_started_at, thinking_finished_at, plan_mode, plan_state
              FROM messages WHERE chat_id = ?1 ORDER BY created_at ASC, rowid ASC",
         )?;
         let messages = stmt
@@ -489,6 +543,7 @@ impl Store {
                 let attachments: String = row.get(4)?;
                 let provider: Option<String> = row.get(6)?;
                 let tools: String = row.get(8)?;
+                let plan_mode: i64 = row.get(14)?;
                 Ok(ChatMessage {
                     id: row.get(0)?,
                     role: row.get(1)?,
@@ -504,6 +559,8 @@ impl Store {
                     finished_at: row.get(11)?,
                     thinking_started_at: row.get(12)?,
                     thinking_finished_at: row.get(13)?,
+                    plan_mode: plan_mode != 0,
+                    plan_state: row.get(15)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -518,6 +575,7 @@ impl Store {
             settings,
             context_used: summary.context_used,
             context_limit: summary.context_limit,
+            project_id: summary.project_id,
         })
     }
 
@@ -571,8 +629,8 @@ impl Store {
     pub fn insert_message(&self, chat_id: &str, message: &ChatMessage) -> Result<(), CoreError> {
         let attachments = serde_json::to_string(&message.attachments)?;
         self.conn.execute(
-            "INSERT INTO messages (id, chat_id, role, content, thinking, attachments_json, created_at, provider, model_id, tools_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO messages (id, chat_id, role, content, thinking, attachments_json, created_at, provider, model_id, tools_json, plan_mode, plan_state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 message.id,
                 chat_id,
@@ -584,7 +642,25 @@ impl Store {
                 message.provider.map(|provider| provider.slug().to_string()),
                 message.model_id,
                 serde_json::to_string(&message.tool_steps).unwrap_or_else(|_| "[]".into()),
+                if message.plan_mode { 1 } else { 0 },
+                message.plan_state,
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_message_plan_state(&self, message_id: &str, plan_state: &str) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE messages SET plan_state = ?1 WHERE id = ?2",
+            params![plan_state, message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_project(&self, chat_id: &str, project_id: &str) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE chats SET project_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![project_id, now_stamp(), chat_id],
         )?;
         Ok(())
     }
@@ -668,7 +744,7 @@ impl Store {
     fn chat_summary(&self, id: &str) -> Result<ChatSummary, CoreError> {
         self.conn
             .query_row(
-                "SELECT id, title, created_at, updated_at, model_id, provider, context_used, context_limit FROM chats WHERE id = ?1",
+                "SELECT id, title, created_at, updated_at, model_id, provider, context_used, context_limit, project_id FROM chats WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok(ChatSummary {
@@ -680,6 +756,7 @@ impl Store {
                         provider: parse_provider(&row.get::<_, String>(5)?),
                         context_used: row.get(6)?,
                         context_limit: row.get(7)?,
+                        project_id: row.get(8)?,
                     })
                 },
             )
@@ -984,6 +1061,189 @@ pub fn new_message(
         finished_at: String::new(),
         thinking_started_at: String::new(),
         thinking_finished_at: String::new(),
+        plan_mode: false,
+        plan_state: String::new(),
+    }
+}
+
+impl Store {
+    /// Create a consistent online snapshot of the SQLite database using `VACUUM INTO`.
+    pub fn backup_to(&self, dest: &Path) -> Result<(), CoreError> {
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
+        }
+        let target = dest.to_string_lossy().replace('\'', "''");
+        self.conn
+            .execute_batch(&format!("VACUUM INTO '{target}';"))?;
+        Ok(())
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<Project>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, description, workspace, kb_collection_id, instructions, comfy_subfolder, created_at, updated_at
+             FROM projects ORDER BY updated_at DESC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Project {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                description: row.get(2)?,
+                workspace: row.get(3)?,
+                kb_collection_id: row.get(4)?,
+                instructions: row.get(5)?,
+                comfy_subfolder: row.get(6)?,
+                created_at: row.get(7)?,
+                updated_at: row.get(8)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn get_project(&self, id: &str) -> Result<Option<Project>, CoreError> {
+        if id.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(self.list_projects()?.into_iter().find(|project| project.id == id))
+    }
+
+    pub fn save_project(&self, project: &Project) -> Result<(), CoreError> {
+        let now = now_stamp();
+        let created = if project.created_at.trim().is_empty() {
+            now.clone()
+        } else {
+            project.created_at.clone()
+        };
+        let subfolder = crate::sanitize_subfolder(&project.comfy_subfolder);
+        self.conn.execute(
+            "INSERT INTO projects (id, name, description, workspace, kb_collection_id, instructions, comfy_subfolder, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                workspace = excluded.workspace,
+                kb_collection_id = excluded.kb_collection_id,
+                instructions = excluded.instructions,
+                comfy_subfolder = excluded.comfy_subfolder,
+                updated_at = excluded.updated_at",
+            params![
+                project.id,
+                project.name,
+                project.description,
+                project.workspace,
+                project.kb_collection_id,
+                project.instructions,
+                subfolder,
+                created,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_project(&self, id: &str) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE chats SET project_id = '' WHERE project_id = ?1",
+            params![id],
+        )?;
+        self.conn
+            .execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_schedules(&self) -> Result<Vec<ScheduledTask>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, prompt, schedule_kind, interval_minutes, daily_time, provider, model_id, project_id, agent_id, enabled, last_run_at, last_status, last_output, last_chat_id, created_at
+             FROM schedules ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let enabled: i64 = row.get(10)?;
+            Ok(ScheduledTask {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                prompt: row.get(2)?,
+                schedule_kind: row.get(3)?,
+                interval_minutes: row.get::<_, u32>(4)?.max(5),
+                daily_time: row.get(5)?,
+                provider: row.get(6)?,
+                model_id: row.get(7)?,
+                project_id: row.get(8)?,
+                agent_id: row.get(9)?,
+                enabled: enabled != 0,
+                last_run_at: row.get(11)?,
+                last_status: row.get(12)?,
+                last_output: row.get(13)?,
+                last_chat_id: row.get(14)?,
+                created_at: row.get(15)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn save_schedule(&self, task: &ScheduledTask) -> Result<(), CoreError> {
+        let created = if task.created_at.trim().is_empty() {
+            now_stamp()
+        } else {
+            task.created_at.clone()
+        };
+        let kind = if task.schedule_kind.eq_ignore_ascii_case("daily") {
+            "daily"
+        } else {
+            "interval"
+        };
+        self.conn.execute(
+            "INSERT INTO schedules (id, name, prompt, schedule_kind, interval_minutes, daily_time, provider, model_id, project_id, agent_id, enabled, last_run_at, last_status, last_output, last_chat_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                prompt = excluded.prompt,
+                schedule_kind = excluded.schedule_kind,
+                interval_minutes = excluded.interval_minutes,
+                daily_time = excluded.daily_time,
+                provider = excluded.provider,
+                model_id = excluded.model_id,
+                project_id = excluded.project_id,
+                agent_id = excluded.agent_id,
+                enabled = excluded.enabled",
+            params![
+                task.id,
+                task.name,
+                task.prompt,
+                kind,
+                task.interval_minutes.max(5),
+                task.daily_time,
+                task.provider,
+                task.model_id,
+                task.project_id,
+                task.agent_id,
+                if task.enabled { 1 } else { 0 },
+                task.last_run_at,
+                task.last_status,
+                task.last_output,
+                task.last_chat_id,
+                created,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_schedule_run(
+        &self,
+        id: &str,
+        status: &str,
+        output: &str,
+        chat_id: &str,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE schedules SET last_run_at = ?1, last_status = ?2, last_output = ?3, last_chat_id = ?4 WHERE id = ?5",
+            params![now_stamp(), status, output, chat_id, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_schedule(&self, id: &str) -> Result<(), CoreError> {
+        self.conn
+            .execute("DELETE FROM schedules WHERE id = ?1", params![id])?;
+        Ok(())
     }
 }
 
@@ -1409,6 +1669,84 @@ mod tests {
         assert!((listed[0].gen_tps - 40.0).abs() < 0.01);
         store.clear_benchmarks().unwrap();
         assert!(store.list_benchmarks().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn projects_schedules_plan_state_and_vacuum_backup_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("cllm-p2-db-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("studio.db");
+        let snapshot = dir.join("snapshot.db");
+        let defaults = AppSettings::fresh(
+            dir.join("models").display().to_string(),
+            dir.join("out").display().to_string(),
+        );
+        let store = Store::open(&path, &defaults).unwrap();
+
+        let project = Project {
+            id: "proj-1".into(),
+            name: "Project JOHNO FPS".into(),
+            description: "UE5 FPS".into(),
+            workspace: r"D:\JOHNO FPS".into(),
+            kb_collection_id: "kb-1".into(),
+            instructions: "Keep weapons data-driven.".into(),
+            comfy_subfolder: "JOHNO-FPS".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        store.save_project(&project).unwrap();
+        let chat = store
+            .create_chat(ProviderId::Local, "qwen.gguf", 8192)
+            .unwrap();
+        store.set_chat_project(&chat.id, "proj-1").unwrap();
+        let mut plan_msg = new_message("assistant", "1. Inspect files", Vec::new(), None, None);
+        plan_msg.plan_mode = true;
+        plan_msg.plan_state = "pending".into();
+        store.insert_message(&chat.id, &plan_msg).unwrap();
+        store.set_message_plan_state(&plan_msg.id, "approved").unwrap();
+
+        let task = ScheduledTask {
+            id: "sched-1".into(),
+            name: "Daily check".into(),
+            prompt: "Summarize notes".into(),
+            schedule_kind: "daily".into(),
+            interval_minutes: 60,
+            daily_time: "09:00".into(),
+            provider: "local".into(),
+            model_id: "qwen.gguf".into(),
+            project_id: "proj-1".into(),
+            agent_id: String::new(),
+            enabled: true,
+            last_run_at: String::new(),
+            last_status: String::new(),
+            last_output: String::new(),
+            last_chat_id: String::new(),
+            created_at: String::new(),
+        };
+        store.save_schedule(&task).unwrap();
+        store
+            .record_schedule_run("sched-1", "done", "All good", &chat.id)
+            .unwrap();
+
+        store.backup_to(&snapshot).unwrap();
+        drop(store);
+
+        let restored = Store::open(&snapshot, &defaults).unwrap();
+        let projects = restored.list_projects().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name, "Project JOHNO FPS");
+        let loaded_chat = restored.get_chat(&chat.id).unwrap();
+        assert_eq!(loaded_chat.project_id, "proj-1");
+        assert!(loaded_chat.messages[0].plan_mode);
+        assert_eq!(loaded_chat.messages[0].plan_state, "approved");
+        let schedules = restored.list_schedules().unwrap();
+        assert_eq!(schedules.len(), 1);
+        assert_eq!(schedules[0].last_status, "done");
+        assert_eq!(schedules[0].last_output, "All good");
+
+        restored.delete_project("proj-1").unwrap();
+        assert_eq!(restored.get_chat(&chat.id).unwrap().project_id, "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -27,7 +27,7 @@ use crate::keychain::KeychainStore;
 use crate::runtime::{
     self, apply_health, health_snapshot, probe_origin, sync_runtime, validate_origin,
 };
-use crate::tool_runtime::{collect_tools, run_tool};
+use crate::tool_runtime::{collect_tools, run_tool_with_preview, tool_needs_approval};
 use crate::AppState;
 use central_llm_core::SecretStore;
 
@@ -57,6 +57,19 @@ struct ChatDelta {
     message_id: String,
     text: String,
     thinking: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelDownloadProgress {
+    repo: String,
+    file: String,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    bytes_per_sec: f64,
+    percent: f64,
+    status: String,
+    message: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -556,13 +569,36 @@ pub fn create_chat(
     state: State<AppState>,
     provider: ProviderId,
     model_id: String,
+    project_id: Option<String>,
 ) -> Result<Chat, String> {
     let store = guard(&state.store)?;
     let settings = store.get_settings().map_err(|error| error.to_string())?;
     let overrides = store.model_context_overrides().unwrap_or_default();
     let limit = context_limit(provider, &model_id, &settings, &overrides);
-    store
+    let mut chat = store
         .create_chat(provider, &model_id, limit)
+        .map_err(|error| error.to_string())?;
+    if let Some(pid) = project_id.filter(|value| !value.trim().is_empty()) {
+        store
+            .set_chat_project(&chat.id, &pid)
+            .map_err(|error| error.to_string())?;
+        if let Ok(Some(project)) = store.get_project(&pid) {
+            central_llm_core::apply_project_defaults(&mut chat.settings, &project);
+            let _ = store.update_chat_settings(&chat.id, &chat.settings);
+        }
+        chat = store.get_chat(&chat.id).map_err(|error| error.to_string())?;
+    }
+    Ok(chat)
+}
+
+#[tauri::command]
+pub fn set_message_plan_state(
+    state: State<AppState>,
+    message_id: String,
+    plan_state: String,
+) -> Result<(), String> {
+    guard(&state.store)?
+        .set_message_plan_state(&message_id, &plan_state)
         .map_err(|error| error.to_string())
 }
 
@@ -630,6 +666,61 @@ pub fn stage_attachment(state: State<AppState>, source_path: String) -> Result<A
 }
 
 #[tauri::command]
+pub fn stage_attachment_bytes(
+    state: State<AppState>,
+    name: String,
+    mime: String,
+    data_base64: String,
+) -> Result<Attachment, String> {
+    let clean_mime = mime.trim().to_ascii_lowercase();
+    let ext = match clean_mime.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => return Err("Paste or drop a png, jpg, gif, or webp image.".into()),
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.trim())
+        .map_err(|_| "Could not decode that image.".to_string())?;
+    if bytes.is_empty() {
+        return Err("That image was empty.".into());
+    }
+    if bytes.len() > 20_000_000 {
+        return Err("That image is larger than 20 MB.".into());
+    }
+    let root = runtime::attachment_root(&state.data_dir);
+    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let safe_base: String = name
+        .trim()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        .collect();
+    let base = if safe_base.is_empty() {
+        format!("pasted-image.{ext}")
+    } else if safe_base.to_ascii_lowercase().ends_with(&format!(".{ext}")) {
+        safe_base
+    } else {
+        format!("{safe_base}.{ext}")
+    };
+    let dest = root.join(format!("{stamp}-{base}"));
+    std::fs::write(&dest, &bytes).map_err(|error| format!("Could not save pasted image. {error}"))?;
+    Ok(Attachment {
+        name: base,
+        path: dest.display().to_string(),
+        mime: if clean_mime == "image/jpg" {
+            "image/jpeg".into()
+        } else {
+            clean_mime
+        },
+    })
+}
+
+#[tauri::command]
 pub async fn send_message(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -686,13 +777,17 @@ pub async fn send_message(
     outgoing.push(user_turn);
 
     let user = new_message("user", &content, user_files, None, None);
-    let assistant = new_message(
+    let mut assistant = new_message(
         "assistant",
         "",
         Vec::new(),
         Some(chat.provider),
         Some(chat.model_id.clone()),
     );
+    if chat.settings.plan {
+        assistant.plan_mode = true;
+        assistant.plan_state = "pending".into();
+    }
     let title = if chat.messages.is_empty() || chat.title == "New chat" {
         title_from_message(&content)
     } else {
@@ -882,15 +977,21 @@ async fn run_stream(
         }
     }
     request.tools = collect_tools(&request.settings, &settings);
-    if !request.settings.code && !request.settings.agent_id.is_empty() {
+    if !request.settings.agent_id.is_empty() {
         if let Ok(store) = app.state::<AppState>().store.lock() {
             if let Ok(Some(agent)) = store.get_agent(&request.settings.agent_id) {
                 request.tools = central_llm_core::restrict_tools(request.tools, &agent.tools);
             }
         }
     }
-    for note in crate::helpers::studio_notes(&app, &client, &settings, &request).await {
+    for note in crate::helpers::studio_notes(&app, &client, &settings, &request, &chat_id).await {
         request.messages.insert(0, OutgoingMessage::text("system", note));
+    }
+    if request.settings.plan {
+        request.messages.insert(
+            0,
+            OutgoingMessage::text("system", central_llm_core::plan_mode_instructions()),
+        );
     }
     if request.settings.code {
         let folder = request.settings.workspace.trim();
@@ -1134,7 +1235,60 @@ async fn run_stream(
         assistant_turn.tool_calls = calls.clone();
         request.messages.push(assistant_turn);
         let mut recap = String::from("Tool results. Use these and do not read the same path again.\n");
-        for call in calls {
+        let mut pending_cloud_spawns: Vec<ToolCall> = Vec::new();
+        let total_calls = calls.len();
+        for (call_idx, call) in calls.into_iter().enumerate() {
+            if call.name == "spawn_subagent"
+                && crate::helpers::is_cloud_parallel_spawn(&app, &request, &call.arguments)
+            {
+                pending_cloud_spawns.push(call);
+                let is_last = call_idx + 1 == total_calls;
+                if pending_cloud_spawns.len() >= central_llm_core::MAX_PARALLEL_CLOUD_HELPERS || is_last {
+                    flush_cloud_spawns(
+                        &app,
+                        &client,
+                        &mut request,
+                        &key,
+                        flag.as_ref(),
+                        &settings,
+                        &chat_id,
+                        &assistant_id,
+                        &mut steps,
+                        &mut steps_used,
+                        step_cap,
+                        &mut force_answer,
+                        &mut recap,
+                        std::mem::take(&mut pending_cloud_spawns),
+                    )
+                    .await;
+                }
+                if force_answer {
+                    break;
+                }
+                continue;
+            }
+            if !pending_cloud_spawns.is_empty() {
+                flush_cloud_spawns(
+                    &app,
+                    &client,
+                    &mut request,
+                    &key,
+                    flag.as_ref(),
+                    &settings,
+                    &chat_id,
+                    &assistant_id,
+                    &mut steps,
+                    &mut steps_used,
+                    step_cap,
+                    &mut force_answer,
+                    &mut recap,
+                    std::mem::take(&mut pending_cloud_spawns),
+                )
+                .await;
+                if force_answer {
+                    break;
+                }
+            }
             let mut step = ToolStep {
                 id: call.id.clone(),
                 name: call.name.clone(),
@@ -1146,7 +1300,7 @@ async fn run_stream(
                 preview: None,
                 children: Vec::new(),
             };
-            if central_llm_core::needs_command_approval(&call.name) {
+            if tool_needs_approval(&settings, &call.name) {
                 if call.name == "update_settings" {
                     match crate::app_tools::describe_setting_change(&app, &chat_id, &call.arguments)
                     {
@@ -1216,6 +1370,7 @@ async fn run_stream(
                     &key,
                     flag.as_ref(),
                     &settings,
+                    &chat_id,
                     &call.arguments,
                     room,
                     |children| {
@@ -1250,20 +1405,28 @@ async fn run_stream(
             if matches!(decision, RepeatDecision::StopTools) || steps_used >= step_cap {
                 force_answer = true;
             }
-            let result_text = match decision {
-                RepeatDecision::Run => run_tool(&app, &call.name, &call.arguments, &settings, &chat_id).await,
-                RepeatDecision::AlreadySeen => ALREADY_READ.to_string(),
-                RepeatDecision::StopTools => {
+            let (result_text, result_preview) = match decision {
+                RepeatDecision::Run => {
+                    emit_step(&app, &chat_id, &assistant_id, &step);
+                    let outcome =
+                        run_tool_with_preview(&app, &call.name, &call.arguments, &settings, &chat_id)
+                            .await;
+                    (outcome.text, outcome.preview)
+                }
+                RepeatDecision::AlreadySeen => (ALREADY_READ.to_string(), None),
+                RepeatDecision::StopTools => (
                     if steps_used > step_cap {
                         STEP_LIMIT_REACHED.to_string()
                     } else {
                         ALREADY_READ.to_string()
-                    }
-                }
+                    },
+                    None,
+                ),
             };
             step.finished_at = Some(central_llm_core::now_stamp());
             step.status = "done".into();
             step.result = Some(result_text.clone());
+            step.preview = result_preview;
             steps.push(step.clone());
             emit_step(&app, &chat_id, &assistant_id, &step);
             let excerpt: String = result_text.chars().take(6_000).collect();
@@ -1275,6 +1438,25 @@ async fn run_stream(
             if force_answer {
                 break;
             }
+        }
+        if !pending_cloud_spawns.is_empty() && !force_answer {
+            flush_cloud_spawns(
+                &app,
+                &client,
+                &mut request,
+                &key,
+                flag.as_ref(),
+                &settings,
+                &chat_id,
+                &assistant_id,
+                &mut steps,
+                &mut steps_used,
+                step_cap,
+                &mut force_answer,
+                &mut recap,
+                pending_cloud_spawns,
+            )
+            .await;
         }
         if from_text {
             request.messages.push(OutgoingMessage::text("user", recap));
@@ -1374,6 +1556,103 @@ async fn run_stream(
             thinking_finished_at,
         },
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_cloud_spawns(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    request: &mut CompletionRequest,
+    key: &str,
+    flag: &AtomicBool,
+    settings: &AppSettings,
+    chat_id: &str,
+    assistant_id: &str,
+    steps: &mut Vec<ToolStep>,
+    steps_used: &mut usize,
+    step_cap: usize,
+    force_answer: &mut bool,
+    recap: &mut String,
+    batch: Vec<ToolCall>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let room = step_cap.saturating_sub(*steps_used);
+    let per_helper = (room / batch.len().max(1)).max(1);
+    let request_snapshot = request.clone();
+    let started_stamp = central_llm_core::now_stamp();
+    for call in &batch {
+        let initial = ToolStep {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+            result: None,
+            status: "running".into(),
+            started_at: Some(started_stamp.clone()),
+            finished_at: None,
+            preview: None,
+            children: Vec::new(),
+        };
+        emit_step(app, chat_id, assistant_id, &initial);
+    }
+    let futures = batch.iter().map(|call| {
+        let req_ref = &request_snapshot;
+        let call_id = call.id.clone();
+        let call_name = call.name.clone();
+        let call_args = call.arguments.clone();
+        let started = started_stamp.clone();
+        async move {
+            let mut live_step = ToolStep {
+                id: call_id.clone(),
+                name: call_name.clone(),
+                arguments: call_args.clone(),
+                result: None,
+                status: "running".into(),
+                started_at: Some(started),
+                finished_at: None,
+                preview: None,
+                children: Vec::new(),
+            };
+            let output = crate::helpers::run_helper(
+                app,
+                client,
+                req_ref,
+                key,
+                flag,
+                settings,
+                chat_id,
+                &call_args,
+                per_helper,
+                |children| {
+                    live_step.children = children.to_vec();
+                    emit_step(app, chat_id, assistant_id, &live_step);
+                },
+            )
+            .await;
+            (call_id, call_name, live_step, output)
+        }
+    });
+    let results = futures_util::future::join_all(futures).await;
+    for (call_id, call_name, mut step, output) in results {
+        *steps_used += output.steps_used.max(1);
+        step.children = output.children;
+        step.arguments = output.title.clone();
+        step.finished_at = Some(central_llm_core::now_stamp());
+        step.status = "done".into();
+        step.result = Some(output.text.clone());
+        steps.push(step.clone());
+        emit_step(app, chat_id, assistant_id, &step);
+        let excerpt: String = output.text.chars().take(6_000).collect();
+        recap.push_str(&format!("\n{call_name} {}\n{excerpt}\n", step.arguments));
+        let mut tool_message = OutgoingMessage::text("tool", output.text);
+        tool_message.tool_call_id = Some(call_id);
+        tool_message.tool_name = Some(call_name);
+        request.messages.push(tool_message);
+    }
+    if *steps_used >= step_cap {
+        *force_answer = true;
+    }
 }
 
 pub(crate) fn calls_from_outcome(native: &[ToolCall], text: &str) -> (Vec<ToolCall>, String) {
@@ -1914,7 +2193,14 @@ pub async fn hub_model(
 }
 
 #[tauri::command]
+pub fn cancel_model_download(state: State<'_, AppState>) -> Result<(), String> {
+    state.download_cancel.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn download_model(
+    app: AppHandle,
     state: State<'_, AppState>,
     repo: String,
     file: String,
@@ -1927,24 +2213,162 @@ pub async fn download_model(
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let response = state
-        .client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|error| format!("Could not download that file. {error}"))?;
+    state.download_cancel.store(false, Ordering::Relaxed);
+    let _ = app.emit(
+        "model-download-progress",
+        ModelDownloadProgress {
+            repo: repo.clone(),
+            file: file.clone(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            bytes_per_sec: 0.0,
+            percent: 0.0,
+            status: "downloading".into(),
+            message: format!("Starting {file}…"),
+        },
+    );
+    let response = match state.client.get(&url).send().await {
+        Ok(resp) => resp,
+        Err(error) => {
+            let msg = format!("Could not download that file. {error}");
+            let _ = app.emit(
+                "model-download-progress",
+                ModelDownloadProgress {
+                    repo,
+                    file,
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    bytes_per_sec: 0.0,
+                    percent: 0.0,
+                    status: "error".into(),
+                    message: msg.clone(),
+                },
+            );
+            return Err(msg);
+        }
+    };
     if !response.status().is_success() {
-        return Err(format!(
+        let msg = format!(
             "Hugging Face returned HTTP {} for that file.",
             response.status()
-        ));
+        );
+        let _ = app.emit(
+            "model-download-progress",
+            ModelDownloadProgress {
+                repo,
+                file,
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                bytes_per_sec: 0.0,
+                percent: 0.0,
+                status: "error".into(),
+                message: msg.clone(),
+            },
+        );
+        return Err(msg);
     }
+    let total_bytes = response.content_length().unwrap_or(0);
     let mut stream = response.bytes_stream();
-    let mut file = std::fs::File::create(&dest).map_err(|error| error.to_string())?;
+    let part_path = PathBuf::from(format!("{}.part", dest.display()));
+    let mut out_file = std::fs::File::create(&part_path).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut downloaded_bytes: u64 = 0;
+
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| format!("The download stopped. {error}"))?;
-        std::io::Write::write_all(&mut file, &chunk).map_err(|error| error.to_string())?;
+        if state.download_cancel.load(Ordering::Relaxed) {
+            drop(out_file);
+            let _ = std::fs::remove_file(&part_path);
+            let _ = app.emit(
+                "model-download-progress",
+                ModelDownloadProgress {
+                    repo,
+                    file,
+                    downloaded_bytes,
+                    total_bytes,
+                    bytes_per_sec: 0.0,
+                    percent: if total_bytes > 0 {
+                        (downloaded_bytes as f64 / total_bytes as f64) * 100.0
+                    } else {
+                        0.0
+                    },
+                    status: "cancelled".into(),
+                    message: "Download cancelled.".into(),
+                },
+            );
+            return Err("Download cancelled.".into());
+        }
+        let chunk = match chunk {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                drop(out_file);
+                let _ = std::fs::remove_file(&part_path);
+                let msg = format!("The download stopped. {error}");
+                let _ = app.emit(
+                    "model-download-progress",
+                    ModelDownloadProgress {
+                        repo,
+                        file,
+                        downloaded_bytes,
+                        total_bytes,
+                        bytes_per_sec: 0.0,
+                        percent: 0.0,
+                        status: "error".into(),
+                        message: msg.clone(),
+                    },
+                );
+                return Err(msg);
+            }
+        };
+        if let Err(error) = std::io::Write::write_all(&mut out_file, &chunk) {
+            drop(out_file);
+            let _ = std::fs::remove_file(&part_path);
+            return Err(error.to_string());
+        }
+        downloaded_bytes += chunk.len() as u64;
+        if last_emit.elapsed() >= Duration::from_millis(120) {
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+            let bytes_per_sec = downloaded_bytes as f64 / elapsed;
+            let percent = if total_bytes > 0 {
+                ((downloaded_bytes as f64 / total_bytes as f64) * 100.0).min(100.0)
+            } else {
+                0.0
+            };
+            let _ = app.emit(
+                "model-download-progress",
+                ModelDownloadProgress {
+                    repo: repo.clone(),
+                    file: file.clone(),
+                    downloaded_bytes,
+                    total_bytes,
+                    bytes_per_sec,
+                    percent,
+                    status: "downloading".into(),
+                    message: format!("Downloading {file}…"),
+                },
+            );
+            last_emit = Instant::now();
+        }
     }
+    drop(out_file);
+    if dest.exists() {
+        let _ = std::fs::remove_file(&dest);
+    }
+    std::fs::rename(&part_path, &dest).map_err(|error| error.to_string())?;
+    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+    let _ = app.emit(
+        "model-download-progress",
+        ModelDownloadProgress {
+            repo,
+            file: file.clone(),
+            downloaded_bytes,
+            total_bytes: total_bytes.max(downloaded_bytes),
+            bytes_per_sec: downloaded_bytes as f64 / elapsed,
+            percent: 100.0,
+            status: "done".into(),
+            message: format!("Saved {file}."),
+        },
+    );
     Ok(dest.display().to_string())
 }
 
@@ -2205,13 +2629,17 @@ fn spawn_reply(app: AppHandle, state: &AppState, chat_id: &str) -> Result<SendSt
         item.images = images;
         outgoing.push(item);
     }
-    let assistant = new_message(
+    let mut assistant = new_message(
         "assistant",
         "",
         Vec::new(),
         Some(chat.provider),
         Some(chat.model_id.clone()),
     );
+    if chat.settings.plan {
+        assistant.plan_mode = true;
+        assistant.plan_state = "pending".into();
+    }
     let limit = context_limit(chat.provider, &chat.model_id, &settings, &overrides);
     let prior_parts: Vec<String> = chat
         .messages

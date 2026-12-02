@@ -201,6 +201,52 @@ pub fn code_tools() -> Vec<ToolSpec> {
     ]
 }
 
+pub fn comfy_tools() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "list_comfy_workflows".into(),
+            title: "ComfyUI workflows".into(),
+            description: "List saved ComfyUI workflows (Image, Video, Music, 3D) with their id, kind, subMode, and input fields.".into(),
+            parameters: object_schema(json!({}), &[]),
+            risky: false,
+        },
+        ToolSpec {
+            name: "run_comfy_workflow".into(),
+            title: "Run ComfyUI workflow".into(),
+            description: "Run one saved ComfyUI workflow (automatically swapping GPU VRAM from llama-server to ComfyUI and back) and render the generated image, video, audio, or 3D file inline in chat.".into(),
+            parameters: object_schema(
+                json!({
+                    "workflow": {"type": "string", "description": "Workflow id or name from list_comfy_workflows"},
+                    "prompt": {"type": "string", "description": "Positive prompt text for generation"},
+                    "negative_prompt": {"type": "string", "description": "Optional negative prompt text"},
+                    "input_file": {"type": "string", "description": "Optional local path to an input image, video, or audio file"},
+                    "inputs": {"type": "object", "description": "Optional map of workflow input name/label to override value"},
+                    "subfolder": {"type": "string", "description": "Optional output subfolder name"}
+                }),
+                &["workflow"],
+            ),
+            risky: false,
+        },
+    ]
+}
+
+/// Filter tools for read-only Plan Mode so investigation cannot mutate files, settings, or run shell/ComfyUI generation.
+pub fn plan_read_only_tools(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    tools
+        .into_iter()
+        .filter(|tool| {
+            !matches!(
+                tool.name.as_str(),
+                "code_edit" | "shell" | "update_settings" | "run_comfy_workflow"
+            ) && !crate::plugins::needs_each_call(&tool.name)
+        })
+        .collect()
+}
+
+pub fn plan_mode_instructions() -> &'static str {
+    "PLAN MODE (READ-ONLY): Investigate using read-only tools only. Do NOT propose file edits, run shell commands, or mutate state. Produce a clear, concrete step-by-step plan listing exact files, commands, or workflows to run once the user clicks Approve & Execute."
+}
+
 pub fn enabled_builtin(toggles: &ToolToggles) -> Vec<ToolSpec> {
     builtin_tools()
         .into_iter()
@@ -216,6 +262,7 @@ pub fn tool_enabled(toggles: &ToolToggles, name: &str) -> bool {
         "shell" => toggles.shell,
         "screenshot" => toggles.screenshot,
         "mcp" => toggles.mcp,
+        "list_comfy_workflows" | "run_comfy_workflow" => toggles.comfy,
         "get_app_state" | "list_settings" | "list_models" | "list_threads"
         | "get_server_status" | "update_settings" | "open_tab" => toggles.app,
         other => toggles.mcp && other.starts_with("mcp_"),
@@ -496,6 +543,8 @@ const TEXT_TOOL_NAMES: &[&str] = &[
     "shell",
     "web_search",
     "web_fetch",
+    "list_comfy_workflows",
+    "run_comfy_workflow",
 ];
 
 /// Gemma and other local models sometimes write tool calls as JSON in the reply

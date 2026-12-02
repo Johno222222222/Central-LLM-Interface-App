@@ -152,6 +152,9 @@ pub struct ChatSettings {
     pub sandbox: bool,
     #[serde(default)]
     pub code: bool,
+    /// Read-only investigation that produces an interactive Plan card before executing.
+    #[serde(default)]
+    pub plan: bool,
     /// See the screen and act, one approved action at a time.
     #[serde(default)]
     pub desktop: bool,
@@ -193,6 +196,9 @@ pub struct ToolToggles {
     pub screenshot: bool,
     #[serde(default)]
     pub mcp: bool,
+    /// List and run saved ComfyUI workflows inline in chat with 12 GB VRAM swap.
+    #[serde(default = "default_true")]
+    pub comfy: bool,
     /// Reads about this app. On unless the user turns the App group off.
     #[serde(default = "default_true")]
     pub app: bool,
@@ -207,6 +213,7 @@ impl Default for ToolToggles {
             shell: false,
             screenshot: false,
             mcp: false,
+            comfy: true,
             app: true,
         }
     }
@@ -239,11 +246,22 @@ pub struct ToolStep {
 pub struct McpServerConfig {
     pub id: String,
     pub name: String,
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// HTTP / Streamable-HTTP MCP endpoint (e.g. http://127.0.0.1:8000/mcp). Empty for stdio servers.
+    #[serde(default)]
+    pub url: String,
+    /// "writes" (default: reads auto, writes/commands ask), "always", or "never".
+    #[serde(default = "default_mcp_approval")]
+    pub approval: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+fn default_mcp_approval() -> String {
+    "writes".into()
 }
 
 fn default_true() -> bool {
@@ -265,6 +283,7 @@ impl Default for ChatSettings {
             agent: false,
             sandbox: false,
             code: false,
+            plan: false,
             desktop: false,
             workspace: String::new(),
             voice: false,
@@ -345,6 +364,9 @@ pub struct AppSettings {
     /// Tool steps one reply may use, including every helper. Code mode keeps its own limit.
     #[serde(default = "default_desktop_cap")]
     pub agent_step_cap: u32,
+    /// Closing the main window hides to the system tray so scheduled tasks stay active.
+    #[serde(default)]
+    pub minimize_to_tray: bool,
 }
 
 fn default_desktop_cap() -> u32 {
@@ -390,6 +412,7 @@ impl AppSettings {
             weather_enabled: false,
             memory_auto: false,
             agent_step_cap: crate::DEFAULT_STEP_CAP,
+            minimize_to_tray: false,
         }
     }
 }
@@ -430,6 +453,12 @@ pub struct ChatMessage {
     pub thinking_started_at: String,
     #[serde(default)]
     pub thinking_finished_at: String,
+    /// True when this assistant message was generated in read-only Plan Mode.
+    #[serde(default)]
+    pub plan_mode: bool,
+    /// "", "pending", "approved", or "revised".
+    #[serde(default)]
+    pub plan_state: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -443,6 +472,8 @@ pub struct ChatSummary {
     pub provider: ProviderId,
     pub context_used: u32,
     pub context_limit: u32,
+    #[serde(default)]
+    pub project_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -458,6 +489,8 @@ pub struct Chat {
     pub settings: ChatSettings,
     pub context_used: u32,
     pub context_limit: u32,
+    #[serde(default)]
+    pub project_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

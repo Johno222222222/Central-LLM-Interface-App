@@ -21,6 +21,7 @@ export interface ChatSettings {
   agent: boolean;
   sandbox: boolean;
   code: boolean;
+  plan?: boolean;
   desktop: boolean;
   workspace: string;
   voice: boolean;
@@ -48,6 +49,7 @@ export interface ToolToggles {
   shell: boolean;
   screenshot: boolean;
   mcp: boolean;
+  comfy?: boolean;
   app: boolean;
 }
 
@@ -68,7 +70,74 @@ export interface McpServerConfig {
   name: string;
   command: string;
   args: string[];
+  url?: string;
+  approval?: string;
   enabled: boolean;
+}
+
+export interface DiscoveredMcpServer {
+  name: string;
+  command: string;
+  args: string[];
+  url: string;
+  transport: string;
+  source: string;
+  alreadyImported: boolean;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  description: string;
+  workspace: string;
+  kbCollectionId: string;
+  instructions: string;
+  comfySubfolder: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface ScheduledTask {
+  id: string;
+  name: string;
+  prompt: string;
+  scheduleKind: "interval" | "daily" | string;
+  intervalMinutes: number;
+  dailyTime: string;
+  provider: string;
+  modelId: string;
+  projectId: string;
+  agentId: string;
+  enabled: boolean;
+  lastRunAt: string;
+  lastStatus: string;
+  lastOutput: string;
+  lastChatId: string;
+  createdAt: string;
+}
+
+export interface ModelDownloadProgress {
+  repo: string;
+  file: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  bytesPerSec: number;
+  percent: number;
+  status: "downloading" | "done" | "cancelled" | "error" | string;
+  message: string;
+}
+
+export interface BackupSummary {
+  path: string;
+  bytes: number;
+  fileCount: number;
+  createdAt: string;
+}
+
+export interface RestoreSummary {
+  backupPath: string;
+  rollbackPath: string;
+  restoredWorkflows: number;
 }
 
 export interface AppSettings {
@@ -100,6 +169,7 @@ export interface AppSettings {
   weatherEnabled: boolean;
   memoryAuto: boolean;
   agentStepCap: number;
+  minimizeToTray?: boolean;
 }
 
 export interface Persona {
@@ -182,6 +252,8 @@ export interface ChatMessage {
   finishedAt?: string;
   thinkingStartedAt?: string;
   thinkingFinishedAt?: string;
+  planMode?: boolean;
+  planState?: string;
 }
 
 export interface ChatSummary {
@@ -193,6 +265,7 @@ export interface ChatSummary {
   provider: ProviderId;
   contextUsed: number;
   contextLimit: number;
+  projectId?: string;
 }
 
 export interface Chat extends ChatSummary {
@@ -442,6 +515,7 @@ export function defaultChatSettings(): ChatSettings {
     agent: false,
     sandbox: false,
     code: false,
+    plan: false,
     desktop: false,
     workspace: "",
     voice: false,
@@ -454,6 +528,7 @@ export function defaultChatSettings(): ChatSettings {
       shell: false,
       screenshot: false,
       mcp: false,
+      comfy: true,
       app: true,
     },
     personaId: "",
@@ -468,6 +543,7 @@ export const TOOL_TOGGLES: { key: keyof ToolToggles; label: string; hint: string
   { key: "files", label: "Files", hint: "Read folders you approve" },
   { key: "shell", label: "Shell", hint: "You approve each command" },
   { key: "screenshot", label: "Screenshot", hint: "Capture the primary screen" },
+  { key: "comfy", label: "ComfyUI", hint: "Run workflows inline with 12 GB VRAM swap" },
   { key: "mcp", label: "MCP", hint: "Servers from Settings" },
   { key: "app", label: "App", hint: "Read this app. Changes ask first" },
 ];

@@ -3,6 +3,7 @@ import { api, isTauri, onSettingsChanged } from "../api";
 import { MemoryCard } from "../components/MemoryCard";
 import { PillSelect } from "../components/PillSelect";
 import { PluginsCard } from "../components/PluginsCard";
+import { SchedulesCard } from "../components/SchedulesCard";
 import { previewHash } from "../lib/studioPreview";
 import { applyTheme } from "../theme";
 import { PROVIDERS, type AppSettings, type Appearance, type CatalogModel, type ComfyStatus, type ProviderId, type ProviderStatus, type RuntimeStatus } from "../types";
@@ -233,6 +234,8 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
         </section>
 
         <PluginsCard settings={settings} onChange={setSettings} />
+        <SchedulesCard settings={settings} onChange={setSettings} onNotice={setNotice} />
+        <BackupCard onNotice={setNotice} />
         <MemoryCard settings={settings} onChange={setSettings} />
 
         <section className="card" data-setting="desktop">
@@ -394,6 +397,89 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
         {notice ? <p className="hint">{notice}</p> : null}
       </div>
     </main>
+  );
+}
+
+function BackupCard({ onNotice }: { onNotice: (text: string) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<string | null>(null);
+
+  async function doBackup() {
+    setBusy(true);
+    setStatus(null);
+    try {
+      let dest = `central-llm-backup-${new Date().toISOString().slice(0, 10)}.zip`;
+      if (isTauri()) {
+        const { save } = await import("@tauri-apps/plugin-dialog");
+        const picked = await save({
+          defaultPath: dest,
+          filters: [{ name: "ZIP Backup", extensions: ["zip"] }],
+        });
+        if (!picked) return;
+        dest = picked;
+      }
+      const summary = await api.createBackup(dest);
+      const kb = Math.max(1, Math.round(summary.bytes / 1024));
+      const msg = `Backup saved (${summary.fileCount} files, ${kb} KB) to ${summary.path}.`;
+      setStatus(msg);
+      onNotice(msg);
+    } catch (reason) {
+      const msg = reason instanceof Error ? reason.message : "Backup failed.";
+      setStatus(msg);
+      onNotice(msg);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doRestore() {
+    setBusy(true);
+    setStatus(null);
+    try {
+      let src = "";
+      if (isTauri()) {
+        const { open } = await import("@tauri-apps/plugin-dialog");
+        const picked = await open({
+          multiple: false,
+          filters: [{ name: "ZIP Backup", extensions: ["zip"] }],
+        });
+        if (typeof picked !== "string") return;
+        src = picked;
+      } else {
+        src = "backup.zip";
+      }
+      if (!window.confirm("Restore this backup? Your current database will be backed up to studio.db.bak automatically before restoring.")) {
+        return;
+      }
+      const result = await api.restoreBackup(src);
+      const msg = `Restored backup (${result.restoredWorkflows} workflow files). Rollback saved at ${result.rollbackPath}.`;
+      setStatus(msg);
+      onNotice(msg);
+    } catch (reason) {
+      const msg = reason instanceof Error ? reason.message : "Restore failed.";
+      setStatus(msg);
+      onNotice(msg);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="card" data-setting="backup">
+      <h2>Backup &amp; restore</h2>
+      <p className="hint">
+        Creates a validated .zip snapshot of your SQLite database (chats, projects, personas, agents, memory, knowledge base, schedules, settings) plus ComfyUI workflow JSONs. API keys stay in Windows Credential Manager and are never exported.
+      </p>
+      <div className="button-row">
+        <button type="button" className="primary" disabled={busy} onClick={() => void doBackup()}>
+          Create backup (.zip)
+        </button>
+        <button type="button" className="secondary" disabled={busy} onClick={() => void doRestore()}>
+          Restore from backup (.zip)
+        </button>
+      </div>
+      {status ? <p className="hint">{status}</p> : null}
+    </section>
   );
 }
 

@@ -183,7 +183,7 @@ pub fn project_brief(root: &Path, budget_chars: usize) -> String {
     text.push_str("\n");
     for path in files {
         if text.len() >= budget_chars {
-            text.push_str("\n…more files were left out so this fits the context.\n");
+            text.push_str("\n…more files were left out so this fits the context. Call code_read with any path listed in Tree: above to inspect files past the excerpt cutoff.\n");
             break;
         }
         let Ok(relative) = path.strip_prefix(root) else { continue };
@@ -195,6 +195,7 @@ pub fn project_brief(root: &Path, budget_chars: usize) -> String {
         let body = String::from_utf8_lossy(&bytes);
         let room = budget_chars.saturating_sub(text.len());
         if room < 200 {
+            text.push_str("\n…more files were left out so this fits the context. Call code_read with any path listed in Tree: above to inspect files past the excerpt cutoff.\n");
             break;
         }
         let excerpt: String = body.chars().take(room.saturating_sub(display.len() + 16)).collect();
@@ -641,6 +642,20 @@ mod tests {
         assert!(brief.contains("scripts/run.py"));
         assert!(brief.contains("scripts/deploy.ps1"));
         assert!(!brief.contains("package-lock.json"));
+    }
+
+    #[test]
+    fn truncated_brief_hints_to_call_code_read_for_tree_files() {
+        let dir = std::env::temp_dir().join(format!("cllm-trunc-brief-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(dir.join("src").join("big.rs"), "a".repeat(5_000)).unwrap();
+        fs::write(dir.join("src").join("other.rs"), "fn other() {}\n").unwrap();
+        let brief = project_brief(&dir, 400);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(brief.contains("src/other.rs"));
+        assert!(brief.contains("Call code_read"));
     }
 }
 

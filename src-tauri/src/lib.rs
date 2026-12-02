@@ -1,28 +1,32 @@
 mod app_tools;
-mod desktop;
+mod backup;
 mod bench;
 mod code_workspace;
 mod comfy_client;
 mod comfy_frontend;
 mod commands;
+mod desktop;
 mod helpers;
 mod keychain;
 mod runtime;
+mod scheduler;
 mod studio;
 mod tool_runtime;
 mod voice;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use central_llm_core::{AppSettings, ApprovalReply, Store};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::{PermissionKind, PermissionResponse};
-use tauri::Manager;
+use tauri::{Manager, WindowEvent};
 
 use crate::runtime::{apply_health, health_snapshot, probe_origin, stop, sync_runtime};
-use std::sync::atomic::AtomicBool;
 
 pub struct UiState {
     pub screen: String,
@@ -43,6 +47,8 @@ pub struct AppState {
     pub bench_running: Arc<AtomicBool>,
     pub bench_label: Mutex<String>,
     pub create_cancel: Arc<AtomicBool>,
+    pub download_cancel: Arc<AtomicBool>,
+    pub quitting: Arc<AtomicBool>,
 }
 
 pub fn run() {
@@ -93,7 +99,11 @@ pub fn run() {
                 bench_running: Arc::new(AtomicBool::new(false)),
                 bench_label: Mutex::new(String::new()),
                 create_cancel: Arc::new(AtomicBool::new(false)),
+                download_cancel: Arc::new(AtomicBool::new(false)),
+                quitting: Arc::new(AtomicBool::new(false)),
             });
+            setup_tray(app);
+            crate::scheduler::start(app.handle().clone());
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = handle.state::<AppState>();
@@ -136,6 +146,29 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() != "main" {
+                    return;
+                }
+                let app = window.app_handle();
+                if let Some(state) = app.try_state::<AppState>() {
+                    if !state.quitting.load(Ordering::Relaxed) {
+                        let hide_to_tray = state
+                            .store
+                            .lock()
+                            .ok()
+                            .and_then(|store| store.get_settings().ok())
+                            .map(|settings| settings.minimize_to_tray)
+                            .unwrap_or(false);
+                        if hide_to_tray {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
             commands::save_settings,
@@ -158,7 +191,9 @@ pub fn run() {
             commands::delete_chat,
             commands::update_chat_model,
             commands::update_chat_settings,
+            commands::set_message_plan_state,
             commands::stage_attachment,
+            commands::stage_attachment_bytes,
             commands::send_message,
             commands::edit_message,
             commands::regenerate_message,
@@ -181,6 +216,7 @@ pub fn run() {
             commands::open_in_editor,
             commands::hub_model,
             commands::download_model,
+            commands::cancel_model_download,
             bench::start_benchmark,
             bench::cancel_benchmark,
             bench::benchmark_status,
@@ -212,6 +248,12 @@ pub fn run() {
             code_workspace::list_code_edits,
             code_workspace::resolve_code_edit,
             studio::list_plugins,
+            studio::discover_local_mcp_servers,
+            studio::import_local_mcp_servers,
+            studio::list_projects,
+            studio::save_project,
+            studio::delete_project,
+            studio::set_chat_project,
             studio::list_personas,
             studio::save_persona,
             studio::delete_persona,
@@ -229,6 +271,12 @@ pub fn run() {
             studio::preview_lu_move,
             studio::move_lu_models,
             studio::delete_lu_folders,
+            scheduler::list_schedules,
+            scheduler::save_schedule,
+            scheduler::delete_schedule,
+            scheduler::run_schedule_now,
+            backup::create_backup,
+            backup::restore_backup,
         ])
         .build(tauri::generate_context!())
         .expect("Central LLM Interface App failed to start")
@@ -241,6 +289,60 @@ pub fn run() {
                 }
             }
         });
+}
+
+fn setup_tray(app: &tauri::App) {
+    let Ok(show_item) = MenuItem::with_id(app, "tray_show", "Show Central LLM", true, None::<&str>)
+    else {
+        return;
+    };
+    let Ok(quit_item) = MenuItem::with_id(app, "tray_quit", "Quit", true, None::<&str>) else {
+        return;
+    };
+    let Ok(menu) = Menu::with_items(app, &[&show_item, &quit_item]) else {
+        return;
+    };
+    let mut builder = TrayIconBuilder::with_id("main-tray")
+        .menu(&menu)
+        .tooltip("Central LLM Interface App")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "tray_show" => {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            }
+            "tray_quit" => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.quitting.store(true, Ordering::Relaxed);
+                    if let Ok(mut process) = state.llama.lock() {
+                        stop(&mut process);
+                    }
+                }
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                if let Some(window) = tray.app_handle().get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            }
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    let _ = builder.build(app);
 }
 
 /// Saved WebView2 microphone prefs skip PermissionRequested. Allow the app origin

@@ -4,24 +4,51 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use central_llm_core::{
-    default_origin, helper_tools, knowledge_block, memory_block, now_stamp, parse_spawn, rank_chunks,
-    route_helper, AgentProfile, AppSettings, CompletionRequest, HelperRoute, OutgoingMessage, ProviderId,
-    ToolCall, ToolStep,
+    default_origin, helper_is_cloud_parallel, helper_tools, knowledge_block, memory_block,
+    now_stamp, parse_spawn, project_prompt_block, rank_chunks, route_helper, AgentProfile,
+    AppSettings, CompletionRequest, HelperRoute, OutgoingMessage, ProviderId, ToolCall, ToolStep,
 };
 use serde_json::Value;
 use tauri::{AppHandle, Manager};
 
 use crate::commands::{stream_until_loaded, wait_approval};
-use central_llm_core::SecretStore;
 use crate::keychain::KeychainStore;
-use crate::tool_runtime::run_tool;
+use crate::tool_runtime::{run_tool_with_preview, tool_needs_approval};
 use crate::AppState;
+use central_llm_core::SecretStore;
 
 pub struct HelperOutput {
     pub title: String,
     pub text: String,
     pub children: Vec<ToolStep>,
     pub steps_used: usize,
+}
+
+pub fn is_cloud_parallel_spawn(
+    app: &AppHandle,
+    parent: &CompletionRequest,
+    arguments: &str,
+) -> bool {
+    let Ok(request) = parse_spawn(arguments) else {
+        return false;
+    };
+    let agent = find_agent(app, &request.agent);
+    let requested_model = if request.model.is_empty() {
+        agent.as_ref().map(|item| item.model_id.as_str()).unwrap_or("")
+    } else {
+        request.model.as_str()
+    };
+    let requested_provider = if request.provider.is_empty() {
+        agent.as_ref().map(|item| item.provider.as_str()).unwrap_or("")
+    } else {
+        request.provider.as_str()
+    };
+    helper_is_cloud_parallel(
+        parent.provider.slug(),
+        &parent.model,
+        requested_provider,
+        requested_model,
+    )
 }
 
 pub async fn run_helper(
@@ -31,6 +58,7 @@ pub async fn run_helper(
     parent_key: &str,
     flag: &AtomicBool,
     settings: &AppSettings,
+    chat_id: &str,
     arguments: &str,
     budget: usize,
     mut publish: impl FnMut(&[ToolStep]),
@@ -131,7 +159,7 @@ pub async fn run_helper(
                 preview: None,
                 children: Vec::new(),
             };
-            if central_llm_core::needs_command_approval(&call.name)
+            if tool_needs_approval(settings, &call.name)
                 || (call.name == "remember" && !settings.memory_auto)
             {
                 child.status = "approval".into();
@@ -154,13 +182,15 @@ pub async fn run_helper(
                 }
             }
             used += 1;
-            let result = run_tool(app, &call.name, &call.arguments, settings, "").await;
+            let outcome =
+                run_tool_with_preview(app, &call.name, &call.arguments, settings, chat_id).await;
             child.status = "done".into();
-            child.result = Some(result.clone());
+            child.result = Some(outcome.text.clone());
+            child.preview = outcome.preview;
             child.finished_at = Some(now_stamp());
             children.push(child);
             publish(&children);
-            push_tool(&mut helper_request, &call, &result);
+            push_tool(&mut helper_request, &call, &outcome.text);
         }
     }
     if text.trim().is_empty() {
@@ -284,8 +314,9 @@ pub async fn studio_notes(
     client: &reqwest::Client,
     settings: &AppSettings,
     request: &CompletionRequest,
+    chat_id: &str,
 ) -> Vec<String> {
-    if request.settings.code || request.settings.desktop {
+    if request.settings.desktop {
         return Vec::new();
     }
     let (mut notes, kb_chunks, query) = {
@@ -294,6 +325,20 @@ pub async fn studio_notes(
             return Vec::new();
         };
         let mut notes = Vec::new();
+        let project = if !chat_id.trim().is_empty() {
+            store
+                .get_chat(chat_id)
+                .ok()
+                .and_then(|chat| store.get_project(&chat.project_id).ok().flatten())
+        } else {
+            None
+        };
+        if let Some(proj) = project.as_ref() {
+            let block = project_prompt_block(proj);
+            if !block.is_empty() {
+                notes.push(block);
+            }
+        }
         if let Ok(Some(agent)) = store.get_agent(&request.settings.agent_id) {
             if !agent.prompt.trim().is_empty() {
                 notes.push(agent.prompt);
@@ -314,8 +359,16 @@ pub async fn studio_notes(
         if !memory.is_empty() {
             notes.push(memory);
         }
-        let kb_chunks = if !request.settings.kb_collection_id.trim().is_empty() {
-            store.list_chunks(&request.settings.kb_collection_id).unwrap_or_default()
+        let kb_id = if !request.settings.kb_collection_id.trim().is_empty() {
+            request.settings.kb_collection_id.trim().to_string()
+        } else {
+            project
+                .as_ref()
+                .map(|p| p.kb_collection_id.trim().to_string())
+                .unwrap_or_default()
+        };
+        let kb_chunks = if !kb_id.is_empty() {
+            store.list_chunks(&kb_id).unwrap_or_default()
         } else {
             Vec::new()
         };

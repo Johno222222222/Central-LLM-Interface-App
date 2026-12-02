@@ -1,10 +1,13 @@
 import { useState, type ReactNode } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { api } from "../api";
+import { api, isTauri } from "../api";
 import { formatElapsed, providerLabel, splitToolJson, stripToolJson } from "../lib/chatText";
-import type { CatalogModel, ChatMessage, ToolStep } from "../types";
+import type { CatalogModel, ChatMessage, CreateOutput, ToolStep } from "../types";
+import { MeshView } from "./MeshView";
 import { PillSelect } from "./PillSelect";
+import { SplatView } from "./SplatView";
 
 const CONTEXT_STEPS = [2048, 4096, 8192, 16384, 32768, 65536, 131072];
 
@@ -12,6 +15,14 @@ export function contextSteps(max: number): number[] {
   const ceiling = Math.max(2048, max || 131072);
   const steps = CONTEXT_STEPS.filter((step) => step <= ceiling);
   return steps.length ? steps : [2048];
+}
+
+export function mediaUrlForPath(path: string): string {
+  if (!path) return "";
+  if (path.startsWith("data:") || path.startsWith("blob:") || path.startsWith("http://") || path.startsWith("https://")) {
+    return path;
+  }
+  return isTauri() ? convertFileSrc(path) : path;
 }
 
 export function MessageView({
@@ -23,6 +34,9 @@ export function MessageView({
   onRetry,
   onBranch,
   onFeedback,
+  onZoomImage,
+  onApprovePlan,
+  onRevisePlan,
   now,
 }: {
   message: ChatMessage;
@@ -34,6 +48,9 @@ export function MessageView({
   onRetry: (message: ChatMessage, modelId?: string) => void;
   onBranch: (message: ChatMessage) => void;
   onFeedback: (message: ChatMessage, rating: "up" | "down", note: string) => void;
+  onZoomImage?: (src: string, name: string) => void;
+  onApprovePlan?: (message: ChatMessage) => void;
+  onRevisePlan?: (message: ChatMessage, feedback: string) => void;
 }) {
   const user = message.role === "user";
   const body = message.content || (streaming ? (message.provider === "local" ? "Loading model…" : "…") : "");
@@ -42,6 +59,8 @@ export function MessageView({
   const [note, setNote] = useState("");
   const [rating, setRating] = useState<"up" | "down" | null>(null);
   const [retryModel, setRetryModel] = useState("");
+  const [reviseOpen, setReviseOpen] = useState(false);
+  const [reviseDraft, setReviseDraft] = useState("");
   const choices = models.filter((model) => model.installed);
 
   function copy() {
@@ -145,7 +164,21 @@ export function MessageView({
           </>
         )}
       </div>
-      <div className="bubble">
+      <div className={!user && message.planMode ? "bubble plan-card" : "bubble"}>
+        {!user && message.planMode ? (
+          <div className="plan-card-head">
+            <span className="tag-bubble plan-badge">
+              Plan ·{" "}
+              {message.planState === "approved"
+                ? "Approved"
+                : message.planState === "revised"
+                  ? "Revised"
+                  : streaming
+                    ? "Investigating (read-only)"
+                    : "Ready for review"}
+            </span>
+          </div>
+        ) : null}
         {message.toolSteps?.length ? (
           <div className="tool-steps">
             {groupToolSteps(message.toolSteps).map((group) =>
@@ -160,7 +193,7 @@ export function MessageView({
                   ))}
                 </details>
               ) : (
-                <ToolStepCard key={group.step.id} step={group.step} now={now} />
+                <ToolStepCard key={group.step.id} step={group.step} now={now} onZoomImage={onZoomImage} />
               ),
             )}
           </div>
@@ -177,7 +210,23 @@ export function MessageView({
           </details>
         ) : null}
         {message.attachments.length > 0 ? (
-          <p className="muted">{message.attachments.map((file) => file.name).join(", ")}</p>
+          <div className="msg-attachments">
+            {message.attachments.map((file) => {
+              const src = mediaUrlForPath(file.path);
+              return (
+                <button
+                  key={`${file.path}-${file.name}`}
+                  type="button"
+                  className="vision-thumb-btn"
+                  title={`Click to zoom ${file.name}`}
+                  onClick={() => onZoomImage?.(src, file.name)}
+                >
+                  <img className="vision-thumb" src={src} alt={file.name} />
+                  <span>{file.name}</span>
+                </button>
+              );
+            })}
+          </div>
         ) : null}
         {message.toolSteps?.some((step) => step.name === "code_read" || step.name === "code_list") ? (
           <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ code: CodeBlock }}>
@@ -197,6 +246,50 @@ export function MessageView({
             ),
           )
         )}
+        {!user && message.planMode && !streaming && message.planState !== "approved" ? (
+          <div className="plan-card-actions">
+            <div className="choice-row">
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => onApprovePlan?.(message)}
+              >
+                Approve &amp; Execute
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={busy}
+                onClick={() => setReviseOpen((value) => !value)}
+              >
+                Revise
+              </button>
+            </div>
+            {reviseOpen ? (
+              <form
+                className="plan-revise-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (!reviseDraft.trim()) return;
+                  onRevisePlan?.(message, reviseDraft.trim());
+                  setReviseDraft("");
+                  setReviseOpen(false);
+                }}
+              >
+                <input
+                  aria-label="Plan revision notes"
+                  placeholder="What should be changed in this plan?"
+                  value={reviseDraft}
+                  onChange={(event) => setReviseDraft(event.target.value)}
+                />
+                <button type="submit" className="primary row-btn" disabled={busy || !reviseDraft.trim()}>
+                  Send revision
+                </button>
+              </form>
+            ) : null}
+          </div>
+        ) : null}
         {splitServerLog(body).log ? (
           <details>
             <summary>Server log</summary>
@@ -242,7 +335,15 @@ function pathOf(step: ToolStep): string {
   }
 }
 
-function ToolStepCard({ step, now }: { step: ToolStep; now: number }) {
+function ToolStepCard({
+  step,
+  now,
+  onZoomImage,
+}: {
+  step: ToolStep;
+  now: number;
+  onZoomImage?: (src: string, name: string) => void;
+}) {
   if (step.name === "desktop" && step.status === "approval") {
     return <p className="step-status">{desktopStepTitle(step.arguments)} · approval</p>;
   }
@@ -266,18 +367,20 @@ function ToolStepCard({ step, now }: { step: ToolStep; now: number }) {
           {step.arguments || "Helper"} · {step.status}
         </summary>
         {step.children?.map((child) => (
-          <ToolStepCard key={child.id} step={child} now={now} />
+          <ToolStepCard key={child.id} step={child} now={now} onZoomImage={onZoomImage} />
         ))}
         {step.result ? <p>{step.result}</p> : null}
       </details>
     );
   }
+  const comfyPreview = step.name === "run_comfy_workflow" ? parseComfyPreview(step.preview) : null;
   return (
-    <details className="thinking" open={step.status === "running" || step.status === "approval"}>
+    <details className="thinking" open={step.status === "running" || step.status === "approval" || Boolean(comfyPreview)}>
       <summary>
         {step.name === "desktop" ? desktopStepTitle(step.arguments) : step.name} · {step.status}
         {stepDuration(step, now) ? ` · ${stepDuration(step, now)}` : ""}
       </summary>
+      {comfyPreview ? <ComfyInlinePreview payload={comfyPreview} onZoomImage={onZoomImage} /> : null}
       {step.name === "desktop" && step.preview ? <img className="desktop-shot" src={step.preview} alt="" /> : null}
       {step.name === "update_settings" && step.status === "approval" ? (
         <div className="approval-card">
@@ -297,6 +400,95 @@ function ToolStepCard({ step, now }: { step: ToolStep; now: number }) {
       )}
       {step.result ? <p>{step.result}</p> : null}
     </details>
+  );
+}
+
+interface ComfyPreviewPayload {
+  kind: "comfy_outputs";
+  workflow: string;
+  workflowKind: string;
+  outputs: CreateOutput[];
+}
+
+function parseComfyPreview(raw?: string): ComfyPreviewPayload | null {
+  if (!raw || !raw.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<ComfyPreviewPayload>;
+    if (parsed.kind === "comfy_outputs" && Array.isArray(parsed.outputs) && parsed.outputs.length > 0) {
+      return {
+        kind: "comfy_outputs",
+        workflow: parsed.workflow || "ComfyUI",
+        workflowKind: parsed.workflowKind || "image",
+        outputs: parsed.outputs,
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function ComfyInlinePreview({
+  payload,
+  onZoomImage,
+}: {
+  payload: ComfyPreviewPayload;
+  onZoomImage?: (src: string, name: string) => void;
+}) {
+  const [index, setIndex] = useState(0);
+  const current = payload.outputs[index] ?? payload.outputs[0];
+  if (!current) return null;
+  const src = mediaUrlForPath(current.path);
+  const lower = current.filename.toLowerCase();
+  const isSplat = lower.endsWith(".spz") || lower.endsWith(".ply") || lower.endsWith(".splat");
+  const isMesh = lower.endsWith(".glb") || lower.endsWith(".gltf");
+  const isVideo = current.kind === "video" || /\.(mp4|webm|mov)$/i.test(lower);
+  const isAudio = current.kind === "audio" || /\.(mp3|wav|flac|ogg|m4a)$/i.test(lower);
+
+  return (
+    <div className="comfy-inline-card">
+      <div className="comfy-inline-head">
+        <strong>{payload.workflow}</strong>
+        <span className="hint">{current.filename}</span>
+        <button type="button" className="secondary row-btn" onClick={() => void api.revealInFolder(current.path)}>
+          Reveal in folder
+        </button>
+      </div>
+      <div className="comfy-inline-stage">
+        {isSplat ? (
+          <SplatView url={src} filename={current.filename} />
+        ) : isMesh ? (
+          <MeshView url={src} />
+        ) : isVideo ? (
+          <video controls playsInline loop src={src} />
+        ) : isAudio ? (
+          <audio controls src={src} />
+        ) : (
+          <button
+            type="button"
+            className="comfy-img-btn"
+            title="Click to zoom"
+            onClick={() => onZoomImage?.(src, current.filename)}
+          >
+            <img src={src} alt={current.filename} />
+          </button>
+        )}
+      </div>
+      {payload.outputs.length > 1 ? (
+        <div className="chip-row">
+          {payload.outputs.map((item, i) => (
+            <button
+              key={`${item.path}-${i}`}
+              type="button"
+              className={i === index ? "chip on" : "chip"}
+              onClick={() => setIndex(i)}
+            >
+              {item.filename}
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </div>
   );
 }
 

@@ -312,6 +312,16 @@ pub async fn run_workflow(
     workflow_id: String,
     values: Vec<InputValue>,
 ) -> Result<CreateRun, String> {
+    execute_workflow_with_vram_swap(&app, &workflow_id, values, None, false).await
+}
+
+pub async fn execute_workflow_with_vram_swap(
+    app: &AppHandle,
+    workflow_id: &str,
+    values: Vec<InputValue>,
+    output_subfolder: Option<&str>,
+    restore_llama: bool,
+) -> Result<CreateRun, String> {
     let state = app.state::<AppState>();
     let (settings, workflow) = {
         let store = state.store.lock().map_err(|_| "The app is busy.")?;
@@ -325,7 +335,6 @@ pub async fn run_workflow(
         (settings, workflow)
     };
     if let Some(warning) = batch_warning(&workflow.inputs, &values) {
-        // The UI already asked. The run still records the warning on the progress line.
         let _ = warning;
     }
     let origin = comfy_origin(&settings);
@@ -360,9 +369,9 @@ pub async fn run_workflow(
         change.value = Value::String(uploaded);
     }
     let mut prompt =
-        crate::comfy_frontend::convert_with_frontend(&app, &origin, &graph, &values).await?;
+        crate::comfy_frontend::convert_with_frontend(app, &origin, &graph, &values).await?;
     apply_prompt_overrides(&mut prompt, &values);
-    free_gpu_for_comfy(&app, &state, &origin).await;
+    let swapped_llama_model = free_gpu_for_comfy(app, &state, &origin).await;
     state.create_cancel.store(false, Ordering::Relaxed);
     let client_id = new_id();
     let run_id = new_id();
@@ -382,11 +391,11 @@ pub async fn run_workflow(
         .map_err(|error| error.to_string())?;
     let execution = async {
         let prompt_id = queue_prompt(&state.client, &origin, &prompt, &client_id).await?;
-        emit_progress(&app, &run_id, "running", 0, 1, "", "Queued in ComfyUI.", "");
+        emit_progress(app, &run_id, "running", 0, 1, "", "Queued in ComfyUI.", "");
         let ws_origin = origin.replacen("http", "ws", 1);
         let ws_url = format!("{ws_origin}/ws?clientId={client_id}");
         let outputs = wait_for_outputs(
-            &app,
+            app,
             &state.client,
             &origin,
             &prompt_id,
@@ -395,9 +404,52 @@ pub async fn run_workflow(
             &state.create_cancel,
         )
         .await?;
-        save_outputs(&state, &origin, &run_id, &outputs).await
+        save_outputs(&state, &origin, &run_id, output_subfolder, &outputs).await
     }
     .await;
+
+    if restore_llama {
+        // Release ComfyUI's VRAM before restoring llama-server on 12 GB GPUs.
+        let _ = state
+            .client
+            .post(format!("{origin}/free"))
+            .json(&json!({ "unload_models": true, "free_memory": true }))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await;
+        crate::comfy_frontend::append_create_log(
+            app,
+            "Asked ComfyUI to free GPU memory after chat tool run.",
+        );
+        if let Some(model_id) = swapped_llama_model {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let overrides = state
+                .store
+                .lock()
+                .ok()
+                .and_then(|store| store.model_context_overrides().ok())
+                .unwrap_or_default();
+            if let Ok(mut process) = state.llama.lock() {
+                let _ = crate::runtime::sync_runtime(
+                    app,
+                    &mut process,
+                    &settings,
+                    &overrides,
+                    Some(&model_id),
+                );
+            }
+            if let Ok(llama_origin) = crate::commands::local_origin(&state) {
+                let deadline = Instant::now() + Duration::from_secs(90);
+                while Instant::now() < deadline {
+                    if crate::runtime::health_ready(&state.client, &llama_origin).await {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+            }
+        }
+    }
+
     match execution {
         Ok(saved) => {
             state
@@ -406,7 +458,7 @@ pub async fn run_workflow(
                 .map_err(|_| "The app is busy.")?
                 .update_run(&run_id, "done", "", &saved)
                 .map_err(|error| error.to_string())?;
-            emit_progress(&app, &run_id, "done", 1, 1, "", "Create finished.", "");
+            emit_progress(app, &run_id, "done", 1, 1, "", "Create finished.", "");
             Ok(CreateRun {
                 status: "done".into(),
                 outputs: saved,
@@ -424,7 +476,7 @@ pub async fn run_workflow(
             if let Ok(store) = state.store.lock() {
                 let _ = store.update_run(&run_id, final_status, &err, &[]);
             }
-            emit_progress(&app, &run_id, final_status, 1, 1, "", &err, "");
+            emit_progress(app, &run_id, final_status, 1, 1, "", &err, "");
             Err(err)
         }
     }
@@ -903,7 +955,7 @@ async fn queue_prompt(
         .ok_or_else(|| "ComfyUI did not return a prompt id.".into())
 }
 
-async fn free_gpu_for_comfy(app: &AppHandle, state: &AppState, origin: &str) {
+async fn free_gpu_for_comfy(app: &AppHandle, state: &AppState, origin: &str) -> Option<String> {
     let freed = state
         .client
         .post(format!("{origin}/free"))
@@ -917,14 +969,30 @@ async fn free_gpu_for_comfy(app: &AppHandle, state: &AppState, origin: &str) {
             if freed.is_ok() { "ok" } else { "no response" }
         ),
     );
+    // Stop bundled llama-server so all 12 GB GPU VRAM is freed for ComfyUI.
+    let mut swapped_model = None;
+    if let Ok(mut process) = state.llama.lock() {
+        if let Some(model_id) = crate::runtime::loaded_model_id(&process) {
+            crate::runtime::release_for_other_model(&mut process);
+            crate::comfy_frontend::append_create_log(
+                app,
+                &format!("Stopped bundled llama-server ({model_id}) to free 12 GB VRAM for ComfyUI."),
+            );
+            swapped_model = Some(model_id);
+        }
+    }
+    if swapped_model.is_some() {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        return swapped_model;
+    }
     let Ok(llama) = crate::commands::local_origin(state) else {
-        return;
+        return None;
     };
     let Ok(response) = state.client.get(format!("{llama}/models")).send().await else {
-        return;
+        return None;
     };
     let Ok(body) = response.json::<Value>().await else {
-        return;
+        return None;
     };
     for id in central_llm_core::loaded_ids(&central_llm_core::parse_router_models(&body)) {
         let _ = state
@@ -938,6 +1006,7 @@ async fn free_gpu_for_comfy(app: &AppHandle, state: &AppState, origin: &str) {
             &format!("Unloaded llama-server model {id} before Create."),
         );
     }
+    None
 }
 
 async fn wait_for_outputs(
@@ -1178,6 +1247,7 @@ async fn save_outputs(
     state: &AppState,
     origin: &str,
     run_id: &str,
+    output_subfolder: Option<&str>,
     files: &[central_llm_core::PickedOutput],
 ) -> Result<Vec<CreateOutput>, String> {
     let settings = state
@@ -1186,9 +1256,19 @@ async fn save_outputs(
         .map_err(|_| "The app is busy.")?
         .get_settings()
         .map_err(|error| error.to_string())?;
-    let dir = PathBuf::from(&settings.output_dir)
-        .join("create")
-        .join(run_id);
+    let clean_sub = output_subfolder
+        .map(central_llm_core::sanitize_subfolder)
+        .unwrap_or_default();
+    let dir = if clean_sub.is_empty() {
+        PathBuf::from(&settings.output_dir)
+            .join("create")
+            .join(run_id)
+    } else {
+        PathBuf::from(&settings.output_dir)
+            .join("create")
+            .join(&clean_sub)
+            .join(run_id)
+    };
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let mut saved = Vec::new();
     let has_rich = files

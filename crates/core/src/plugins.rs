@@ -22,6 +22,90 @@ pub struct PluginRow {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredMcpServer {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub url: String,
+    pub transport: String,
+    pub source: String,
+    pub already_imported: bool,
+}
+
+/// Parse standard MCP config JSON (`{ "mcpServers": { ... } }`) used by Gemini/Antigravity,
+/// Claude Desktop, Cursor, and similar local harnesses.
+pub fn parse_mcp_config_json(raw: &str, source: &str) -> Vec<DiscoveredMcpServer> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(servers) = value
+        .get("mcpServers")
+        .or_else(|| value.get("servers"))
+        .and_then(|item| item.as_object())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (name, spec) in servers {
+        let command = spec
+            .get("command")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let args = spec
+            .get("args")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let url = spec
+            .get("serverUrl")
+            .or_else(|| spec.get("url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if command.is_empty() && url.is_empty() {
+            continue;
+        }
+        let transport = if !url.is_empty() { "http" } else { "stdio" };
+        out.push(DiscoveredMcpServer {
+            name: name.clone(),
+            command,
+            args,
+            url,
+            transport: transport.into(),
+            source: source.to_string(),
+            already_imported: false,
+        });
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+pub fn mcp_approval_label(rule: &str) -> &'static str {
+    match rule {
+        "always" => "Each call",
+        "never" => "No approval",
+        _ => "Each call when a tool writes, deletes, or runs a command",
+    }
+}
+
+pub fn mcp_needs_approval(server: Option<&crate::McpServerConfig>, tool_name: &str) -> bool {
+    match server.map(|s| s.approval.as_str()).unwrap_or("writes") {
+        "always" => true,
+        "never" => false,
+        _ => needs_each_call(tool_name),
+    }
+}
+
 pub fn plugin_rows(calculator: bool, weather: bool, mcp: &[crate::McpServerConfig]) -> Vec<PluginRow> {
     let mut rows = vec![
         PluginRow {
@@ -66,13 +150,20 @@ pub fn plugin_rows(calculator: bool, weather: bool, mcp: &[crate::McpServerConfi
         },
     ];
     for server in mcp {
+        let detail = if !server.url.trim().is_empty() {
+            server.url.trim().to_string()
+        } else {
+            format!("{} {}", server.command, server.args.join(" "))
+                .trim()
+                .to_string()
+        };
         rows.push(PluginRow {
             id: server.id.clone(),
             name: server.name.clone(),
             kind: "mcp".into(),
             enabled: server.enabled,
-            approval: "Each call when a tool writes, deletes, or runs a command".into(),
-            detail: format!("{} {}", server.command, server.args.join(" ")).trim().to_string(),
+            approval: mcp_approval_label(&server.approval).into(),
+            detail,
         });
     }
     rows
@@ -360,6 +451,8 @@ mod tests {
                 name: "filesystem".into(),
                 command: "npx".into(),
                 args: vec!["server".into()],
+                url: String::new(),
+                approval: "writes".into(),
                 enabled: true,
             }],
         );
@@ -368,5 +461,46 @@ mod tests {
         let mcp = rows.iter().find(|row| row.id == "srv").unwrap();
         assert!(mcp.approval.contains("writes"));
         assert!(mcp.detail.contains("npx"));
+    }
+
+    #[test]
+    fn parses_gemini_mcp_config_with_stdio_url_and_server_url() {
+        let raw = r#"{
+          "mcpServers": {
+            "blender-mcp": { "command": "uvx.exe", "args": ["blender-mcp"] },
+            "parallel-search": { "url": "https://search.parallel.ai/mcp" },
+            "unreal-mcp": { "serverUrl": "http://127.0.0.1:8000/mcp" }
+          }
+        }"#;
+        let found = parse_mcp_config_json(raw, "mcp_config.json");
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].name, "blender-mcp");
+        assert_eq!(found[0].transport, "stdio");
+        assert_eq!(found[0].command, "uvx.exe");
+        assert_eq!(found[1].name, "parallel-search");
+        assert_eq!(found[1].transport, "http");
+        assert_eq!(found[1].url, "https://search.parallel.ai/mcp");
+        assert_eq!(found[2].name, "unreal-mcp");
+        assert_eq!(found[2].transport, "http");
+        assert_eq!(found[2].url, "http://127.0.0.1:8000/mcp");
+    }
+
+    #[test]
+    fn mcp_approval_modes_respect_server_override() {
+        let always = crate::McpServerConfig {
+            id: "1".into(),
+            name: "unreal".into(),
+            command: String::new(),
+            args: Vec::new(),
+            url: "http://127.0.0.1:8000/mcp".into(),
+            approval: "always".into(),
+            enabled: true,
+        };
+        let never = crate::McpServerConfig {
+            approval: "never".into(),
+            ..always.clone()
+        };
+        assert!(mcp_needs_approval(Some(&always), "mcp_unreal_get_actors"));
+        assert!(!mcp_needs_approval(Some(&never), "mcp_unreal_delete_actor"));
     }
 }

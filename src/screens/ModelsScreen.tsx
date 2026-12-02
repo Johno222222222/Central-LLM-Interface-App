@@ -1,9 +1,18 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { api, isTauri } from "../api";
+import { api, isTauri, onModelDownloadProgress } from "../api";
 import { MoveModelsDialog } from "../components/MoveModelsDialog";
 import { PillSelect } from "../components/PillSelect";
 import { previewHash } from "../lib/studioPreview";
-import type { AppSettings, BenchBoard, CatalogModel, HfCacheView, HfFile, HfRepo, WeightFile } from "../types";
+import type {
+  AppSettings,
+  BenchBoard,
+  CatalogModel,
+  HfCacheView,
+  HfFile,
+  HfRepo,
+  ModelDownloadProgress,
+  WeightFile,
+} from "../types";
 
 const CATEGORIES = ["Agent/tools", "Sees images", "Coding", "Reasoning", "Small and fast"];
 const BUCKETS = [
@@ -61,6 +70,17 @@ export function ModelsScreen() {
   const [board, setBoard] = useState<BenchBoard>({ winners: [], summaries: [] });
   const [hubLimit, setHubLimit] = useState(50);
   const [moveOpen, setMoveOpen] = useState(previewHash() === "move-preview");
+  const [downloadState, setDownloadState] = useState<ModelDownloadProgress | null>(null);
+
+  useEffect(() => {
+    let stop = () => {};
+    void onModelDownloadProgress((progress) => {
+      setDownloadState(progress);
+    }).then((unlisten) => {
+      stop = unlisten;
+    });
+    return () => stop();
+  }, []);
 
   async function reload() {
     try {
@@ -350,6 +370,66 @@ export function ModelsScreen() {
           Search Hugging Face for GGUF files. A download goes into the app models folder
           {settings ? ` (${settings.modelsDir})` : ""}, not into ComfyUI. IQ2 is listed, but the picker starts at Q4_K_M or the next higher quant.
         </p>
+        {downloadState ? (
+          <div className="download-box download-progress-card">
+            <div className="download-head">
+              <strong>{downloadState.file}</strong>
+              <span className="hint">{downloadState.repo}</span>
+            </div>
+            <div className="progress-track" role="progressbar" aria-valuenow={Math.round(downloadState.percent)} aria-valuemin={0} aria-valuemax={100}>
+              <div className="progress-fill" style={{ width: `${Math.min(100, Math.max(0, downloadState.percent))}%` }} />
+            </div>
+            <div className="download-meta">
+              <span>
+                {formatMb(downloadState.downloadedBytes)}
+                {downloadState.totalBytes > 0 ? ` / ${formatMb(downloadState.totalBytes)}` : ""}
+                {downloadState.status === "downloading" && downloadState.bytesPerSec > 0
+                  ? ` · ${(downloadState.bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`
+                  : ""}
+                {downloadState.totalBytes > 0 ? ` · ${Math.round(downloadState.percent)}%` : ""}
+              </span>
+              {downloadState.status === "downloading" ? (
+                <button type="button" className="secondary row-btn" onClick={() => void api.cancelModelDownload()}>
+                  Cancel
+                </button>
+              ) : (
+                <button type="button" className="secondary row-btn" onClick={() => setDownloadState(null)}>
+                  Dismiss
+                </button>
+              )}
+            </div>
+            {downloadState.message ? <p className="hint">{downloadState.message}</p> : null}
+          </div>
+        ) : null}
+        {selected ? (
+          <div className="download-box">
+            <div className="download-head">
+              <h3>{selected.id}</h3>
+              <button type="button" className="secondary row-btn" onClick={() => setSelected(null)}>
+                Close
+              </button>
+            </div>
+            <PillSelect
+              label="Quant"
+              value={file}
+              options={selected.files.filter((item) => !item.vision).map((item) => ({
+                id: item.name,
+                label: `${quantOf(item.name) || item.quant} · ${item.name} · ${formatBytes(item.sizeBytes)}`,
+              }))}
+              onChange={setFile}
+            />
+            {chosenFile ? <p className={fitLabel(chosenFile.sizeBytes) === "Too big for 12 GB" ? "hint" : "status-ok"}>{fitLabel(chosenFile.sizeBytes) || "Size unknown"} for 12 GB.</p> : null}
+            {visionFile ? (
+              <label className="check">
+                <input type="checkbox" checked={alsoVision} onChange={(event) => setAlsoVision(event.target.checked)} />
+                Also download the vision projector ({visionFile.name})
+              </label>
+            ) : null}
+            <button type="button" className="primary" disabled={busy || !file} onClick={() => void download()}>
+              Download into the app models folder
+            </button>
+          </div>
+        ) : null}
         <div className="hub-search">
           <input aria-label="Search Hugging Face" value={query} onChange={(event) => setQuery(event.target.value)} />
           <button type="button" className="primary" disabled={busy} onClick={() => void search()}>
@@ -391,30 +471,6 @@ export function ModelsScreen() {
             </li>
           ))}
         </ul>
-        {selected ? (
-          <div className="download-box">
-            <h3>{selected.id}</h3>
-            <PillSelect
-              label="Quant"
-              value={file}
-              options={selected.files.filter((item) => !item.vision).map((item) => ({
-                id: item.name,
-                label: `${quantOf(item.name) || item.quant} · ${item.name} · ${formatBytes(item.sizeBytes)}`,
-              }))}
-              onChange={setFile}
-            />
-            {chosenFile ? <p className={fitLabel(chosenFile.sizeBytes) === "Too big for 12 GB" ? "hint" : "status-ok"}>{fitLabel(chosenFile.sizeBytes) || "Size unknown"} for 12 GB.</p> : null}
-            {visionFile ? (
-              <label className="check">
-                <input type="checkbox" checked={alsoVision} onChange={(event) => setAlsoVision(event.target.checked)} />
-                Also download the vision projector ({visionFile.name})
-              </label>
-            ) : null}
-            <button type="button" className="primary" disabled={busy || !file} onClick={() => void download()}>
-              Download into the app models folder
-            </button>
-          </div>
-        ) : null}
         {visible.length > 0 ? (
           <button type="button" className="secondary" disabled={busy} onClick={() => void loadMore()}>
             Load more
@@ -425,6 +481,10 @@ export function ModelsScreen() {
       </div>
     </main>
   );
+}
+
+function formatMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function summarizeWeights(files: WeightFile[]) {
@@ -462,7 +522,7 @@ function CatalogRow({
         {model.provider === "ollama" && model.family ? <span className="tag-bubble">{model.family}</span> : null}
         <span className="tag-bubble">{formatBytes(model.sizeBytes ?? 0)}</span>
         {model.provider === "local" ? <span className="tag-bubble">{fit || "Runs on your PC"}</span> : null}
-        {model.mmprojPath ? <span className="tag-bubble">Vision add-on</span> : null}
+        {model.mmprojPath && !model.tags?.includes("Vision add-on") ? <span className="tag-bubble">Vision add-on</span> : null}
         <button type="button" className="secondary row-btn" onClick={onDelete}>
           Delete
         </button>
@@ -474,9 +534,10 @@ function CatalogRow({
 
 function TagList({ tags }: { tags?: string[] }) {
   if (!tags || tags.length === 0) return null;
+  const unique = Array.from(new Set(tags));
   return (
     <>
-      {tags.map((tag) => (
+      {unique.map((tag) => (
         <span key={tag} className="tag-bubble">
           {tag}
         </span>

@@ -4,9 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use central_llm_core::{
-    apply_move, chunk_document, delete_folders, extract_text, file_name, inventory, leftovers,
-    plan_move, plugin_rows, without_sources, AgentProfile, ChatSearchHit, FolderSize, KbChunk,
-    KbCollection, MemoryFact, Persona, PlannedFile, PluginRow,
+    apply_move, apply_project_defaults, chunk_document, delete_folders, extract_text, file_name,
+    inventory, leftovers, parse_mcp_config_json, plan_move, plugin_rows, without_sources,
+    AgentProfile, AppSettings, ChatSearchHit, DiscoveredMcpServer, FolderSize, KbChunk,
+    KbCollection, McpServerConfig, MemoryFact, Persona, PlannedFile, PluginRow, Project,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
@@ -31,6 +32,143 @@ pub fn list_plugins(app: AppHandle) -> Result<Vec<PluginRow>, String> {
         settings.weather_enabled,
         &settings.mcp_servers,
     ))
+}
+
+#[tauri::command]
+pub fn discover_local_mcp_servers(app: AppHandle) -> Result<Vec<DiscoveredMcpServer>, String> {
+    let settings = with_store(&app, |store| {
+        store.get_settings().map_err(|error| error.to_string())
+    })?;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let home = PathBuf::from(home);
+        candidates.push(home.join(".gemini").join("config").join("mcp_config.json"));
+        candidates.push(home.join(".cursor").join("mcp.json"));
+        candidates.push(home.join(".claude.json"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let appdata = PathBuf::from(appdata);
+        candidates.push(appdata.join("Claude").join("claude_desktop_config.json"));
+    }
+    let mut found: Vec<DiscoveredMcpServer> = Vec::new();
+    for path in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let source = path.display().to_string();
+        for mut server in parse_mcp_config_json(&raw, &source) {
+            if found
+                .iter()
+                .any(|item| item.name.eq_ignore_ascii_case(&server.name))
+            {
+                continue;
+            }
+            server.already_imported = settings
+                .mcp_servers
+                .iter()
+                .any(|existing| existing.name.eq_ignore_ascii_case(&server.name));
+            found.push(server);
+        }
+    }
+    found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(found)
+}
+
+#[tauri::command]
+pub fn import_local_mcp_servers(
+    app: AppHandle,
+    servers: Vec<McpServerConfig>,
+) -> Result<AppSettings, String> {
+    let mut settings = with_store(&app, |store| {
+        store.get_settings().map_err(|error| error.to_string())
+    })?;
+    for mut incoming in servers {
+        incoming.name = incoming.name.trim().to_string();
+        if incoming.name.is_empty()
+            || (incoming.command.trim().is_empty() && incoming.url.trim().is_empty())
+        {
+            continue;
+        }
+        if incoming.id.trim().is_empty() {
+            incoming.id = central_llm_core::new_id();
+        }
+        if incoming.approval.trim().is_empty() {
+            incoming.approval = "writes".into();
+        }
+        if let Some(existing) = settings
+            .mcp_servers
+            .iter_mut()
+            .find(|item| item.name.eq_ignore_ascii_case(&incoming.name))
+        {
+            existing.command = incoming.command;
+            existing.args = incoming.args;
+            existing.url = incoming.url;
+            existing.approval = incoming.approval;
+            existing.enabled = incoming.enabled;
+        } else {
+            settings.mcp_servers.push(incoming);
+        }
+    }
+    with_store(&app, |store| {
+        store
+            .save_settings(&settings)
+            .map_err(|error| error.to_string())
+    })?;
+    Ok(settings)
+}
+
+#[tauri::command]
+pub fn list_projects(app: AppHandle) -> Result<Vec<Project>, String> {
+    with_store(&app, |store| {
+        store.list_projects().map_err(|error| error.to_string())
+    })
+}
+
+#[tauri::command]
+pub fn save_project(app: AppHandle, project: Project) -> Result<Project, String> {
+    let mut project = project;
+    if project.id.trim().is_empty() {
+        project.id = central_llm_core::new_id();
+    }
+    project.name = project.name.trim().to_string();
+    if project.name.is_empty() {
+        return Err("Give the project a name.".into());
+    }
+    project.comfy_subfolder = central_llm_core::sanitize_subfolder(&project.comfy_subfolder);
+    with_store(&app, |store| {
+        store
+            .save_project(&project)
+            .map_err(|error| error.to_string())
+    })?;
+    with_store(&app, |store| {
+        store
+            .get_project(&project.id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Project could not be reloaded.".to_string())
+    })
+}
+
+#[tauri::command]
+pub fn delete_project(app: AppHandle, id: String) -> Result<(), String> {
+    with_store(&app, |store| {
+        store.delete_project(&id).map_err(|error| error.to_string())
+    })
+}
+
+#[tauri::command]
+pub fn set_chat_project(app: AppHandle, chat_id: String, project_id: String) -> Result<central_llm_core::Chat, String> {
+    with_store(&app, |store| {
+        store
+            .set_chat_project(&chat_id, &project_id)
+            .map_err(|error| error.to_string())?;
+        if let Ok(Some(project)) = store.get_project(&project_id) {
+            if let Ok(mut chat) = store.get_chat(&chat_id) {
+                apply_project_defaults(&mut chat.settings, &project);
+                let _ = store.update_chat_settings(&chat_id, &chat.settings);
+            }
+        }
+        store.get_chat(&chat_id).map_err(|error| error.to_string())
+    })
 }
 
 #[tauri::command]

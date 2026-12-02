@@ -4,17 +4,23 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use central_llm_core::{
-    brave_search_url, builtin_tools, chat_addons, code_tools, enabled_builtin, eval_math, fact_text,
-    forget_matching, format_weather, html_to_text, mcp_initialize, mcp_initialized_notification,
-    mcp_tool_name, mcp_tools_call, mcp_tools_list, parse_mcp_tool_list, path_is_inside, public_http_url,
-    rank_chunks, weather_query, AddonFlags, AppSettings, ChatSettings, McpBuffer, McpServerConfig,
-    ToolSpec, BRAVE_SEARCH_ACCOUNT,
+    brave_search_url, builtin_tools, chat_addons, code_tools, comfy_tools, enabled_builtin,
+    eval_math, fact_text, forget_matching, format_weather, html_to_text, mcp_initialize,
+    mcp_initialized_notification, mcp_needs_approval, mcp_tool_name, mcp_tools_call,
+    mcp_tools_list, parse_mcp_tool_list, path_is_inside, plan_read_only_tools, public_http_url,
+    rank_chunks, weather_query, AddonFlags, AppSettings, ChatSettings, InputValue, McpBuffer,
+    McpServerConfig, ToolSpec, BRAVE_SEARCH_ACCOUNT,
 };
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use crate::keychain::KeychainStore;
 use crate::AppState;
+
+pub struct ToolExecution {
+    pub text: String,
+    pub preview: Option<String>,
+}
 
 pub fn collect_tools(chat: &ChatSettings, settings: &AppSettings) -> Vec<ToolSpec> {
     let mut tools = enabled_builtin(&chat.tools);
@@ -30,12 +36,22 @@ pub fn collect_tools(chat: &ChatSettings, settings: &AppSettings) -> Vec<ToolSpe
             }
         }
     }
-    if !chat.code {
-        tools.extend(chat_addons(AddonFlags {
-            calculator: settings.calculator_enabled,
-            weather: settings.weather_enabled,
-            knowledge: !chat.kb_collection_id.trim().is_empty(),
-        }));
+    if chat.tools.comfy {
+        for tool in comfy_tools() {
+            if !tools.iter().any(|item| item.name == tool.name) {
+                tools.push(tool);
+            }
+        }
+    }
+    // Enable Personas/Agents/Memory/KB/Subagents in both normal Chat and Code Mode.
+    for tool in chat_addons(AddonFlags {
+        calculator: settings.calculator_enabled,
+        weather: settings.weather_enabled,
+        knowledge: !chat.kb_collection_id.trim().is_empty(),
+    }) {
+        if !tools.iter().any(|item| item.name == tool.name) {
+            tools.push(tool);
+        }
     }
     if chat.tools.mcp {
         for server in settings.mcp_servers.iter().filter(|server| server.enabled) {
@@ -50,7 +66,33 @@ pub fn collect_tools(chat: &ChatSettings, settings: &AppSettings) -> Vec<ToolSpe
             }
         }
     }
+    if chat.plan {
+        tools = plan_read_only_tools(tools);
+    }
     tools
+}
+
+pub fn tool_needs_approval(settings: &AppSettings, name: &str) -> bool {
+    if name.starts_with("mcp_") {
+        let server = settings.mcp_servers.iter().find(|srv| {
+            let prefix = format!("mcp_{}_", sanitize_mcp_prefix(&srv.name));
+            name.starts_with(&prefix)
+        });
+        return mcp_needs_approval(server, name);
+    }
+    central_llm_core::needs_command_approval(name)
+}
+
+fn sanitize_mcp_prefix(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    out.trim_matches('_').to_string()
 }
 
 pub async fn run_tool(
@@ -60,11 +102,31 @@ pub async fn run_tool(
     settings: &AppSettings,
     chat_id: &str,
 ) -> String {
+    run_tool_with_preview(app, name, arguments, settings, chat_id)
+        .await
+        .text
+}
+
+pub async fn run_tool_with_preview(
+    app: &AppHandle,
+    name: &str,
+    arguments: &str,
+    settings: &AppSettings,
+    chat_id: &str,
+) -> ToolExecution {
     let args: Value = serde_json::from_str(arguments).unwrap_or(json!({}));
     if let Some(rest) = name.strip_prefix("mcp_") {
-        return call_named_mcp(settings, rest, &args);
+        let text = call_named_mcp(settings, rest, &args);
+        return ToolExecution {
+            text,
+            preview: None,
+        };
     }
-    match name {
+    if name == "run_comfy_workflow" {
+        return run_comfy_workflow_tool(app, chat_id, &args).await;
+    }
+    let text = match name {
+        "list_comfy_workflows" => list_comfy_workflows_tool(app),
         "web_search" => {
             web_search(
                 app,
@@ -82,7 +144,7 @@ pub async fn run_tool(
             .await
         }
         "code_list" | "code_read" | "code_search" | "code_edit" => {
-            return code_tool(app, chat_id, name, &args);
+            code_tool(app, chat_id, name, &args)
         }
         "calculator" => eval_math(args.get("expression").and_then(|item| item.as_str()).unwrap_or(""))
             .unwrap_or_else(|error| error),
@@ -127,6 +189,217 @@ pub async fn run_tool(
             .unwrap_or_else(|error| error),
         "open_tab" => crate::app_tools::open_tab(app, arguments),
         _ => format!("Unknown tool {name}."),
+    };
+    ToolExecution {
+        text,
+        preview: None,
+    }
+}
+
+fn list_comfy_workflows_tool(app: &AppHandle) -> String {
+    let state = app.state::<AppState>();
+    let Ok(store) = state.store.lock() else {
+        return "The database is busy.".into();
+    };
+    let workflows = store.list_workflows().unwrap_or_default();
+    if workflows.is_empty() {
+        return "No ComfyUI workflows are imported yet. Import workflow JSON files on the Create tab first.".into();
+    }
+    let rows: Vec<Value> = workflows
+        .into_iter()
+        .map(|wf| {
+            let inputs: Vec<String> = wf
+                .inputs
+                .iter()
+                .filter(|input| !input.advanced)
+                .map(|input| format!("{} ({})", input.label, input.kind))
+                .take(8)
+                .collect();
+            json!({
+                "id": wf.id,
+                "name": wf.name,
+                "kind": wf.kind,
+                "subMode": wf.sub_mode,
+                "inputs": inputs,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
+}
+
+async fn run_comfy_workflow_tool(
+    app: &AppHandle,
+    chat_id: &str,
+    args: &Value,
+) -> ToolExecution {
+    let wanted = args
+        .get("workflow")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if wanted.is_empty() {
+        return ToolExecution {
+            text: "Pass a workflow id or name from list_comfy_workflows.".into(),
+            preview: None,
+        };
+    }
+    let (workflow, project_subfolder) = {
+        let state = app.state::<AppState>();
+        let Ok(store) = state.store.lock() else {
+            return ToolExecution {
+                text: "The database is busy.".into(),
+                preview: None,
+            };
+        };
+        let workflows = store.list_workflows().unwrap_or_default();
+        let needle = wanted.to_ascii_lowercase();
+        let found = workflows
+            .iter()
+            .find(|wf| wf.id == wanted || wf.name.eq_ignore_ascii_case(wanted))
+            .or_else(|| {
+                workflows
+                    .iter()
+                    .find(|wf| wf.name.to_ascii_lowercase().contains(&needle))
+            })
+            .cloned();
+        let project_subfolder = store
+            .get_chat(chat_id)
+            .ok()
+            .and_then(|chat| store.get_project(&chat.project_id).ok().flatten())
+            .map(|proj| proj.comfy_subfolder)
+            .unwrap_or_default();
+        (found, project_subfolder)
+    };
+    let Some(workflow) = workflow else {
+        return ToolExecution {
+            text: format!(
+                "No ComfyUI workflow matched \"{wanted}\". Call list_comfy_workflows first."
+            ),
+            preview: None,
+        };
+    };
+
+    let mut overrides: Vec<InputValue> = Vec::new();
+    let prompt_text = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if !prompt_text.is_empty() {
+        if let Some(target) = workflow.inputs.iter().find(|input| {
+            let label_l = input.label.to_ascii_lowercase();
+            let name_l = input.name.to_ascii_lowercase();
+            (input.kind == "prompt" || input.kind == "text")
+                && !label_l.contains("negative")
+                && !name_l.contains("negative")
+        }) {
+            overrides.push(InputValue {
+                node_id: target.node_id.clone(),
+                name: target.name.clone(),
+                value: Value::String(prompt_text.to_string()),
+            });
+        }
+    }
+    let neg_text = args
+        .get("negative_prompt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if !neg_text.is_empty() {
+        if let Some(target) = workflow.inputs.iter().find(|input| {
+            let label_l = input.label.to_ascii_lowercase();
+            let name_l = input.name.to_ascii_lowercase();
+            label_l.contains("negative") || name_l.contains("negative")
+        }) {
+            overrides.push(InputValue {
+                node_id: target.node_id.clone(),
+                name: target.name.clone(),
+                value: Value::String(neg_text.to_string()),
+            });
+        }
+    }
+    let input_file = args
+        .get("input_file")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if !input_file.is_empty() {
+        if let Some(target) = workflow
+            .inputs
+            .iter()
+            .find(|input| matches!(input.kind.as_str(), "image" | "video" | "audio"))
+        {
+            overrides.push(InputValue {
+                node_id: target.node_id.clone(),
+                name: target.name.clone(),
+                value: Value::String(input_file.to_string()),
+            });
+        }
+    }
+    if let Some(map) = args.get("inputs").and_then(|v| v.as_object()) {
+        for (key, value) in map {
+            let key_l = key.to_ascii_lowercase();
+            if let Some(target) = workflow.inputs.iter().find(|input| {
+                input.name.eq_ignore_ascii_case(key)
+                    || input.label.eq_ignore_ascii_case(key)
+                    || input.label.to_ascii_lowercase().contains(&key_l)
+            }) {
+                overrides.retain(|item| !(item.node_id == target.node_id && item.name == target.name));
+                overrides.push(InputValue {
+                    node_id: target.node_id.clone(),
+                    name: target.name.clone(),
+                    value: value.clone(),
+                });
+            }
+        }
+    }
+
+    let explicit_sub = args
+        .get("subfolder")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let subfolder = if !explicit_sub.is_empty() {
+        Some(explicit_sub)
+    } else if !project_subfolder.trim().is_empty() {
+        Some(project_subfolder.as_str())
+    } else {
+        None
+    };
+
+    match crate::comfy_client::execute_workflow_with_vram_swap(
+        app,
+        &workflow.id,
+        overrides,
+        subfolder,
+        true,
+    )
+    .await
+    {
+        Ok(run) => {
+            let preview_json = json!({
+                "kind": "comfy_outputs",
+                "workflow": workflow.name,
+                "workflowKind": workflow.kind,
+                "outputs": run.outputs,
+            })
+            .to_string();
+            let paths: Vec<String> = run
+                .outputs
+                .iter()
+                .map(|o| format!("{} ({}) -> {}", o.filename, o.kind, o.path))
+                .collect();
+            let text = format!(
+                "ComfyUI workflow \"{}\" finished and produced {} output(s):\n{}",
+                workflow.name,
+                run.outputs.len(),
+                paths.join("\n")
+            );
+            ToolExecution {
+                text,
+                preview: Some(preview_json),
+            }
+        }
+        Err(error) => ToolExecution {
+            text: format!("ComfyUI workflow \"{}\" failed: {error}", workflow.name),
+            preview: None,
+        },
     }
 }
 
@@ -588,6 +861,12 @@ fn mcp_call(server: &McpServerConfig, name: &str, args: &Value) -> Result<String
 }
 
 fn mcp_exchange(server: &McpServerConfig, outbound: &[Value]) -> Result<Vec<Value>, String> {
+    if !server.url.trim().is_empty() {
+        return mcp_http_exchange(server, outbound);
+    }
+    if server.command.trim().is_empty() {
+        return Err(format!("{} has no command or URL configured.", server.name));
+    }
     let mut command = Command::new(&server.command);
     command
         .args(&server.args)
@@ -657,6 +936,80 @@ fn mcp_exchange(server: &McpServerConfig, outbound: &[Value]) -> Result<Vec<Valu
     } else {
         Ok(replies)
     }
+}
+
+/// Streamable-HTTP / JSON-RPC over HTTP MCP exchange (supports unreal-mcp, parallel-search, etc.).
+fn mcp_http_exchange(server: &McpServerConfig, outbound: &[Value]) -> Result<Vec<Value>, String> {
+    let url = server.url.trim().to_string();
+    let name = server.name.clone();
+    let payloads = outbound.to_vec();
+    std::thread::spawn(move || -> Result<Vec<Value>, String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        rt.block_on(async move {
+            let client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(20))
+                .build()
+                .map_err(|error| error.to_string())?;
+            let mut replies = Vec::new();
+            let mut session_id: Option<String> = None;
+            for payload in &payloads {
+                let mut req = client
+                    .post(&url)
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("Content-Type", "application/json")
+                    .json(payload);
+                if let Some(sid) = session_id.as_deref() {
+                    req = req.header("Mcp-Session-Id", sid);
+                }
+                let response = req
+                    .send()
+                    .await
+                    .map_err(|error| format!("Could not reach {name} at {url}. {error}"))?;
+                if let Some(sid) = response
+                    .headers()
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                {
+                    session_id = Some(sid.to_string());
+                }
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    if payload.get("id").is_none() {
+                        // Notification endpoints sometimes return 202/204/405; ignore.
+                        continue;
+                    }
+                    return Err(format!("{name} returned HTTP {status}."));
+                }
+                let trimmed = body.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                    replies.push(value);
+                } else {
+                    for line in trimmed.lines() {
+                        if let Some(data) = line.strip_prefix("data:") {
+                            if let Ok(value) = serde_json::from_str::<Value>(data.trim()) {
+                                replies.push(value);
+                            }
+                        }
+                    }
+                }
+            }
+            if replies.is_empty() {
+                Err(format!("{name} did not answer."))
+            } else {
+                Ok(replies)
+            }
+        })
+    })
+    .join()
+    .map_err(|_| format!("{} thread panicked.", server.name))?
 }
 
 async fn weather(client: &reqwest::Client, place: &str) -> String {
@@ -828,23 +1181,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn code_mode_does_not_gain_helper_tools() {
+    fn code_mode_includes_subagents_memory_and_comfy_while_plan_mode_stays_read_only() {
         let settings = AppSettings::fresh("models", "out");
         let mut chat = ChatSettings::default();
         chat.code = true;
+        chat.kb_collection_id = "kb-1".into();
         let names: Vec<_> = collect_tools(&chat, &settings)
             .into_iter()
             .map(|tool| tool.name)
             .collect();
-        assert!(!names.iter().any(|name| name == "spawn_subagent" || name == "calculator"));
-        chat.code = false;
-        chat.tools.app = false;
-        let names: Vec<_> = collect_tools(&chat, &settings)
-            .into_iter()
-            .map(|tool| tool.name)
-            .collect();
+        assert!(names.iter().any(|name| name == "code_read"));
+        assert!(names.iter().any(|name| name == "code_edit"));
         assert!(names.iter().any(|name| name == "spawn_subagent"));
-        assert!(names.iter().any(|name| name == "calculator"));
         assert!(names.iter().any(|name| name == "remember"));
+        assert!(names.iter().any(|name| name == "search_knowledge"));
+        assert!(names.iter().any(|name| name == "list_comfy_workflows"));
+        assert!(names.iter().any(|name| name == "run_comfy_workflow"));
+
+        chat.plan = true;
+        let plan_names: Vec<_> = collect_tools(&chat, &settings)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(plan_names.iter().any(|name| name == "code_read"));
+        assert!(plan_names.iter().any(|name| name == "list_comfy_workflows"));
+        assert!(plan_names.iter().any(|name| name == "spawn_subagent"));
+        assert!(!plan_names.iter().any(|name| name == "code_edit"));
+        assert!(!plan_names.iter().any(|name| name == "shell"));
+        assert!(!plan_names.iter().any(|name| name == "run_comfy_workflow"));
+        assert!(!plan_names.iter().any(|name| name == "update_settings"));
     }
 }

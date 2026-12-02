@@ -20,8 +20,10 @@ mod memory;
 mod model_move;
 mod models;
 mod plugins;
+mod projects;
 mod providers;
 mod reply;
+mod schedules;
 mod secrets;
 mod sse;
 mod studio;
@@ -30,8 +32,9 @@ mod tools;
 mod types;
 
 pub use agents::{
-    helper_tools, merged_answer, parse_spawn, route_helper, run_sequential, spawn_allowed, spawn_spec,
-    AgentProfile, HelperJob, HelperRoute, HelperTrace, SpawnRequest,
+    helper_is_cloud_parallel, helper_tools, merged_answer, parse_spawn, partition_helper_batches,
+    route_helper, run_sequential, spawn_allowed, spawn_spec, AgentProfile, HelperJob, HelperRoute,
+    HelperTrace, SpawnRequest, MAX_PARALLEL_CLOUD_HELPERS,
 };
 pub use app_awareness::{
     open_tab_name, propose_setting, provider_key_line, quant_label, setting_is_forbidden,
@@ -85,8 +88,14 @@ pub use model_move::{
     leftovers, organize_app_models_dir, plan_move, without_sources, FolderSize, PlannedFile,
 };
 pub use plugins::{
-    approval_label, approval_of, chat_addons, eval_math, format_weather, needs_each_call, plugin_rows,
-    restrict_tools, weather_query, AddonFlags, PluginRow,
+    approval_label, approval_of, chat_addons, eval_math, format_weather, mcp_approval_label,
+    mcp_needs_approval, needs_each_call, parse_mcp_config_json, plugin_rows, restrict_tools,
+    weather_query, AddonFlags, DiscoveredMcpServer, PluginRow,
+};
+pub use projects::{apply_project_defaults, project_prompt_block, sanitize_subfolder, Project};
+pub use schedules::{
+    is_schedule_due, normalize_daily_time, schedule_cadence_label, schedule_safe_tools,
+    ScheduledTask,
 };
 pub use llama::{bundled_origin, llama_command_args, LlamaLaunch, DEFAULT_PORT, VRAM_MARGIN_MIB};
 pub use models::{
@@ -113,10 +122,11 @@ pub use studio::{
 };
 pub use tokens::{estimate_thread_tokens, estimate_tokens, format_context, title_from_message};
 pub use tools::{
-    anthropic_tools, brave_search_url, builtin_tools, code_tools, enabled_builtin, encode_mcp_message,
-    gemini_tools, html_to_text, mcp_initialize, mcp_initialized_notification, mcp_tool_name,
-    mcp_tools_call, mcp_tools_list, needs_command_approval, openai_tools, parse_mcp_tool_list,
-    path_is_inside, paths_contain, public_http_url, tool_enabled, tool_guidance, extract_text_tool_calls,
+    anthropic_tools, brave_search_url, builtin_tools, code_tools, comfy_tools, enabled_builtin,
+    encode_mcp_message, extract_text_tool_calls, gemini_tools, html_to_text, mcp_initialize,
+    mcp_initialized_notification, mcp_tool_name, mcp_tools_call, mcp_tools_list,
+    needs_command_approval, openai_tools, parse_mcp_tool_list, path_is_inside, paths_contain,
+    plan_mode_instructions, plan_read_only_tools, public_http_url, tool_enabled, tool_guidance,
     McpBuffer, ParsedToolCall, RepeatDecision, RepeatGuard, TextTools, ToolSpec, ALREADY_READ,
     BRAVE_SEARCH_ACCOUNT, MAX_TOOL_ROUNDS, MAX_TOOL_STEPS, STEP_LIMIT_REACHED,
 };

@@ -46,6 +46,13 @@ import {
   type PluginRow,
   type LuPreview,
   type ChatSearchHit,
+  type DiscoveredMcpServer,
+  type McpServerConfig,
+  type Project,
+  type ScheduledTask,
+  type ModelDownloadProgress,
+  type BackupSummary,
+  type RestoreSummary,
 } from "./types";
 
 export function isTauri(): boolean {
@@ -106,7 +113,9 @@ export const api = {
   deleteChat,
   updateChatModel,
   updateChatSettings,
+  setMessagePlanState,
   stageAttachment,
+  stageAttachmentBytes,
   sendMessage,
   editMessage,
   regenerateMessage,
@@ -149,6 +158,7 @@ export const api = {
   searchHub,
   hubModel,
   downloadModel,
+  cancelModelDownload,
   deleteOllamaModel,
   deleteLocalModel,
   listHfCache,
@@ -163,6 +173,18 @@ export const api = {
   listCodeEdits,
   resolveCodeEdit,
   listPlugins,
+  discoverLocalMcpServers,
+  importLocalMcpServers,
+  listProjects,
+  saveProject,
+  deleteProject,
+  setChatProject,
+  listSchedules,
+  saveSchedule,
+  deleteSchedule,
+  runScheduleNow,
+  createBackup,
+  restoreBackup,
   listPersonas,
   savePersona,
   deletePersona,
@@ -186,6 +208,153 @@ const studioMemory = previewMemories.map((fact) => ({ ...fact }));
 const studioPersonas = previewPersonas.map((persona) => ({ ...persona }));
 const studioAgents = previewAgents.map((agent) => ({ ...agent }));
 const studioCollections = previewCollections.map((collection) => ({ ...collection }));
+const studioProjects: Project[] = [];
+const studioSchedules: ScheduledTask[] = [];
+
+async function discoverLocalMcpServers(): Promise<DiscoveredMcpServer[]> {
+  if (!isTauri()) {
+    return [
+      {
+        name: "blender-mcp",
+        command: "uvx.exe",
+        args: ["blender-mcp"],
+        url: "",
+        transport: "stdio",
+        source: "mcp_config.json",
+        alreadyImported: false,
+      },
+      {
+        name: "unreal-mcp",
+        command: "",
+        args: [],
+        url: "http://127.0.0.1:8000/mcp",
+        transport: "http",
+        source: "mcp_config.json",
+        alreadyImported: false,
+      },
+    ];
+  }
+  return invoke("discover_local_mcp_servers");
+}
+
+async function importLocalMcpServers(servers: McpServerConfig[]): Promise<AppSettings> {
+  if (!isTauri()) {
+    for (const incoming of servers) {
+      const idx = preview.settings.mcpServers.findIndex(
+        (item) => item.name.toLowerCase() === incoming.name.toLowerCase(),
+      );
+      if (idx >= 0) preview.settings.mcpServers[idx] = incoming;
+      else preview.settings.mcpServers.push(incoming);
+    }
+    return structuredClone(preview.settings);
+  }
+  return invoke("import_local_mcp_servers", { servers });
+}
+
+async function listProjects(): Promise<Project[]> {
+  if (!isTauri()) return studioProjects.map((project) => ({ ...project }));
+  return invoke("list_projects");
+}
+
+async function saveProject(project: Project): Promise<Project> {
+  if (!isTauri()) {
+    const next = { ...project, id: project.id || crypto.randomUUID(), updatedAt: new Date().toISOString() };
+    const idx = studioProjects.findIndex((item) => item.id === next.id);
+    if (idx >= 0) studioProjects[idx] = next;
+    else studioProjects.unshift(next);
+    return next;
+  }
+  return invoke("save_project", { project });
+}
+
+async function deleteProject(id: string): Promise<void> {
+  if (!isTauri()) {
+    const idx = studioProjects.findIndex((item) => item.id === id);
+    if (idx >= 0) studioProjects.splice(idx, 1);
+    for (const c of preview.chats) {
+      if (c.projectId === id) c.projectId = "";
+    }
+    return;
+  }
+  await invoke("delete_project", { id });
+}
+
+async function setChatProject(chatId: string, projectId: string): Promise<Chat> {
+  if (!isTauri()) {
+    const chat = mustChat(chatId);
+    chat.projectId = projectId;
+    return structuredClone(chat);
+  }
+  return invoke("set_chat_project", { chatId, projectId });
+}
+
+async function listSchedules(): Promise<ScheduledTask[]> {
+  if (!isTauri()) return studioSchedules.map((task) => ({ ...task }));
+  return invoke("list_schedules");
+}
+
+async function saveSchedule(task: ScheduledTask): Promise<ScheduledTask> {
+  if (!isTauri()) {
+    const next = { ...task, id: task.id || crypto.randomUUID(), createdAt: task.createdAt || new Date().toISOString() };
+    const idx = studioSchedules.findIndex((item) => item.id === next.id);
+    if (idx >= 0) studioSchedules[idx] = next;
+    else studioSchedules.push(next);
+    return next;
+  }
+  return invoke("save_schedule", { task });
+}
+
+async function deleteSchedule(id: string): Promise<void> {
+  if (!isTauri()) {
+    const idx = studioSchedules.findIndex((item) => item.id === id);
+    if (idx >= 0) studioSchedules.splice(idx, 1);
+    return;
+  }
+  await invoke("delete_schedule", { id });
+}
+
+async function runScheduleNow(id: string): Promise<ScheduledTask> {
+  if (!isTauri()) {
+    const found = studioSchedules.find((item) => item.id === id);
+    if (!found) throw new Error("Schedule not found.");
+    found.lastRunAt = new Date().toISOString();
+    found.lastStatus = "done";
+    found.lastOutput = "Preview run complete.";
+    return { ...found };
+  }
+  return invoke("run_schedule_now", { id });
+}
+
+async function createBackup(path: string): Promise<BackupSummary> {
+  if (!isTauri()) {
+    return { path, bytes: 4096, fileCount: 2, createdAt: new Date().toISOString() };
+  }
+  return invoke("create_backup", { path });
+}
+
+async function restoreBackup(path: string): Promise<RestoreSummary> {
+  if (!isTauri()) {
+    return { backupPath: path, rollbackPath: "studio.db.bak", restoredWorkflows: 0 };
+  }
+  return invoke("restore_backup", { path });
+}
+
+async function cancelModelDownload(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("cancel_model_download");
+}
+
+export async function onModelDownloadProgress(
+  handler: (progress: ModelDownloadProgress) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  return listen<ModelDownloadProgress>("model-download-progress", (event) => handler(event.payload));
+}
+
+export async function onScheduleUpdated(handler: () => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  return listen("schedule-updated", () => handler());
+}
 
 async function listPlugins(): Promise<PluginRow[]> {
   if (!isTauri()) {
@@ -446,7 +615,7 @@ async function getChat(id: string): Promise<Chat> {
   return invoke("get_chat", { id });
 }
 
-async function createChat(provider: ProviderId, modelId: string): Promise<Chat> {
+async function createChat(provider: ProviderId, modelId: string, projectId?: string): Promise<Chat> {
   if (!isTauri()) {
     const chat: Chat = {
       id: crypto.randomUUID(),
@@ -459,11 +628,23 @@ async function createChat(provider: ProviderId, modelId: string): Promise<Chat> 
       settings: defaultChatSettings(),
       contextUsed: 0,
       contextLimit: provider === "local" ? localContext(modelId) : 128000,
+      projectId: projectId || "",
     };
     preview.chats.unshift(chat);
     return structuredClone(chat);
   }
-  return invoke("create_chat", { provider, modelId });
+  return invoke("create_chat", { provider, modelId, projectId: projectId || null });
+}
+
+async function setMessagePlanState(messageId: string, planState: string): Promise<void> {
+  if (!isTauri()) {
+    for (const chat of preview.chats) {
+      const msg = chat.messages.find((item) => item.id === messageId);
+      if (msg) msg.planState = planState;
+    }
+    return;
+  }
+  await invoke("set_message_plan_state", { messageId, planState });
 }
 
 async function deleteChat(id: string): Promise<void> {
@@ -499,6 +680,13 @@ async function stageAttachment(sourcePath: string): Promise<Attachment> {
     return { name: sourcePath.split(/[/\\]/).pop() || "image", path: sourcePath, mime: "image/png" };
   }
   return invoke("stage_attachment", { sourcePath });
+}
+
+async function stageAttachmentBytes(name: string, mime: string, dataBase64: string): Promise<Attachment> {
+  if (!isTauri()) {
+    return { name, path: `data:${mime};base64,${dataBase64}`, mime };
+  }
+  return invoke("stage_attachment_bytes", { name, mime, dataBase64 });
 }
 
 async function sendMessage(

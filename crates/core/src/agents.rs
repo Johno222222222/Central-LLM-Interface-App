@@ -50,11 +50,64 @@ pub struct HelperTrace {
     pub result: String,
 }
 
+pub const MAX_PARALLEL_CLOUD_HELPERS: usize = 4;
+
+/// True when the routed helper targets a hosted cloud API (requiring an API key),
+/// meaning up to 4 helpers can run concurrently without contending for local 12 GB VRAM.
+pub fn helper_is_cloud_parallel(
+    loaded_provider: &str,
+    loaded_model: &str,
+    requested_provider: &str,
+    requested_model: &str,
+) -> bool {
+    let effective_provider = match route_helper(
+        loaded_provider,
+        loaded_model,
+        requested_provider,
+        requested_model,
+    ) {
+        HelperRoute::Reuse { .. } => loaded_provider.to_string(),
+        HelperRoute::Switch { provider, .. } => provider,
+    };
+    crate::ProviderId::from_slug(&effective_provider)
+        .map(|p| p.needs_key())
+        .unwrap_or(false)
+}
+
+/// Partition helper jobs into execution batches:
+/// - Local / Ollama helpers always run sequentially (batch of 1) to protect 12 GB VRAM.
+/// - Cloud API helpers run in parallel batches of up to `MAX_PARALLEL_CLOUD_HELPERS` (4).
+pub fn partition_helper_batches(
+    loaded_provider: &str,
+    loaded_model: &str,
+    jobs: &[HelperJob],
+) -> Vec<Vec<usize>> {
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut cloud_batch: Vec<usize> = Vec::new();
+    for (index, job) in jobs.iter().enumerate() {
+        if helper_is_cloud_parallel(loaded_provider, loaded_model, &job.provider, &job.model) {
+            cloud_batch.push(index);
+            if cloud_batch.len() >= MAX_PARALLEL_CLOUD_HELPERS {
+                batches.push(std::mem::take(&mut cloud_batch));
+            }
+        } else {
+            if !cloud_batch.is_empty() {
+                batches.push(std::mem::take(&mut cloud_batch));
+            }
+            batches.push(vec![index]);
+        }
+    }
+    if !cloud_batch.is_empty() {
+        batches.push(cloud_batch);
+    }
+    batches
+}
+
 pub fn spawn_spec() -> ToolSpec {
     ToolSpec {
         name: "spawn_subagent".into(),
         title: "Helper".into(),
-        description: "Ask one helper to handle a short brief. Helpers run one at a time, share this reply's step cap, and cannot spawn their own helpers. Use the loaded local model unless you name a hosted model.".into(),
+        description: "Ask a helper to handle a short brief. Local 12 GB models run helpers one at a time; cloud-targeted helpers run up to 4 in parallel. Helpers share this reply's step cap and cannot spawn their own helpers.".into(),
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
@@ -285,5 +338,48 @@ mod tests {
         );
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "calculator");
+    }
+
+    #[test]
+    fn cloud_helpers_batch_up_to_four_while_local_helpers_stay_sequential() {
+        let jobs: Vec<HelperJob> = (0..6)
+            .map(|i| HelperJob {
+                name: format!("Cloud {i}"),
+                brief: "check".into(),
+                provider: "openai".into(),
+                model: "gpt-4.1-mini".into(),
+            })
+            .collect();
+        let batches = partition_helper_batches("local", "qwen.gguf", &jobs);
+        assert_eq!(batches, vec![vec![0, 1, 2, 3], vec![4, 5]]);
+
+        let mixed = vec![
+            HelperJob {
+                name: "Local 1".into(),
+                brief: "a".into(),
+                provider: "local".into(),
+                model: "qwen.gguf".into(),
+            },
+            HelperJob {
+                name: "Cloud 1".into(),
+                brief: "b".into(),
+                provider: "gemini".into(),
+                model: "gemini-2.5-flash".into(),
+            },
+            HelperJob {
+                name: "Cloud 2".into(),
+                brief: "c".into(),
+                provider: "anthropic".into(),
+                model: "claude-haiku-4-5".into(),
+            },
+            HelperJob {
+                name: "Ollama 1".into(),
+                brief: "d".into(),
+                provider: "ollama".into(),
+                model: "gemma4:12b".into(),
+            },
+        ];
+        let mixed_batches = partition_helper_batches("local", "qwen.gguf", &mixed);
+        assert_eq!(mixed_batches, vec![vec![0], vec![1, 2], vec![3]]);
     }
 }
