@@ -6,6 +6,7 @@ import { CreateScreen } from "./screens/CreateScreen";
 import { ModelsScreen } from "./screens/ModelsScreen";
 import { BenchmarkScreen } from "./screens/BenchmarkScreen";
 import { SettingsScreen } from "./screens/SettingsScreen";
+import { DesktopBanner } from "./components/DesktopApproval";
 import { NAV, type ScreenId } from "./types";
 
 function screenFromHash(): ScreenId {
@@ -17,6 +18,13 @@ function screenFromHash(): ScreenId {
 }
 
 export function App() {
+  if ((window as Window & { __desktopBanner?: boolean }).__desktopBanner) {
+    return <DesktopBanner onStop={() => void api.stopDesktop()} />;
+  }
+  return <StudioApp />;
+}
+
+function StudioApp() {
   const [screen, setScreen] = useState<ScreenId>(screenFromHash);
   const [focus, setFocus] = useState("");
   useEffect(() => {

@@ -11,6 +11,7 @@ mod comfy_models;
 mod code_edit;
 mod comfy_run;
 mod db;
+mod desktop;
 mod gguf;
 mod llama;
 mod models;
@@ -53,6 +54,13 @@ pub use comfy_run::{
     view_url, ComfyFolders, OutputPick, PickedOutput, RunFailure, ViewRef,
 };
 pub use db::{new_message, now_stamp, Store};
+pub use desktop::{
+    action_hits_own_window, consider_repeat, desktop_can_see, desktop_instructions, downscale_size,
+    local_can_drive_desktop, map_point, on_model_action, parse_desktop_action, point_in_rect,
+    primary_input_point, props_accept_images, ActionOutcome, ApprovalChoice, ApprovalReply,
+    CaptureGeometry, DesktopAction, DesktopTask, StepPermit, WindowRect, ALREADY_ACTED,
+    CANT_SEE_SCREEN, DEFAULT_STEP_CAP, SHOT_WIDTH, STOPPED_WITHOUT_ACTING,
+};
 pub use gguf::{gguf_file_is_truncated, gguf_is_truncated, read_gguf_meta, GgufMeta};
 pub use llama::{bundled_origin, llama_command_args, LlamaLaunch, DEFAULT_PORT, VRAM_MARGIN_MIB};
 pub use models::{

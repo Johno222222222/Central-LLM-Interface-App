@@ -205,6 +205,26 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
           </label>
         </section>
 
+        <section className="card" data-setting="desktop">
+          <h2>Desktop control</h2>
+          <p className="hint">
+            The Desktop toggle in Chat can see the primary monitor and act one step at a time. Each action asks first. Allow all lasts for that message only.
+          </p>
+          <label className="field">
+            Step cap
+            <input
+              type="number"
+              min={1}
+              max={100}
+              value={settings.desktopStepCap || 25}
+              onChange={(event) => {
+                const cap = Math.min(100, Math.max(1, Number(event.target.value) || 25));
+                void persist({ ...settings, desktopStepCap: cap });
+              }}
+            />
+          </label>
+        </section>
+
         <section className="card" data-setting="appearance">
           <h2>Appearance</h2>
           <div className="choice-row">

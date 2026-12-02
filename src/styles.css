@@ -432,6 +432,37 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   background: var(--bg-elev);
 }
 .approval-card p { margin: 6px 0; }
+.desktop-approval img, .desktop-shot {
+  display: block;
+  width: min(100%, 420px);
+  height: auto;
+  margin: 8px 0;
+  border-radius: 8px;
+  background: var(--bg-sunken);
+}
+.desktop-approval-dock {
+  position: fixed;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 45;
+  width: min(520px, calc(100% - 32px));
+}
+.desktop-banner {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px 8px 16px;
+  background: var(--bg-elev);
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  box-shadow: var(--shadow);
+}
 .ctx-slider { gap: 8px; }
 .ctx-slider input { width: 96px; }
 

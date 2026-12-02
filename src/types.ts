@@ -21,6 +21,7 @@ export interface ChatSettings {
   agent: boolean;
   sandbox: boolean;
   code: boolean;
+  desktop: boolean;
   workspace: string;
   voice: boolean;
   think: boolean;
@@ -55,6 +56,7 @@ export interface ToolStep {
   status: string;
   startedAt?: string;
   finishedAt?: string;
+  preview?: string;
 }
 
 export interface McpServerConfig {
@@ -89,6 +91,7 @@ export interface AppSettings {
   sttModel: string;
   ttsVoice: string;
   micDevice: string;
+  desktopStepCap: number;
 }
 
 export interface Attachment {
@@ -369,6 +372,7 @@ export function defaultChatSettings(): ChatSettings {
     agent: false,
     sandbox: false,
     code: false,
+    desktop: false,
     workspace: "",
     voice: false,
     think: false,
