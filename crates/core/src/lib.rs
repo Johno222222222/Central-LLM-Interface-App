@@ -25,6 +25,7 @@ mod providers;
 mod reply;
 mod schedules;
 mod secrets;
+mod smart_context;
 mod sse;
 mod studio;
 mod tokens;
@@ -47,9 +48,10 @@ pub use benchmark::{
     BENCH_TASKS,
 };
 pub use comfy::{
-    batch_warning, build_prompt, infer_workflow_sub_mode, kind_from_class_types,
-    missing_class_types, parse_workflow, parse_workflow_with_info, CreateOutput, CreateRun,
-    InputTarget, InputValue, ParsedWorkflow, StoredWorkflow, WorkflowInput, WorkflowOutput,
+    batch_warning, build_comfy_tool_overrides, build_prompt, infer_workflow_sub_mode,
+    kind_from_class_types, missing_class_types, parse_workflow, parse_workflow_with_info,
+    resolve_workflow_query, CreateOutput, CreateRun, InputTarget, InputValue, ParsedWorkflow,
+    StoredWorkflow, WorkflowInput, WorkflowOutput,
 };
 pub use comfy_convert::{
     apply_prompt_overrides, class_types_of_prompt, explain_queue_error, form_from_api_prompt,
@@ -101,11 +103,15 @@ pub use llama::{bundled_origin, llama_command_args, LlamaLaunch, DEFAULT_PORT, V
 pub use models::{
     catalog_from_ids, clamp_context_step, collect_projectors, context_ceiling,
     default_context_limit, detect_lu_model_folder, embedding_filename, family_for_model_id,
-    family_from_filename, fit_local_models, hosted_catalog, incomplete_model_error, is_chat_gguf,
-    loaded_ids, looks_like_vision, model_error_summary, model_error_text, model_tags,
-    INCOMPLETE_MODEL, pair_mmproj, parse_model_list, parse_router_models, scan_all_model_dirs,
-    scan_gguf_dir, select_model_ids, suggest_context, write_models_preset, CONTEXT_STEPS,
-    DEFAULT_VRAM_BYTES,
+    family_from_filename, fit_local_models, fit_local_models_with_quant, hosted_catalog,
+    incomplete_model_error, is_chat_gguf, loaded_ids, looks_like_vision, model_error_summary,
+    model_error_text, model_tags, INCOMPLETE_MODEL, pair_mmproj, parse_model_list,
+    parse_router_models, scan_all_model_dirs, scan_gguf_dir, select_model_ids, suggest_context,
+    write_models_preset, CONTEXT_STEPS, DEFAULT_VRAM_BYTES,
+};
+pub use smart_context::{
+    compact_chat_transcript, plan_smart_context_step, suggest_context_q8, SmartContextDecision,
+    KV_QUANT_F16, KV_QUANT_Q8_0,
 };
 pub use providers::{
     build_body, build_headers, completion_url, default_origin, friendly_http_error,

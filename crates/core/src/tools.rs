@@ -206,19 +206,20 @@ pub fn comfy_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "list_comfy_workflows".into(),
             title: "ComfyUI workflows".into(),
-            description: "List saved ComfyUI workflows (Image, Video, Music, 3D) with their id, kind, subMode, and input fields.".into(),
+            description: "List saved ComfyUI workflows (Image, Video, Music, 3D) with their 1-based index, id, name, kind, subMode, and input fields.".into(),
             parameters: object_schema(json!({}), &[]),
             risky: false,
         },
         ToolSpec {
             name: "run_comfy_workflow".into(),
             title: "Run ComfyUI workflow".into(),
-            description: "Run one saved ComfyUI workflow (automatically swapping GPU VRAM from llama-server to ComfyUI and back) and render the generated image, video, audio, or 3D file inline in chat.".into(),
+            description: "Run one saved ComfyUI workflow (automatically swapping GPU VRAM from llama-server to ComfyUI and back) and render the generated image, video, audio, or 3D file inline in chat. Pass the workflow index (e.g. \"1\") or exact name from list_comfy_workflows, plus top-level prompt.".into(),
             parameters: object_schema(
                 json!({
-                    "workflow": {"type": "string", "description": "Workflow id or name from list_comfy_workflows"},
+                    "workflow": {"type": "string", "description": "Workflow 1-based index (e.g. \"1\"), exact name, or id from list_comfy_workflows"},
                     "prompt": {"type": "string", "description": "Positive prompt text for generation"},
                     "negative_prompt": {"type": "string", "description": "Optional negative prompt text"},
+                    "seed": {"type": "integer", "description": "Optional seed integer (randomized automatically if omitted)"},
                     "input_file": {"type": "string", "description": "Optional local path to an input image, video, or audio file"},
                     "inputs": {"type": "object", "description": "Optional map of workflow input name/label to override value"},
                     "subfolder": {"type": "string", "description": "Optional output subfolder name"}
@@ -652,6 +653,7 @@ fn parse_tool_object(raw: &str) -> Option<ParsedToolCall> {
             "workflow",
             "prompt",
             "negative_prompt",
+            "seed",
             "input_file",
             "inputs",
             "subfolder",
@@ -716,9 +718,9 @@ pub fn tool_guidance(approved_folders: &[String], include_app: bool) -> String {
 
 pub fn comfy_tool_guidance(has_run: bool) -> &'static str {
     if has_run {
-        "ComfyUI workflows are already imported inside this app. When asked to list or run a ComfyUI workflow (image, video, music, or 3D), call list_comfy_workflows first and then call run_comfy_workflow with a real workflow id or name from that list. Never use shell or PowerShell to search disk for workflow JSON files."
+        "ComfyUI workflows are already imported inside this app. When asked to list or run a ComfyUI workflow (image, video, music, or 3D), call list_comfy_workflows first and then call run_comfy_workflow using the workflow's 1-based index (e.g. \"1\") or exact name plus a top-level prompt field. Never use shell or PowerShell to search disk for workflow JSON files."
     } else {
-        "ComfyUI workflows are already imported inside this app. Call list_comfy_workflows to inspect real workflow ids and inputs; do not use shell or scripts to search disk for workflow files."
+        "ComfyUI workflows are already imported inside this app. Call list_comfy_workflows to inspect real workflow indices, names, and inputs; do not use shell or scripts to search disk for workflow files."
     }
 }
 
@@ -755,7 +757,7 @@ pub fn mcp_initialize(id: i64) -> Value {
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "Central LLM Interface App", "version": "0.1.1"}
+            "clientInfo": {"name": "Central LLM Interface App", "version": "1.0.0"}
         }
     })
 }

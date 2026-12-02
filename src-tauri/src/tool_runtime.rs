@@ -213,15 +213,36 @@ fn list_comfy_workflows_tool(app: &AppHandle) -> String {
     }
     let rows: Vec<Value> = workflows
         .into_iter()
-        .map(|wf| {
-            let inputs: Vec<String> = wf
+        .enumerate()
+        .map(|(idx, wf)| {
+            let mut visible: Vec<&central_llm_core::WorkflowInput> = wf
                 .inputs
                 .iter()
                 .filter(|input| !input.advanced)
+                .collect();
+            visible.sort_by_key(|input| {
+                let name_l = input.name.to_ascii_lowercase();
+                let label_l = input.label.to_ascii_lowercase();
+                if label_l.contains("filename") || name_l.contains("filename") {
+                    3
+                } else if input.kind == "prompt"
+                    || name_l == "prompt"
+                    || label_l.starts_with("prompt")
+                {
+                    0
+                } else if matches!(input.kind.as_str(), "image" | "video" | "audio") {
+                    1
+                } else {
+                    2
+                }
+            });
+            let inputs: Vec<String> = visible
+                .into_iter()
                 .map(|input| format!("{} ({})", input.label, input.kind))
                 .take(8)
                 .collect();
             json!({
+                "index": idx + 1,
                 "id": wf.id,
                 "name": wf.name,
                 "kind": wf.kind,
@@ -240,16 +261,20 @@ async fn run_comfy_workflow_tool(
 ) -> ToolExecution {
     let wanted = args
         .get("workflow")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default();
+    let wanted = wanted.trim();
     if wanted.is_empty() {
         return ToolExecution {
-            text: "Pass a workflow id or name from list_comfy_workflows.".into(),
+            text: "Pass a workflow index (e.g. \"1\") or name from list_comfy_workflows.".into(),
             preview: None,
         };
     }
-    let (workflow, project_subfolder) = {
+    let (workflow, fallback_hint, project_subfolder) = {
         let state = app.state::<AppState>();
         let Ok(store) = state.store.lock() else {
             return ToolExecution {
@@ -258,103 +283,45 @@ async fn run_comfy_workflow_tool(
             };
         };
         let workflows = store.list_workflows().unwrap_or_default();
-        let needle = wanted.to_ascii_lowercase();
-        let found = workflows
-            .iter()
-            .find(|wf| wf.id == wanted || wf.name.eq_ignore_ascii_case(wanted))
-            .or_else(|| {
-                workflows
-                    .iter()
-                    .find(|wf| wf.name.to_ascii_lowercase().contains(&needle))
-            })
-            .cloned();
+        let found = central_llm_core::resolve_workflow_query(&workflows, wanted).cloned();
+        let hint = if found.is_none() {
+            workflows
+                .iter()
+                .enumerate()
+                .take(8)
+                .map(|(i, wf)| format!("[{}] {} ({}/{})", i + 1, wf.name, wf.kind, wf.sub_mode))
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            String::new()
+        };
         let project_subfolder = store
             .get_chat(chat_id)
             .ok()
             .and_then(|chat| store.get_project(&chat.project_id).ok().flatten())
             .map(|proj| proj.comfy_subfolder)
             .unwrap_or_default();
-        (found, project_subfolder)
+        (found, hint, project_subfolder)
     };
     let Some(workflow) = workflow else {
+        let suffix = if fallback_hint.is_empty() {
+            "Call list_comfy_workflows first.".to_string()
+        } else {
+            format!("Available workflows include: {fallback_hint}. Pass an index like \"1\" or exact name.")
+        };
         return ToolExecution {
-            text: format!(
-                "No ComfyUI workflow matched \"{wanted}\". Call list_comfy_workflows first."
-            ),
+            text: format!("No ComfyUI workflow matched \"{wanted}\". {suffix}"),
             preview: None,
         };
     };
 
-    let mut overrides: Vec<InputValue> = Vec::new();
-    let prompt_text = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim();
-    if !prompt_text.is_empty() {
-        if let Some(target) = workflow.inputs.iter().find(|input| {
-            let label_l = input.label.to_ascii_lowercase();
-            let name_l = input.name.to_ascii_lowercase();
-            (input.kind == "prompt" || input.kind == "text")
-                && !label_l.contains("negative")
-                && !name_l.contains("negative")
-        }) {
-            overrides.push(InputValue {
-                node_id: target.node_id.clone(),
-                name: target.name.clone(),
-                value: Value::String(prompt_text.to_string()),
-            });
-        }
-    }
-    let neg_text = args
-        .get("negative_prompt")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    if !neg_text.is_empty() {
-        if let Some(target) = workflow.inputs.iter().find(|input| {
-            let label_l = input.label.to_ascii_lowercase();
-            let name_l = input.name.to_ascii_lowercase();
-            label_l.contains("negative") || name_l.contains("negative")
-        }) {
-            overrides.push(InputValue {
-                node_id: target.node_id.clone(),
-                name: target.name.clone(),
-                value: Value::String(neg_text.to_string()),
-            });
-        }
-    }
-    let input_file = args
-        .get("input_file")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    if !input_file.is_empty() {
-        if let Some(target) = workflow
-            .inputs
-            .iter()
-            .find(|input| matches!(input.kind.as_str(), "image" | "video" | "audio"))
-        {
-            overrides.push(InputValue {
-                node_id: target.node_id.clone(),
-                name: target.name.clone(),
-                value: Value::String(input_file.to_string()),
-            });
-        }
-    }
-    if let Some(map) = args.get("inputs").and_then(|v| v.as_object()) {
-        for (key, value) in map {
-            let key_l = key.to_ascii_lowercase();
-            if let Some(target) = workflow.inputs.iter().find(|input| {
-                input.name.eq_ignore_ascii_case(key)
-                    || input.label.eq_ignore_ascii_case(key)
-                    || input.label.to_ascii_lowercase().contains(&key_l)
-            }) {
-                overrides.retain(|item| !(item.node_id == target.node_id && item.name == target.name));
-                overrides.push(InputValue {
-                    node_id: target.node_id.clone(),
-                    name: target.name.clone(),
-                    value: value.clone(),
-                });
-            }
-        }
-    }
+    let random_seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_nanos() as u64) & 0x7FFF_FFFF_FFFF)
+        .unwrap_or(1_234_567)
+        .max(1);
+    let overrides: Vec<InputValue> =
+        central_llm_core::build_comfy_tool_overrides(&workflow, args, Some(random_seed));
 
     let explicit_sub = args
         .get("subfolder")

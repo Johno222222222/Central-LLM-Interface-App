@@ -4,8 +4,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use central_llm_core::{
-    bundled_origin, collect_projectors, fit_local_models, llama_command_args, scan_all_model_dirs,
-    AppSettings, CatalogModel, LlamaLaunch, DEFAULT_PORT, DEFAULT_VRAM_BYTES,
+    bundled_origin, collect_projectors, fit_local_models_with_quant, llama_command_args,
+    scan_all_model_dirs, AppSettings, CatalogModel, LlamaLaunch, DEFAULT_PORT, DEFAULT_VRAM_BYTES,
 };
 use tauri::{AppHandle, Manager};
 
@@ -119,11 +119,25 @@ pub fn prepared_models(
     settings: &AppSettings,
     overrides: &HashMap<String, u32>,
 ) -> Vec<CatalogModel> {
+    prepared_models_with_quant(settings, overrides, &HashMap::new())
+}
+
+pub fn prepared_models_with_quant(
+    settings: &AppSettings,
+    overrides: &HashMap<String, u32>,
+    kv_overrides: &HashMap<String, String>,
+) -> Vec<CatalogModel> {
     let mut models =
         scan_all_model_dirs(Path::new(&settings.models_dir), &settings.extra_model_dirs);
     let projectors =
         collect_projectors(Path::new(&settings.models_dir), &settings.extra_model_dirs);
-    fit_local_models(&mut models, &projectors, detect_vram_bytes(), overrides);
+    fit_local_models_with_quant(
+        &mut models,
+        &projectors,
+        detect_vram_bytes(),
+        overrides,
+        kv_overrides,
+    );
     models
 }
 
@@ -170,7 +184,14 @@ pub fn sync_runtime(
     active_model: Option<&str>,
 ) -> Result<(), String> {
     let custom = normalize_origin(&settings.llama_server_url);
-    let models = prepared_models(settings, overrides);
+    let kv_overrides = app
+        .try_state::<crate::AppState>()
+        .and_then(|state| {
+            let guard = state.store.try_lock().ok()?;
+            guard.model_kv_quant_overrides().ok()
+        })
+        .unwrap_or_default();
+    let models = prepared_models_with_quant(settings, overrides, &kv_overrides);
     let requested = active_model
         .map(str::trim)
         .filter(|id| !id.is_empty())
@@ -237,19 +258,20 @@ pub fn sync_runtime(
         return Err("That model has no file to load.".into());
     };
     let launch_key = format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
         model_path,
         model.mmproj_path.as_deref().unwrap_or(""),
         settings.gpu_layers,
-        DEFAULT_PORT
+        DEFAULT_PORT,
+        model.context_limit.max(512),
+        model.kv_quant
     );
 
     let alive = process
         .child
         .as_mut()
         .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
-    // Same GGUF, projector, and GPU layers: keep the process. Toggling Code
-    // does not change those args, and a fresh context suggestion must not restart it.
+    // Same GGUF, projector, GPU layers, context limit, and KV quant: keep the process.
     if alive && process.launch_key == launch_key {
         process.running = true;
         process.fingerprint = fingerprint;
@@ -270,6 +292,11 @@ pub fn sync_runtime(
         port: DEFAULT_PORT,
         context: model.context_limit.max(512),
         gpu_layers: settings.gpu_layers,
+        kv_quant: if model.kv_quant.eq_ignore_ascii_case("q8_0") {
+            Some("q8_0".into())
+        } else {
+            None
+        },
     };
     let args = llama_command_args(&launch);
     let mut command = Command::new(&binary);

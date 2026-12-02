@@ -247,6 +247,448 @@ pub fn batch_warning(inputs: &[WorkflowInput], overrides: &[InputValue]) -> Opti
     None
 }
 
+/// Resolve a user/LLM workflow reference (`"1"`, `"#2"`, exact id/name, substring,
+/// slightly-mistyped hex id, or natural-language query like `"fast image workflow"`).
+pub fn resolve_workflow_query<'a>(
+    workflows: &'a [StoredWorkflow],
+    query: &str,
+) -> Option<&'a StoredWorkflow> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || workflows.is_empty() {
+        return None;
+    }
+
+    // 1) 1-based numeric index (`"1"`, `"#1"`).
+    if let Ok(index) = trimmed.trim_start_matches('#').trim().parse::<usize>() {
+        if index >= 1 && index <= workflows.len() {
+            return Some(&workflows[index - 1]);
+        }
+    }
+
+    // 2) Exact id or name match (case-insensitive).
+    if let Some(exact) = workflows
+        .iter()
+        .find(|wf| wf.id.eq_ignore_ascii_case(trimmed) || wf.name.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(exact);
+    }
+
+    let needle = trimmed.to_ascii_lowercase();
+
+    // 3) Substring match on workflow name.
+    if let Some(sub) = workflows.iter().find(|wf| {
+        let name_l = wf.name.to_ascii_lowercase();
+        name_l.contains(&needle) || (needle.len() >= 4 && needle.contains(&name_l))
+    }) {
+        return Some(sub);
+    }
+
+    // 4) Hex-ID typo recovery (local models occasionally mistype 1-3 chars of 16-char hex IDs).
+    if trimmed.len() >= 12 && trimmed.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        let mut best: Option<(usize, &StoredWorkflow)> = None;
+        let mut tied = false;
+        for wf in workflows {
+            let dist = edit_distance(&needle, &wf.id.to_ascii_lowercase());
+            if dist <= 4 {
+                match best {
+                    None => {
+                        best = Some((dist, wf));
+                        tied = false;
+                    }
+                    Some((best_dist, _)) if dist < best_dist => {
+                        best = Some((dist, wf));
+                        tied = false;
+                    }
+                    Some((best_dist, _)) if dist == best_dist => {
+                        tied = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some((_, wf)) = best {
+            if !tied {
+                return Some(wf);
+            }
+        }
+    }
+
+    // 5) Token-overlap fuzzy match (stripping filler words and honoring speed hints like "fast").
+    let raw_tokens: Vec<String> = needle
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.to_string())
+        .collect();
+    let speed_hint = raw_tokens.iter().any(|tok| {
+        matches!(
+            tok.as_str(),
+            "fast" | "quick" | "rapid" | "turbo" | "lightning" | "flash" | "klein" | "schnell" | "speed"
+        )
+    });
+    let tokens: Vec<&str> = raw_tokens
+        .iter()
+        .map(String::as_str)
+        .filter(|tok| {
+            !matches!(
+                *tok,
+                "fast"
+                    | "quick"
+                    | "rapid"
+                    | "speed"
+                    | "workflow"
+                    | "workflows"
+                    | "comfy"
+                    | "comfyui"
+                    | "run"
+                    | "use"
+                    | "the"
+                    | "a"
+                    | "an"
+                    | "one"
+                    | "for"
+                    | "my"
+                    | "saved"
+                    | "default"
+                    | "model"
+                    | "generate"
+                    | "generation"
+            )
+        })
+        .collect();
+
+    if tokens.is_empty() && !speed_hint {
+        return None;
+    }
+
+    let mut best: Option<(i32, &StoredWorkflow)> = None;
+    for wf in workflows {
+        let name_l = wf.name.to_ascii_lowercase();
+        let kind_l = wf.kind.to_ascii_lowercase();
+        let sub_l = wf.sub_mode.to_ascii_lowercase();
+        let tags_l = wf
+            .tags
+            .iter()
+            .map(|t| t.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut score = 0i32;
+        let mut matched_any = false;
+        for tok in &tokens {
+            if name_l.contains(tok) {
+                score += 6;
+                matched_any = true;
+            } else if kind_l == *tok {
+                score += 5;
+                matched_any = true;
+            } else if sub_l == *tok || tags_l.contains(tok) {
+                score += 3;
+                matched_any = true;
+            }
+        }
+        if !tokens.is_empty() && !matched_any {
+            continue;
+        }
+        if sub_l == "generate" {
+            score += 4;
+        }
+        if speed_hint
+            && (name_l.contains("turbo")
+                || name_l.contains("lightning")
+                || name_l.contains("klein")
+                || name_l.contains("schnell")
+                || name_l.contains("flash")
+                || name_l.contains("distill")
+                || name_l.contains("4 steps")
+                || name_l.contains("8 steps"))
+        {
+            score += 6;
+        }
+        if score > 0 && best.map(|(cur, _)| score > cur).unwrap_or(true) {
+            best = Some((score, wf));
+        }
+    }
+    best.map(|(_, wf)| wf)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn is_excluded_positive_prompt_input(input: &WorkflowInput) -> bool {
+    let label_l = input.label.to_ascii_lowercase();
+    let name_l = input.name.to_ascii_lowercase();
+    for bad in [
+        "negative",
+        "filename",
+        "prefix",
+        "system_prompt",
+        "system prompt",
+        "sigmas",
+        "regex",
+        "delimiter",
+    ] {
+        if label_l.contains(bad) || name_l.contains(bad) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_positive_prompt_input(inputs: &[WorkflowInput]) -> Option<&WorkflowInput> {
+    let eligible = |input: &&WorkflowInput| !is_excluded_positive_prompt_input(input);
+    // Tier 1: explicit prompt kind/name/label prefix.
+    if let Some(found) = inputs.iter().filter(eligible).find(|input| {
+        input.kind == "prompt"
+            || input.name.eq_ignore_ascii_case("prompt")
+            || input.label.to_ascii_lowercase().starts_with("prompt")
+    }) {
+        return Some(found);
+    }
+    // Tier 2: text/prompt input mentioning positive or prompt.
+    if let Some(found) = inputs.iter().filter(eligible).find(|input| {
+        let label_l = input.label.to_ascii_lowercase();
+        let name_l = input.name.to_ascii_lowercase();
+        (input.kind == "text" || input.kind == "prompt")
+            && (label_l.contains("positive")
+                || name_l.contains("positive")
+                || label_l.contains("prompt")
+                || name_l.contains("prompt"))
+    }) {
+        return Some(found);
+    }
+    // Tier 3: remaining non-excluded text/prompt input.
+    inputs
+        .iter()
+        .filter(eligible)
+        .find(|input| input.kind == "text" || input.kind == "prompt")
+}
+
+fn push_with_targets(overrides: &mut Vec<InputValue>, input: &WorkflowInput, value: Value) {
+    overrides.retain(|item| !(item.node_id == input.node_id && item.name == input.name));
+    overrides.push(InputValue {
+        node_id: input.node_id.clone(),
+        name: input.name.clone(),
+        value: value.clone(),
+    });
+    for target in &input.targets {
+        overrides.retain(|item| !(item.node_id == target.node_id && item.name == target.name));
+        overrides.push(InputValue {
+            node_id: target.node_id.clone(),
+            name: target.name.clone(),
+            value: value.clone(),
+        });
+    }
+}
+
+/// Build ComfyUI `InputValue` overrides for an inline chat `run_comfy_workflow` call.
+/// Handles subgraph `targets`, `If/Else Switch` companion `on_false` stock prompts
+/// (e.g., Qwen 2.1 Turbo), avoids accidentally overwriting `filename_prefix`, and
+/// randomizes seeds unless explicitly provided.
+pub fn build_comfy_tool_overrides(
+    workflow: &StoredWorkflow,
+    args: &Value,
+    random_seed: Option<u64>,
+) -> Vec<InputValue> {
+    let mut overrides: Vec<InputValue> = Vec::new();
+    let inputs_map = args.get("inputs").and_then(Value::as_object);
+
+    // 1) Extract positive prompt from top-level `prompt` OR `inputs.Prompt` / `inputs.positive_prompt`.
+    let mut consumed_positive_key: Option<String> = None;
+    let prompt_text = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            inputs_map.and_then(|map| {
+                map.iter().find_map(|(k, v)| {
+                    let kl = k.to_ascii_lowercase();
+                    if matches!(kl.as_str(), "prompt" | "positive_prompt" | "positive") {
+                        let s = v.as_str()?.trim();
+                        if !s.is_empty() {
+                            consumed_positive_key = Some(k.clone());
+                            return Some(s.to_string());
+                        }
+                    }
+                    None
+                })
+            })
+        });
+
+    if let Some(prompt_text) = prompt_text {
+        if let Some(primary) = find_positive_prompt_input(&workflow.inputs) {
+            push_with_targets(
+                &mut overrides,
+                primary,
+                Value::String(prompt_text.clone()),
+            );
+            let orig_default = primary
+                .default_value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            // Override subgraph If/Else Switch fallback (`on_false`) and any duplicate stock prompt node.
+            for other in &workflow.inputs {
+                if other.node_id == primary.node_id && other.name == primary.name {
+                    continue;
+                }
+                if is_excluded_positive_prompt_input(other) {
+                    continue;
+                }
+                let is_on_false_text =
+                    other.name.eq_ignore_ascii_case("on_false") && other.default_value.is_string();
+                let matches_stock_prompt = orig_default.is_some_and(|orig| {
+                    other
+                        .default_value
+                        .as_str()
+                        .map(str::trim)
+                        == Some(orig)
+                });
+                if is_on_false_text || matches_stock_prompt {
+                    push_with_targets(
+                        &mut overrides,
+                        other,
+                        Value::String(prompt_text.clone()),
+                    );
+                }
+            }
+        }
+    }
+
+    // 2) Negative prompt from top-level `negative_prompt` OR `inputs.negative_prompt`.
+    let mut consumed_negative_key: Option<String> = None;
+    let neg_text = args
+        .get("negative_prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            inputs_map.and_then(|map| {
+                map.iter().find_map(|(k, v)| {
+                    let kl = k.to_ascii_lowercase();
+                    if matches!(kl.as_str(), "negative_prompt" | "negative") {
+                        let s = v.as_str()?.trim();
+                        if !s.is_empty() {
+                            consumed_negative_key = Some(k.clone());
+                            return Some(s.to_string());
+                        }
+                    }
+                    None
+                })
+            })
+        });
+    if let Some(neg_text) = neg_text {
+        if let Some(target) = workflow.inputs.iter().find(|input| {
+            let label_l = input.label.to_ascii_lowercase();
+            let name_l = input.name.to_ascii_lowercase();
+            label_l.contains("negative") || name_l.contains("negative")
+        }) {
+            push_with_targets(&mut overrides, target, Value::String(neg_text));
+        }
+    }
+
+    // 3) Input media file.
+    let input_file = args
+        .get("input_file")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !input_file.is_empty() {
+        if let Some(target) = workflow
+            .inputs
+            .iter()
+            .find(|input| matches!(input.kind.as_str(), "image" | "video" | "audio"))
+        {
+            push_with_targets(
+                &mut overrides,
+                target,
+                Value::String(input_file.to_string()),
+            );
+        }
+    }
+
+    // 4) Explicit top-level `seed`.
+    let mut explicit_seed = false;
+    if let Some(seed_val) = args.get("seed").and_then(Value::as_i64) {
+        explicit_seed = true;
+        for input in &workflow.inputs {
+            if input.kind == "seed"
+                || input.name.eq_ignore_ascii_case("seed")
+                || input.name.eq_ignore_ascii_case("noise_seed")
+            {
+                push_with_targets(&mut overrides, input, json!(seed_val));
+            }
+        }
+    }
+
+    // 5) Remaining `inputs` map entries (exact match before substring match).
+    if let Some(map) = inputs_map {
+        for (key, value) in map {
+            if consumed_positive_key.as_deref() == Some(key.as_str())
+                || consumed_negative_key.as_deref() == Some(key.as_str())
+            {
+                continue;
+            }
+            let key_l = key.to_ascii_lowercase();
+            if key_l.contains("seed") {
+                explicit_seed = true;
+            }
+            let wants_filename = key_l.contains("filename") || key_l.contains("prefix");
+            let target = workflow
+                .inputs
+                .iter()
+                .find(|input| {
+                    input.name.eq_ignore_ascii_case(key) || input.label.eq_ignore_ascii_case(key)
+                })
+                .or_else(|| {
+                    workflow.inputs.iter().find(|input| {
+                        let label_l = input.label.to_ascii_lowercase();
+                        let name_l = input.name.to_ascii_lowercase();
+                        if !wants_filename
+                            && (label_l.contains("filename") || name_l.contains("filename_prefix"))
+                        {
+                            return false;
+                        }
+                        label_l.contains(&key_l)
+                    })
+                });
+            if let Some(target) = target {
+                push_with_targets(&mut overrides, target, value.clone());
+            }
+        }
+    }
+
+    // 6) Auto-randomize seed inputs unless caller explicitly provided one.
+    if !explicit_seed {
+        if let Some(seed) = random_seed {
+            for input in &workflow.inputs {
+                if input.kind == "seed"
+                    || input.name.eq_ignore_ascii_case("seed")
+                    || input.name.eq_ignore_ascii_case("noise_seed")
+                {
+                    push_with_targets(&mut overrides, input, json!(seed));
+                }
+            }
+        }
+    }
+
+    overrides
+}
+
 fn unwrap_workflow(value: &Value) -> Value {
     if let Some(inner) = value.get("workflow") {
         if inner.get("nodes").is_some() || is_api_graph(inner) {
@@ -877,5 +1319,150 @@ mod tests {
         let vae = parsed.inputs.iter().find(|item| item.name == "vae_name").unwrap();
         assert_eq!(vae.default_value, json!("qwen_image_2.1_vae_bf16.safetensors"));
         assert!(parsed.inputs.iter().all(|item| item.name != "device" || item.default_value != json!("qwen_image_2.1_vae_bf16.safetensors")));
+    }
+
+    fn qwen_turbo_fixture() -> StoredWorkflow {
+        let stock = "Underground techno event poster featuring eight faces";
+        StoredWorkflow {
+            id: "18ed485116eb4bf".into(),
+            name: "Image-Qwen 2.1 Turbo (Text-to-Image)".into(),
+            format: "ui".into(),
+            kind: "image".into(),
+            sub_mode: "generate".into(),
+            tags: vec![],
+            inputs: vec![
+                WorkflowInput {
+                    node_id: "461".into(),
+                    name: "filename_prefix".into(),
+                    kind: "text".into(),
+                    label: "Filename Prefix · Save Image".into(),
+                    default_value: json!("Qwen_image_2.1"),
+                    min: None,
+                    max: None,
+                    options: vec![],
+                    advanced: false,
+                    targets: vec![],
+                },
+                WorkflowInput {
+                    node_id: "459:452".into(),
+                    name: "negative_prompt".into(),
+                    kind: "text".into(),
+                    label: "Negative Prompt · CLIP Text Encode".into(),
+                    default_value: json!(""),
+                    min: None,
+                    max: None,
+                    options: vec![],
+                    advanced: false,
+                    targets: vec![],
+                },
+                WorkflowInput {
+                    node_id: "459:471".into(),
+                    name: "prompt".into(),
+                    kind: "text".into(),
+                    label: "Prompt · Generate Text".into(),
+                    default_value: json!(stock),
+                    min: None,
+                    max: None,
+                    options: vec![],
+                    advanced: false,
+                    targets: vec![],
+                },
+                WorkflowInput {
+                    node_id: "459:466".into(),
+                    name: "noise_seed".into(),
+                    kind: "seed".into(),
+                    label: "Noise Seed · RandomNoise".into(),
+                    default_value: json!(42),
+                    min: None,
+                    max: None,
+                    options: vec![],
+                    advanced: false,
+                    targets: vec![],
+                },
+                WorkflowInput {
+                    node_id: "459:474".into(),
+                    name: "on_false".into(),
+                    kind: "other".into(),
+                    label: "On False · If/Else Switch".into(),
+                    default_value: json!(stock),
+                    min: None,
+                    max: None,
+                    options: vec![],
+                    advanced: true,
+                    targets: vec![],
+                },
+            ],
+            outputs: vec![],
+            missing_nodes: vec![],
+            missing_files: vec![],
+            graph_path: String::new(),
+            created_at: String::new(),
+            sort_order: 1,
+        }
+    }
+
+    #[test]
+    fn comfy_tool_overrides_qwen_prompt_and_on_false_without_touching_filename_prefix() {
+        let wf = qwen_turbo_fixture();
+        // Top-level prompt form
+        let overrides = build_comfy_tool_overrides(
+            &wf,
+            &json!({"workflow": "1", "prompt": "A glowing crystal sword"}),
+            Some(999_123),
+        );
+        assert!(!overrides.iter().any(|o| o.node_id == "461"));
+        assert!(overrides
+            .iter()
+            .any(|o| o.node_id == "459:471" && o.name == "prompt" && o.value == json!("A glowing crystal sword")));
+        assert!(overrides
+            .iter()
+            .any(|o| o.node_id == "459:474" && o.name == "on_false" && o.value == json!("A glowing crystal sword")));
+        assert!(overrides
+            .iter()
+            .any(|o| o.node_id == "459:466" && o.name == "noise_seed" && o.value == json!(999_123)));
+
+        // Nested inputs.Prompt form (as emitted by gemma4:12b)
+        let overrides_nested = build_comfy_tool_overrides(
+            &wf,
+            &json!({"workflow": "Image-Qwen 2.1 Turbo (Text-to-Image)", "inputs": {"Prompt": "Crystal blade"}}),
+            Some(777),
+        );
+        assert!(!overrides_nested.iter().any(|o| o.node_id == "461"));
+        assert!(overrides_nested
+            .iter()
+            .any(|o| o.node_id == "459:471" && o.name == "prompt" && o.value == json!("Crystal blade")));
+        assert!(overrides_nested
+            .iter()
+            .any(|o| o.node_id == "459:474" && o.name == "on_false" && o.value == json!("Crystal blade")));
+        assert!(overrides_nested
+            .iter()
+            .any(|o| o.node_id == "459:466" && o.value == json!(777)));
+    }
+
+    #[test]
+    fn resolve_workflow_query_handles_indices_fuzzy_fast_and_hex_typos() {
+        let qwen = qwen_turbo_fixture();
+        let upscale = StoredWorkflow {
+            id: "a1b2c3d4e5f6001".into(),
+            name: "Image-SeedVR2 (Image Upscale)".into(),
+            sub_mode: "upscale".into(),
+            ..qwen.clone()
+        };
+        let list = vec![upscale, qwen];
+        assert_eq!(resolve_workflow_query(&list, "1").unwrap().id, "a1b2c3d4e5f6001");
+        assert_eq!(resolve_workflow_query(&list, "#2").unwrap().id, "18ed485116eb4bf");
+        assert_eq!(
+            resolve_workflow_query(&list, "fast image workflow").unwrap().id,
+            "18ed485116eb4bf"
+        );
+        assert_eq!(
+            resolve_workflow_query(&list, "Qwen 2.1").unwrap().id,
+            "18ed485116eb4bf"
+        );
+        // 3-char hex typo recovery
+        assert_eq!(
+            resolve_workflow_query(&list, "18ed465116eb4b0").unwrap().id,
+            "18ed485116eb4bf"
+        );
     }
 }

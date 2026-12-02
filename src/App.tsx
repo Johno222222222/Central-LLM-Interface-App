@@ -34,8 +34,17 @@ function StudioApp() {
   }, [screen, focus]);
   useEffect(() => {
     const onHash = () => setScreen(screenFromHash());
+    const onLocalNav = (event: Event) => {
+      const detail = (event as CustomEvent<{ tab?: ScreenId; focus?: string }>).detail;
+      if (detail?.tab) setScreen(detail.tab);
+      if (typeof detail?.focus === "string") setFocus(detail.focus);
+    };
     window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
+    window.addEventListener("cllm-navigate", onLocalNav);
+    return () => {
+      window.removeEventListener("hashchange", onHash);
+      window.removeEventListener("cllm-navigate", onLocalNav);
+    };
   }, []);
   useEffect(() => {
     let stop = () => {};

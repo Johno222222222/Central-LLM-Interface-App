@@ -534,6 +534,12 @@ pub struct CatalogModel {
     /// False for TTS, embedding, and other GGUFs that llama-server cannot chat with.
     #[serde(default = "default_true")]
     pub chat_capable: bool,
+    /// Active KV-cache quantization mode for local llama-server (`""` / `"f16"` or `"q8_0"`).
+    #[serde(default)]
+    pub kv_quant: String,
+    /// Largest safe context window on this GPU when using `q8_0` KV-cache quantization.
+    #[serde(default)]
+    pub context_q8_max: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

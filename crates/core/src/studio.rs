@@ -94,6 +94,8 @@ pub fn ollama_models(provider: ProviderId, body: &str) -> Vec<CatalogModel> {
                 size_bytes: size,
                 tags: crate::model_tags(name, size, &[], false),
                 chat_capable: crate::is_chat_gguf(None, name, false),
+                kv_quant: String::new(),
+                context_q8_max: 0,
             })
         })
         .collect()

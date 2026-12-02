@@ -231,6 +231,19 @@ impl Store {
                 model_id TEXT PRIMARY KEY,
                 context_length INTEGER NOT NULL
             );
+            ",
+        )?;
+        self.ensure_column(
+            "model_prefs",
+            "kv_quant",
+            "kv_quant TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS model_prefs (
+                model_id TEXT PRIMARY KEY,
+                context_length INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS workflows (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -787,11 +800,43 @@ impl Store {
         Ok(map)
     }
 
+    pub fn model_kv_quant_overrides(&self) -> Result<HashMap<String, String>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT model_id, kv_quant FROM model_prefs WHERE kv_quant != ''")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (id, value) = row?;
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                map.insert(id, trimmed.to_string());
+            }
+        }
+        Ok(map)
+    }
+
     pub fn set_model_context(&self, model_id: &str, context: u32) -> Result<(), CoreError> {
         self.conn.execute(
             "INSERT INTO model_prefs (model_id, context_length) VALUES (?1, ?2)
              ON CONFLICT(model_id) DO UPDATE SET context_length = excluded.context_length",
             params![model_id, context],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_model_context_and_quant(
+        &self,
+        model_id: &str,
+        context: u32,
+        kv_quant: &str,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO model_prefs (model_id, context_length, kv_quant) VALUES (?1, ?2, ?3)
+             ON CONFLICT(model_id) DO UPDATE SET context_length = excluded.context_length, kv_quant = excluded.kv_quant",
+            params![model_id, context, kv_quant.trim()],
         )?;
         Ok(())
     }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ClipboardEvent, type Dispatch, type DragEvent, type PointerEvent, type RefObject, type SetStateAction } from "react";
 import { api, isTauri, onDesktopSession, onSettingsChanged, subscribe } from "../api";
 import { AgentMenu } from "../components/AgentMenu";
+import { ContextLimitModal } from "../components/ContextLimitModal";
 import { DESKTOP_PREVIEW_SHOT, DesktopApproval, DesktopBanner } from "../components/DesktopApproval";
 import { KnowledgeMenu } from "../components/KnowledgeMenu";
 import { PersonaMenu } from "../components/PersonaMenu";
@@ -15,7 +16,7 @@ import { askDelete, deleteAfterYes } from "../lib/confirm";
 import { previewHash, previewSearch } from "../lib/studioPreview";
 import { assistantErrorText, chatPickerModels, cycleEffort, dequeueApproval, effortLabel, enqueueApproval, estimateTokens, formatContext } from "../lib/chatText";
 import { encodeWav, wavBase64 } from "../lib/wav";
-import type { AppSettings, Attachment, CatalogModel, Chat, ChatMessage, ChatSearchHit, ChatSummary, Project } from "../types";
+import type { AppSettings, Attachment, CatalogModel, Chat, ChatMessage, ChatSearchHit, ChatSummary, ContextLimitNotice, Project } from "../types";
 
 export function ChatScreen({ active = true }: { active?: boolean } = {}) {
   const [chats, setChats] = useState<ChatSummary[]>([]);
@@ -30,6 +31,9 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
   const [lightbox, setLightbox] = useState<{ src: string; name: string } | null>(null);
   const [streamingId, setStreamingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [smartContextNote, setSmartContextNote] = useState<string | null>(null);
+  const [contextLimitNotice, setContextLimitNotice] = useState<ContextLimitNotice | null>(null);
+  const [contextActionBusy, setContextActionBusy] = useState(false);
   const [sampling, setSampling] = useState(false);
   const [pendingApprovals, setPendingApprovals] = useState<string[]>([]);
   const pendingApproval = pendingApprovals[0] ?? null;
@@ -115,6 +119,34 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
       },
       onApproval: (event) => {
         setPendingApprovals((queue) => enqueueApproval(queue, event.callId));
+      },
+      onStreamReset: (event) => {
+        buffers.current.set(event.messageId, { text: "", thinking: "" });
+        setSmartContextNote(event.note);
+        setChat((existing) => {
+          if (!existing || existing.id !== event.chatId) return existing;
+          return {
+            ...existing,
+            contextLimit: event.contextLimit,
+            messages: existing.messages.map((message) =>
+              message.id === event.messageId
+                ? { ...message, content: "", thinking: undefined }
+                : message,
+            ),
+          };
+        });
+      },
+      onSmartContextUpgrade: (event) => {
+        setSmartContextNote(event.note);
+        setChat((existing) =>
+          existing && existing.id === event.chatId
+            ? { ...existing, contextLimit: event.nextContext }
+            : existing,
+        );
+        void api.listModels().then(setModels).catch(() => undefined);
+      },
+      onContextLimitReached: (event) => {
+        setContextLimitNotice(event);
       },
       onDone: (event) => {
         setStreamingId((id) => (id === event.messageId ? null : id));
@@ -714,9 +746,104 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
     setChat((current) => (current ? { ...current, contextLimit: updated.contextLimit } : current));
   }
 
+  function openContextLimitOptions() {
+    if (!chat) return;
+    const isLocal = selected?.provider === "local" || chat.provider === "local";
+    setContextLimitNotice({
+      chatId: chat.id,
+      messageId: chat.messages[chat.messages.length - 1]?.id ?? "",
+      modelId: chat.modelId,
+      contextLimit: limit,
+      kvQuant: selected?.kvQuant ?? "",
+      vramMib: isLocal ? 12288 : 0,
+      modelMax: selected?.contextMax ?? limit,
+      reason: isLocal
+        ? "Your conversation is at or near this local model's GPU context ceiling. Summarize earlier messages into a fresh continuation chat, start a clean thread, or switch to a cloud model."
+        : "Your conversation is at or near this model's context limit. Summarize earlier messages, start a fresh chat, or switch to a larger cloud model.",
+    });
+  }
+
+  async function handleSummarizeContinue() {
+    if (!chat || contextActionBusy) return;
+    setContextActionBusy(true);
+    setError(null);
+    try {
+      const res = await api.summarizeAndContinueChat(chat.id);
+      setContextLimitNotice(null);
+      setChats((list) => [res.chat, ...list.filter((item) => item.id !== res.chat.id)]);
+      setChat(res.chat);
+      setStreamingId(res.started.assistant.id);
+      setDraft("");
+      setPending([]);
+    } catch (reason) {
+      setError(messageOf(reason));
+    } finally {
+      setContextActionBusy(false);
+    }
+  }
+
+  async function handleStartFreshFromLimit() {
+    if (!chat || contextActionBusy) return;
+    setContextActionBusy(true);
+    setError(null);
+    try {
+      const created = await api.createChat(chat.provider, chat.modelId, chat.projectId || undefined);
+      await api.updateChatSettings(created.id, chat.settings);
+      const fresh: Chat = { ...created, settings: { ...chat.settings } };
+      setContextLimitNotice(null);
+      setChats((list) => [fresh, ...list.filter((item) => item.id !== fresh.id)]);
+      setChat(fresh);
+      setDraft("");
+      setPending([]);
+    } catch (reason) {
+      setError(messageOf(reason));
+    } finally {
+      setContextActionBusy(false);
+    }
+  }
+
+  async function handleSwitchCloudModel(cloudModel: CatalogModel) {
+    if (!chat || contextActionBusy) return;
+    setContextActionBusy(true);
+    setError(null);
+    try {
+      const updated = await api.updateChatModel(chat.id, cloudModel.provider, cloudModel.id);
+      setChat(updated);
+      setChats((list) => list.map((item) => (item.id === updated.id ? updated : item)));
+      setContextLimitNotice(null);
+      const lastAssistant = [...updated.messages].reverse().find((m) => m.role === "assistant");
+      if (lastAssistant && (lastAssistant.status === "cut_off" || lastAssistant.status === "error" || !lastAssistant.content.trim())) {
+        const started = await api.regenerateMessage(updated.id, lastAssistant.id, cloudModel.id, cloudModel.provider);
+        setStreamingId(started.assistant.id);
+        setChat((current) => {
+          if (!current) return current;
+          const idx = current.messages.findIndex((item) => item.id === lastAssistant.id);
+          const kept = idx < 0 ? current.messages : current.messages.slice(0, idx);
+          return {
+            ...current,
+            modelId: cloudModel.id,
+            provider: cloudModel.provider,
+            contextLimit: cloudModel.contextLimit,
+            messages: [...kept, started.assistant],
+          };
+        });
+      }
+    } catch (reason) {
+      setError(messageOf(reason));
+    } finally {
+      setContextActionBusy(false);
+    }
+  }
+
   const selected = models.find((model) => model.id === chat?.modelId && model.provider === chat?.provider);
   const used = (chat?.contextUsed ?? 0) + estimateTokens(draft);
   const limit = (selected?.provider === "local" ? selected.contextLimit : chat?.contextLimit) || chat?.contextLimit || 8192;
+  const nearContextLimit = limit > 0 && used >= Math.floor(limit * 0.9);
+  const lastCutOffContext = Boolean(
+    chat?.messages.length &&
+      chat.messages[chat.messages.length - 1]?.status === "cut_off" &&
+      chat.messages[chat.messages.length - 1]?.stopReason === "context limit",
+  );
 
   const approvalStep = pendingApproval ? pendingStep(chat, pendingApproval) : undefined;
   useEffect(() => {
@@ -863,9 +990,27 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
               onSelect={(model) => void chooseModel(model)}
               onModels={setModels}
             />
-            <span className="meter" title="Context window for this model">
+            <button
+              type="button"
+              className={nearContextLimit || lastCutOffContext ? "meter clickable warn" : "meter clickable"}
+              title={
+                nearContextLimit || lastCutOffContext
+                  ? "Context window is nearly full — click for Summarize, Fresh chat, or Cloud model options"
+                  : "Context window for this model — click for context options"
+              }
+              disabled={!chat}
+              onClick={openContextLimitOptions}
+            >
               {formatContext(used, limit)}
-            </span>
+            </button>
+            {selected?.provider === "local" && selected.kvQuant === "q8_0" ? (
+              <span
+                className="kv-badge"
+                title="Quantized q8_0 KV cache + Flash Attention active to expand context within 12 GB VRAM"
+              >
+                q8 KV
+              </span>
+            ) : null}
             {selected?.provider === "local" ? (
               <label className="ctx-slider">
                 Context
@@ -1120,9 +1265,37 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
               </div>
             </div>
           ) : null}
+          {smartContextNote ? (
+            <div className="smart-ctx-toast" role="status">
+              <span>{smartContextNote}</span>
+              <button
+                type="button"
+                className="secondary row-btn"
+                onClick={() => setSmartContextNote(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          ) : null}
           {error ? <p className="banner">{error}</p> : null}
         </form>
       </section>
+      {contextLimitNotice && chat ? (
+        <ContextLimitModal
+          notice={contextLimitNotice}
+          chat={chat}
+          models={models}
+          busy={contextActionBusy}
+          onSummarizeContinue={() => void handleSummarizeContinue()}
+          onFreshChat={() => void handleStartFreshFromLimit()}
+          onSwitchCloud={(cloudModel) => void handleSwitchCloudModel(cloudModel)}
+          onOpenSettings={() => {
+            setContextLimitNotice(null);
+            window.dispatchEvent(new CustomEvent("cllm-navigate", { detail: { tab: "settings", focus: "" } }));
+          }}
+          onClose={() => setContextLimitNotice(null)}
+        />
+      ) : null}
       {lightbox ? (
         <div
           className="lightbox-backdrop"

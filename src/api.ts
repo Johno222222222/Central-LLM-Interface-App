@@ -53,6 +53,10 @@ import {
   type ModelDownloadProgress,
   type BackupSummary,
   type RestoreSummary,
+  type ContextLimitNotice,
+  type SmartContextUpgradeNotice,
+  type StreamResetNotice,
+  type ContinuedChatStarted,
 } from "./types";
 
 export function isTauri(): boolean {
@@ -64,6 +68,9 @@ type Listener = {
   onDone: (event: ChatDone) => void;
   onToolStep?: (event: { chatId: string; messageId: string; step: ToolStep }) => void;
   onApproval?: (event: { callId: string }) => void;
+  onStreamReset?: (event: StreamResetNotice) => void;
+  onSmartContextUpgrade?: (event: SmartContextUpgradeNotice) => void;
+  onContextLimitReached?: (event: ContextLimitNotice) => void;
 };
 
 const listeners = new Set<Listener>();
@@ -86,11 +93,25 @@ export async function subscribe(listener: Listener): Promise<() => void> {
   const unApproval: UnlistenFn = await listen<{ callId: string }>("tool-approval", (event) => {
     listener.onApproval?.(event.payload);
   });
+  const unReset: UnlistenFn = await listen<StreamResetNotice>("chat-stream-reset", (event) => {
+    listener.onStreamReset?.(event.payload);
+  });
+  const unUpgrade: UnlistenFn = await listen<SmartContextUpgradeNotice>(
+    "smart-context-upgraded",
+    (event) => listener.onSmartContextUpgrade?.(event.payload),
+  );
+  const unLimit: UnlistenFn = await listen<ContextLimitNotice>(
+    "context-limit-reached",
+    (event) => listener.onContextLimitReached?.(event.payload),
+  );
   return () => {
     unDelta();
     unDone();
     unStep();
     unApproval();
+    unReset();
+    unUpgrade();
+    unLimit();
   };
 }
 
@@ -123,6 +144,7 @@ export const api = {
   saveFeedback,
   exportFeedback,
   setModelContext,
+  summarizeAndContinueChat,
   stopGeneration,
   setUiState,
   resolveToolApproval,
@@ -696,6 +718,19 @@ async function sendMessage(
 ): Promise<SendStarted> {
   if (!isTauri()) return previewSend(chatId, content, attachmentPaths);
   return invoke("send_message", { chatId, content, attachmentPaths });
+}
+
+async function summarizeAndContinueChat(chatId: string): Promise<ContinuedChatStarted> {
+  if (!isTauri()) {
+    const source = mustChat(chatId);
+    const created = await createChat(source.provider, source.modelId, source.projectId);
+    created.title = `${source.title} (continued)`;
+    created.settings = structuredClone(source.settings);
+    const lastUser = [...source.messages].reverse().find((m) => m.role === "user");
+    const started = await previewSend(created.id, lastUser?.content || "Continue from summary.", []);
+    return { chat: await getChat(created.id), started };
+  }
+  return invoke("summarize_and_continue_chat", { chatId });
 }
 
 async function resolveToolApproval(

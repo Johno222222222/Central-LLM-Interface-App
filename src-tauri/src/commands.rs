@@ -272,7 +272,10 @@ pub async fn list_models(state: State<'_, AppState>) -> Result<Vec<CatalogModel>
     let overrides = guard(&state.store)?
         .model_context_overrides()
         .unwrap_or_default();
-    let mut local = runtime::prepared_models(&settings, &overrides);
+    let kv_overrides = guard(&state.store)?
+        .model_kv_quant_overrides()
+        .unwrap_or_default();
+    let mut local = runtime::prepared_models_with_quant(&settings, &overrides, &kv_overrides);
     let origin = local_origin(&state).unwrap_or_default();
     if !origin.is_empty() {
         if let Ok(response) = state.client.get(format!("{origin}/models")).send().await {
@@ -820,7 +823,7 @@ pub async fn send_message(
             Some(&chat.model_id),
         )?;
     }
-    let limit = context_limit(chat.provider, &chat.model_id, &settings, &overrides);
+    let mut limit = context_limit(chat.provider, &chat.model_id, &settings, &overrides);
     let prior_parts: Vec<String> = chat
         .messages
         .iter()
@@ -828,6 +831,20 @@ pub async fn send_message(
         .chain(std::iter::once(content.clone()))
         .collect();
     let prior_tokens = estimate_thread_tokens(&prior_parts);
+    if chat.provider == ProviderId::Local && prior_tokens.saturating_add(1_024) > limit {
+        if let central_llm_core::SmartContextDecision::Upgrade { next_context, .. } =
+            try_smart_context_upgrade(
+                &app,
+                &chat.id,
+                &chat.model_id,
+                limit,
+                prior_tokens.saturating_add(1_536),
+                false,
+            )
+        {
+            limit = next_context;
+        }
+    }
     {
         let store = guard(&state.store)?;
         store
@@ -1068,6 +1085,7 @@ async fn run_stream(
             ),
         );
     }
+    let mut limit = limit;
     let mut steps: Vec<ToolStep> = Vec::new();
     let mut final_text = String::new();
     let mut final_thinking = String::new();
@@ -1080,7 +1098,16 @@ async fn run_stream(
     let mut thinking_started_at = String::new();
     let mut thinking_finished_at = String::new();
     let mut thinking_open = false;
+
+    for smart_attempt in 0..3u8 {
     let mut still_loading = false;
+    error = None;
+    finish_reason = None;
+    prompt_tokens = None;
+    completion_tokens = None;
+    final_text.clear();
+    final_thinking.clear();
+    thinking_open = false;
 
     if request.provider == ProviderId::Local {
         let deadline = Instant::now() + Duration::from_secs(180);
@@ -1593,6 +1620,104 @@ async fn run_stream(
             );
         }
     }
+    }
+
+    let reply_end_check = classify_reply(
+        cancelled,
+        error.as_deref(),
+        finish_reason.as_deref(),
+        prompt_tokens.or(Some(prior_tokens)),
+        completion_tokens,
+        request.settings.max_tokens,
+        limit,
+    );
+    if !cancelled && reply_end_check.status == "cut_off" && reply_end_check.reason == "context limit" {
+        if request.provider == ProviderId::Local {
+            let needed = used
+                .max(prior_tokens)
+                .saturating_add(request.settings.max_tokens.min(2_048))
+                .max(limit.saturating_add(1));
+            if smart_attempt < 2 {
+                match try_smart_context_upgrade(
+                    &app,
+                    &chat_id,
+                    &request.model,
+                    limit,
+                    needed,
+                    true,
+                ) {
+                    central_llm_core::SmartContextDecision::Upgrade {
+                        next_context,
+                        note,
+                        ..
+                    } => {
+                        limit = next_context;
+                        let _ = app.emit(
+                            "chat-stream-reset",
+                            serde_json::json!({
+                                "chatId": chat_id,
+                                "messageId": assistant_id,
+                                "contextLimit": next_context,
+                                "note": note,
+                            }),
+                        );
+                        continue;
+                    }
+                    central_llm_core::SmartContextDecision::MaxedOut {
+                        current_context,
+                        kv_quant,
+                        vram_mib,
+                        model_max,
+                        reason,
+                    } => {
+                        let _ = app.emit(
+                            "context-limit-reached",
+                            serde_json::json!({
+                                "chatId": chat_id,
+                                "messageId": assistant_id,
+                                "modelId": request.model,
+                                "contextLimit": current_context,
+                                "kvQuant": kv_quant,
+                                "vramMib": vram_mib,
+                                "modelMax": model_max,
+                                "reason": reason,
+                            }),
+                        );
+                    }
+                    central_llm_core::SmartContextDecision::Fits { .. } => {}
+                }
+            } else {
+                let _ = app.emit(
+                    "context-limit-reached",
+                    serde_json::json!({
+                        "chatId": chat_id,
+                        "messageId": assistant_id,
+                        "modelId": request.model,
+                        "contextLimit": limit,
+                        "kvQuant": "q8_0",
+                        "vramMib": (runtime::detect_vram_bytes() / (1024 * 1024)) as u32,
+                        "modelMax": limit,
+                        "reason": "This local model is at its safe GPU VRAM context ceiling. Summarize earlier messages, start a fresh chat, or switch to a cloud model.",
+                    }),
+                );
+            }
+        } else {
+            let _ = app.emit(
+                "context-limit-reached",
+                serde_json::json!({
+                    "chatId": chat_id,
+                    "messageId": assistant_id,
+                    "modelId": request.model,
+                    "contextLimit": limit,
+                    "kvQuant": "",
+                    "vramMib": 0u32,
+                    "modelMax": limit,
+                    "reason": "This conversation reached the model's context limit. Summarize earlier messages, start a fresh chat, or switch to a larger cloud model.",
+                }),
+            );
+        }
+    }
+    break;
     }
 
     if thinking_open && thinking_finished_at.is_empty() {
@@ -2664,28 +2789,295 @@ pub async fn set_model_context(
     let overrides = guard(&state.store)?
         .model_context_overrides()
         .unwrap_or_default();
-    let current = runtime::prepared_models(&settings, &overrides);
+    let kv_overrides = guard(&state.store)?
+        .model_kv_quant_overrides()
+        .unwrap_or_default();
+    let current = runtime::prepared_models_with_quant(&settings, &overrides, &kv_overrides);
     let model = current
         .iter()
         .find(|model| model.id == model_id)
         .cloned()
         .ok_or("That model is not in a scanned folder.")?;
     let chosen = clamp_context_step(context, model.context_max.max(2_048));
+    let kv_quant = if chosen > model.context_auto {
+        "q8_0"
+    } else {
+        ""
+    };
     guard(&state.store)?
-        .set_model_context(&model_id, chosen)
+        .set_model_context_and_quant(&model_id, chosen, kv_quant)
         .map_err(|error| error.to_string())?;
     let overrides = guard(&state.store)?
         .model_context_overrides()
+        .unwrap_or_default();
+    let kv_overrides = guard(&state.store)?
+        .model_kv_quant_overrides()
         .unwrap_or_default();
     {
         let mut process = guard(&state.llama)?;
         runtime::force_restart(&mut process);
         sync_runtime(&app, &mut process, &settings, &overrides, Some(&model_id))?;
     }
-    runtime::prepared_models(&settings, &overrides)
+    runtime::prepared_models_with_quant(&settings, &overrides, &kv_overrides)
         .into_iter()
         .find(|model| model.id == model_id)
         .ok_or_else(|| "That model is not in a scanned folder.".into())
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContinuedChatStarted {
+    pub chat: Chat,
+    pub started: SendStarted,
+}
+
+fn try_smart_context_upgrade(
+    app: &AppHandle,
+    chat_id: &str,
+    model_id: &str,
+    current_limit: u32,
+    needed_tokens: u32,
+    force_step_up: bool,
+) -> central_llm_core::SmartContextDecision {
+    let state = app.state::<AppState>();
+    let (settings, overrides, kv_overrides) = match state.store.lock() {
+        Ok(store) => (
+            store.get_settings().ok(),
+            store.model_context_overrides().unwrap_or_default(),
+            store.model_kv_quant_overrides().unwrap_or_default(),
+        ),
+        Err(_) => (None, HashMap::new(), HashMap::new()),
+    };
+    let Some(settings) = settings else {
+        return central_llm_core::SmartContextDecision::MaxedOut {
+            current_context: current_limit,
+            kv_quant: String::new(),
+            vram_mib: 0,
+            model_max: current_limit,
+            reason: "Could not read app settings while checking context headroom.".into(),
+        };
+    };
+    let models = runtime::prepared_models_with_quant(&settings, &overrides, &kv_overrides);
+    let Some(model) = models
+        .iter()
+        .find(|m| m.provider == ProviderId::Local && (m.id == model_id || m.name == model_id))
+    else {
+        return central_llm_core::SmartContextDecision::MaxedOut {
+            current_context: current_limit,
+            kv_quant: String::new(),
+            vram_mib: (runtime::detect_vram_bytes() / (1024 * 1024)) as u32,
+            model_max: current_limit,
+            reason: "This local model is at its context limit.".into(),
+        };
+    };
+    let path = model.path.as_deref().unwrap_or("");
+    let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(model.size_bytes);
+    let meta = central_llm_core::read_gguf_meta(Path::new(path)).unwrap_or(central_llm_core::GgufMeta {
+        architecture: None,
+        context_length: Some(model.context_max.max(current_limit)),
+        block_count: None,
+        embedding_length: None,
+        head_count: None,
+        head_count_kv: None,
+        has_chat_template: false,
+    });
+    let vram_bytes = runtime::detect_vram_bytes();
+    let decision = central_llm_core::plan_smart_context_step(
+        current_limit,
+        &model.kv_quant,
+        needed_tokens,
+        force_step_up,
+        file_bytes,
+        &meta,
+        vram_bytes,
+    );
+    if let central_llm_core::SmartContextDecision::Upgrade {
+        from_context,
+        next_context,
+        ref kv_quant,
+        ref note,
+    } = decision
+    {
+        let stored_kv = if kv_quant.eq_ignore_ascii_case("q8_0") {
+            "q8_0"
+        } else {
+            ""
+        };
+        let mut next_overrides = overrides;
+        if let Ok(store) = state.store.lock() {
+            let _ = store.set_model_context_and_quant(&model.id, next_context, stored_kv);
+            if let Ok(chat) = store.get_chat(chat_id) {
+                let _ = store.touch_chat(chat_id, None, chat.context_used, next_context);
+            }
+            next_overrides = store.model_context_overrides().unwrap_or(next_overrides);
+        }
+        if let Ok(mut process) = state.llama.lock() {
+            runtime::force_restart(&mut process);
+            let _ = sync_runtime(app, &mut process, &settings, &next_overrides, Some(&model.id));
+        }
+        let _ = app.emit("settings-changed", ());
+        let _ = app.emit(
+            "smart-context-upgraded",
+            serde_json::json!({
+                "chatId": chat_id,
+                "modelId": model.id,
+                "fromContext": from_context,
+                "nextContext": next_context,
+                "kvQuant": kv_quant,
+                "note": note,
+            }),
+        );
+    }
+    decision
+}
+
+#[tauri::command]
+pub async fn summarize_and_continue_chat(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    chat_id: String,
+) -> Result<ContinuedChatStarted, String> {
+    let source = guard(&state.store)?
+        .get_chat(&chat_id)
+        .map_err(|error| error.to_string())?;
+    let last_user_idx = source.messages.iter().rposition(|m| m.role == "user");
+    let (earlier, pending_user) = match last_user_idx {
+        Some(idx) => {
+            let prior = source.messages[..idx].to_vec();
+            let user_msg = source.messages[idx].clone();
+            (prior, user_msg)
+        }
+        None => (
+            source.messages.clone(),
+            new_message(
+                "user",
+                "Continue from the conversation summary above.",
+                Vec::new(),
+                None,
+                None,
+            ),
+        ),
+    };
+
+    let transcript_budget = (source.context_limit as usize)
+        .saturating_mul(2)
+        .clamp(2_000, 10_000);
+    let compact_source = central_llm_core::compact_chat_transcript(&earlier, transcript_budget);
+
+    // Try a quick bounded model summary; fall back deterministically to the compacted digest so it never fails.
+    let mut summary = String::new();
+    if !compact_source.is_empty() && !source.model_id.trim().is_empty() {
+        if let Ok(origin) = provider_origin(&state, source.provider) {
+            let key = if source.provider.needs_key() {
+                KeychainStore
+                    .get_key(source.provider.slug())
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let mut sum_settings = source.settings.clone();
+            sum_settings.max_tokens = 600;
+            sum_settings.temperature = 0.2;
+            sum_settings.think = false;
+            sum_settings.code = false;
+            sum_settings.plan = false;
+            sum_settings.desktop = false;
+            let sum_req = CompletionRequest {
+                provider: source.provider,
+                model: source.model_id.clone(),
+                messages: vec![
+                    OutgoingMessage::text(
+                        "system",
+                        "Summarize this conversation into concise bullet points preserving key facts, decisions, file paths, code changes, and open goals so the assistant can continue cleanly in a fresh context window.",
+                    ),
+                    OutgoingMessage::text("user", compact_source.clone()),
+                ],
+                settings: sum_settings,
+                origin,
+                tools: Vec::new(),
+            };
+            let flag = AtomicBool::new(false);
+            let halt = AtomicBool::new(false);
+            if let Ok(Ok(outcome)) = tokio::time::timeout(
+                Duration::from_secs(25),
+                stream_until_loaded(&state.client, &sum_req, &key, &flag, &halt, |_| {}),
+            )
+            .await
+            {
+                let trimmed = outcome.text.trim();
+                if !trimmed.is_empty() && outcome.error.is_none() {
+                    summary = trimmed.to_string();
+                }
+            }
+        }
+    }
+    if summary.trim().is_empty() {
+        summary = if compact_source.is_empty() {
+            "Continuing from the previous thread.".into()
+        } else {
+            central_llm_core::compact_chat_transcript(&earlier, 3_600)
+        };
+    }
+
+    let base_title = source.title.trim_end_matches(" (continued)").trim();
+    let new_title = if base_title.is_empty() {
+        "Continued chat".into()
+    } else {
+        format!("{base_title} (continued)")
+    };
+
+    let new_chat_id = {
+        let store = guard(&state.store)?;
+        let created = store
+            .create_chat(source.provider, &source.model_id, source.context_limit.max(512))
+            .map_err(|error| error.to_string())?;
+        if !source.project_id.trim().is_empty() {
+            let _ = store.set_chat_project(&created.id, &source.project_id);
+        }
+        let _ = store.update_chat_settings(&created.id, &source.settings);
+        let _ = store.touch_chat(&created.id, Some(&new_title), 0, source.context_limit.max(512));
+
+        let handover_user = new_message(
+            "user",
+            &format!("Context handover from earlier in this conversation:\n\n{summary}"),
+            Vec::new(),
+            None,
+            None,
+        );
+        let handover_ack = new_message(
+            "assistant",
+            "Got it — I have the context summary above and am ready to continue.",
+            Vec::new(),
+            Some(source.provider),
+            Some(source.model_id.clone()),
+        );
+        let next_user = new_message(
+            "user",
+            &pending_user.content,
+            pending_user.attachments.clone(),
+            None,
+            None,
+        );
+        store
+            .insert_message(&created.id, &handover_user)
+            .map_err(|error| error.to_string())?;
+        store
+            .insert_message(&created.id, &handover_ack)
+            .map_err(|error| error.to_string())?;
+        store
+            .insert_message(&created.id, &next_user)
+            .map_err(|error| error.to_string())?;
+        created.id
+    };
+
+    let started = spawn_reply(app.clone(), &state, &new_chat_id)?;
+    let chat = guard(&state.store)?
+        .get_chat(&new_chat_id)
+        .map_err(|error| error.to_string())?;
+    let _ = app.emit("settings-changed", ());
+    Ok(ContinuedChatStarted { chat, started })
 }
 
 fn spawn_reply(app: AppHandle, state: &AppState, chat_id: &str) -> Result<SendStarted, String> {
@@ -2759,13 +3151,27 @@ fn spawn_reply(app: AppHandle, state: &AppState, chat_id: &str) -> Result<SendSt
         assistant.plan_mode = true;
         assistant.plan_state = "pending".into();
     }
-    let limit = context_limit(chat.provider, &chat.model_id, &settings, &overrides);
+    let mut limit = context_limit(chat.provider, &chat.model_id, &settings, &overrides);
     let prior_parts: Vec<String> = chat
         .messages
         .iter()
         .map(|message| message.content.clone())
         .collect();
     let prior_tokens = estimate_thread_tokens(&prior_parts);
+    if chat.provider == ProviderId::Local && prior_tokens.saturating_add(1_024) > limit {
+        if let central_llm_core::SmartContextDecision::Upgrade { next_context, .. } =
+            try_smart_context_upgrade(
+                &app,
+                &chat.id,
+                &chat.model_id,
+                limit,
+                prior_tokens.saturating_add(1_536),
+                false,
+            )
+        {
+            limit = next_context;
+        }
+    }
     guard(&state.store)?
         .insert_message(&chat.id, &assistant)
         .map_err(|error| error.to_string())?;

@@ -18,6 +18,8 @@ pub struct LlamaLaunch {
     pub port: u16,
     pub context: u32,
     pub gpu_layers: u32,
+    /// Optional KV-cache quantization mode (`Some("q8_0")` enables `--flash-attn on -ctk q8_0 -ctv q8_0`).
+    pub kv_quant: Option<String>,
 }
 
 pub fn llama_command_args(launch: &LlamaLaunch) -> Vec<String> {
@@ -33,6 +35,18 @@ pub fn llama_command_args(launch: &LlamaLaunch) -> Vec<String> {
         "-c".into(),
         launch.context.to_string(),
     ];
+    if launch
+        .kv_quant
+        .as_deref()
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("q8_0"))
+    {
+        args.push("--flash-attn".into());
+        args.push("on".into());
+        args.push("-ctk".into());
+        args.push("q8_0".into());
+        args.push("-ctv".into());
+        args.push("q8_0".into());
+    }
     if let Some(mmproj) = &launch.mmproj {
         args.push("--mmproj".into());
         args.push(mmproj.display().to_string());
@@ -68,6 +82,7 @@ mod tests {
             port: DEFAULT_PORT,
             context: 4096,
             gpu_layers: 99,
+            kv_quant: None,
         };
         let args = llama_command_args(&launch);
         let joined = args.join(" ");
@@ -76,11 +91,20 @@ mod tests {
         assert!(joined.contains("-ngl 99"));
         assert!(joined.contains("-c 4096"));
         assert!(joined.contains("--port 17860"));
+        assert!(!joined.contains("-ctk"));
         assert!(!joined.contains("--models-preset"));
         assert!(!joined.contains("--models-dir"));
         assert!(!joined.contains("--models-max"));
         let magic = std::fs::read(&model).unwrap();
         assert_eq!(&magic[0..4], b"GGUF");
+        let with_q8 = LlamaLaunch {
+            kv_quant: Some("q8_0".into()),
+            ..launch.clone()
+        };
+        let q8_args = llama_command_args(&with_q8);
+        assert!(q8_args
+            .windows(6)
+            .any(|w| w == ["--flash-attn", "on", "-ctk", "q8_0", "-ctv", "q8_0"]));
         let with_projector = LlamaLaunch {
             mmproj: Some(dir.join("mmproj-other.gguf")),
             ..launch

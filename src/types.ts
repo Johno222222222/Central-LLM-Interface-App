@@ -294,6 +294,8 @@ export interface CatalogModel {
   sizeBytes?: number;
   tags?: string[];
   chatCapable?: boolean;
+  kvQuant?: string;
+  contextQ8Max?: number;
 }
 
 export interface HfCacheRepo {
@@ -462,6 +464,38 @@ export interface ChatDone {
   finishedAt?: string;
   thinkingStartedAt?: string;
   thinkingFinishedAt?: string;
+}
+
+export interface StreamResetNotice {
+  chatId: string;
+  messageId: string;
+  contextLimit: number;
+  note: string;
+}
+
+export interface SmartContextUpgradeNotice {
+  chatId: string;
+  modelId: string;
+  fromContext: number;
+  nextContext: number;
+  kvQuant: string;
+  note: string;
+}
+
+export interface ContextLimitNotice {
+  chatId: string;
+  messageId: string;
+  modelId: string;
+  contextLimit: number;
+  kvQuant: string;
+  vramMib: number;
+  modelMax: number;
+  reason: string;
+}
+
+export interface ContinuedChatStarted {
+  chat: Chat;
+  started: SendStarted;
 }
 
 export interface SendStarted {

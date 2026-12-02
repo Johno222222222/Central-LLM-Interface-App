@@ -248,6 +248,7 @@ pub fn run() {
             commands::save_feedback,
             commands::export_feedback,
             commands::set_model_context,
+            commands::summarize_and_continue_chat,
             commands::set_ui_state,
             commands::stop_generation,
             commands::resolve_tool_approval,

@@ -345,6 +345,8 @@ pub fn hosted_catalog() -> Vec<CatalogModel> {
             size_bytes: 0,
             tags: model_tags(id, 0, &[], false),
             chat_capable: true,
+            kv_quant: String::new(),
+            context_q8_max: 0,
         })
         .collect()
 }
@@ -532,6 +534,8 @@ fn catalog_from_group(label: &str, group: &[FoundGguf]) -> Option<CatalogModel> 
         size_bytes,
         tags,
         chat_capable,
+        kv_quant: String::new(),
+        context_q8_max: 0,
     })
 }
 
@@ -731,6 +735,8 @@ pub fn catalog_from_ids(provider: ProviderId, ids: &[String]) -> Vec<CatalogMode
             size_bytes: 0,
             tags: model_tags(id, 0, &[], false),
             chat_capable: true,
+            kv_quant: String::new(),
+            context_q8_max: 0,
             id: id.clone(),
         })
         .collect()
@@ -827,7 +833,7 @@ fn snap_down(tokens: u32) -> u32 {
     best
 }
 
-fn kv_bytes_per_token(file_bytes: u64, meta: &crate::gguf::GgufMeta) -> u64 {
+pub(crate) fn kv_bytes_per_token(file_bytes: u64, meta: &crate::gguf::GgufMeta) -> u64 {
     if let (Some(layers), Some(emb), Some(heads)) =
         (meta.block_count, meta.embedding_length, meta.head_count)
     {
@@ -978,6 +984,22 @@ pub fn fit_local_models(
     vram_bytes: u64,
     overrides: &std::collections::HashMap<String, u32>,
 ) {
+    fit_local_models_with_quant(
+        models,
+        projectors,
+        vram_bytes,
+        overrides,
+        &std::collections::HashMap::new(),
+    );
+}
+
+pub fn fit_local_models_with_quant(
+    models: &mut [CatalogModel],
+    projectors: &[String],
+    vram_bytes: u64,
+    overrides: &std::collections::HashMap<String, u32>,
+    kv_overrides: &std::collections::HashMap<String, String>,
+) {
     for model in models
         .iter_mut()
         .filter(|model| model.provider == ProviderId::Local)
@@ -1007,14 +1029,27 @@ pub fn fit_local_models(
         });
         let ceiling = context_ceiling(meta.context_length);
         let auto = suggest_context(bytes, &meta, vram_bytes).min(ceiling);
+        let q8_max = crate::smart_context::suggest_context_q8(bytes, &meta, vram_bytes)
+            .min(ceiling)
+            .max(auto);
         let chosen = overrides
             .get(&model.id)
             .copied()
             .map(|value| clamp_context_step(value, ceiling))
             .unwrap_or(auto);
+        let explicit_kv = kv_overrides
+            .get(&model.id)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
         model.context_auto = auto;
+        model.context_q8_max = q8_max;
         model.context_max = ceiling;
         model.context_limit = chosen;
+        model.kv_quant = if explicit_kv == "q8_0" || chosen > auto {
+            "q8_0".into()
+        } else {
+            String::new()
+        };
     }
     let used: Vec<String> = models
         .iter()
