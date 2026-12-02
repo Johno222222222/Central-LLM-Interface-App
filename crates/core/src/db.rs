@@ -211,6 +211,11 @@ impl Store {
             "minimize_to_tray INTEGER NOT NULL DEFAULT 0",
         )?;
         self.ensure_column(
+            "settings",
+            "theme_palette",
+            "theme_palette TEXT NOT NULL DEFAULT 'obsidian-amber'",
+        )?;
+        self.ensure_column(
             "chats",
             "project_id",
             "project_id TEXT NOT NULL DEFAULT ''",
@@ -237,6 +242,11 @@ impl Store {
             "model_prefs",
             "kv_quant",
             "kv_quant TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "model_prefs",
+            "pinned",
+            "pinned INTEGER NOT NULL DEFAULT 0",
         )?;
         self.conn.execute_batch(
             "
@@ -405,7 +415,7 @@ impl Store {
 
     pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
         self.conn.query_row(
-            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray FROM settings WHERE id = 1",
+            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray, theme_palette FROM settings WHERE id = 1",
             [],
             |row| {
                 let appearance: String = row.get(6)?;
@@ -419,6 +429,7 @@ impl Store {
                 let weather: i64 = row.get(25)?;
                 let memory_auto: i64 = row.get(26)?;
                 let minimize_to_tray: i64 = row.get(28)?;
+                let theme_palette: String = row.get(29)?;
                 Ok(AppSettings {
                     llama_server_url: row.get(0)?,
                     comfy_host: row.get(1)?,
@@ -449,6 +460,7 @@ impl Store {
                     memory_auto: memory_auto != 0,
                     agent_step_cap: row.get::<_, u32>(27)?.clamp(1, 100),
                     minimize_to_tray: minimize_to_tray != 0,
+                    theme_palette: normalize_theme_palette(&theme_palette),
                 })
             },
         ).map_err(CoreError::from)
@@ -456,8 +468,8 @@ impl Store {
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
         self.conn.execute(
-            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
+            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray, theme_palette)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
              ON CONFLICT(id) DO UPDATE SET
                 llama_server_url = excluded.llama_server_url,
                 comfy_host = excluded.comfy_host,
@@ -487,7 +499,8 @@ impl Store {
                 weather_enabled = excluded.weather_enabled,
                 memory_auto = excluded.memory_auto,
                 agent_step_cap = excluded.agent_step_cap,
-                minimize_to_tray = excluded.minimize_to_tray",
+                minimize_to_tray = excluded.minimize_to_tray,
+                theme_palette = excluded.theme_palette",
             params![
                 settings.llama_server_url,
                 settings.comfy_host,
@@ -518,6 +531,7 @@ impl Store {
                 if settings.memory_auto { 1 } else { 0 },
                 settings.agent_step_cap.clamp(1, 100),
                 if settings.minimize_to_tray { 1 } else { 0 },
+                normalize_theme_palette(&settings.theme_palette),
             ],
         )?;
         Ok(())
@@ -788,7 +802,7 @@ impl Store {
     pub fn model_context_overrides(&self) -> Result<HashMap<String, u32>, CoreError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT model_id, context_length FROM model_prefs")?;
+            .prepare("SELECT model_id, context_length FROM model_prefs WHERE context_length > 0")?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
         })?;
@@ -798,6 +812,27 @@ impl Store {
             map.insert(id, value);
         }
         Ok(map)
+    }
+
+    pub fn model_pinned_ids(&self) -> Result<std::collections::HashSet<String>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT model_id FROM model_prefs WHERE pinned != 0")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut set = std::collections::HashSet::new();
+        for row in rows {
+            set.insert(row?);
+        }
+        Ok(set)
+    }
+
+    pub fn set_model_pinned(&self, model_id: &str, pinned: bool) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO model_prefs (model_id, context_length, pinned) VALUES (?1, 0, ?2)
+             ON CONFLICT(model_id) DO UPDATE SET pinned = excluded.pinned",
+            params![model_id, if pinned { 1 } else { 0 }],
+        )?;
+        Ok(())
     }
 
     pub fn model_kv_quant_overrides(&self) -> Result<HashMap<String, String>, CoreError> {
@@ -1572,6 +1607,15 @@ fn parse_appearance(value: &str) -> crate::Appearance {
     }
 }
 
+fn normalize_theme_palette(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "midnight-cyan" => "midnight-cyan".into(),
+        "oled-black" => "oled-black".into(),
+        "ue5-slate" => "ue5-slate".into(),
+        _ => "obsidian-amber".into(),
+    }
+}
+
 fn parse_provider(value: &str) -> ProviderId {
     ProviderId::from_slug(value).unwrap_or(ProviderId::Local)
 }
@@ -1651,6 +1695,18 @@ mod tests {
                 .get("Qwen2.5-7B-Q4_K_M.gguf"),
             Some(&32_768)
         );
+        // Pinning a model with no manual context override must NOT insert a 0 context override.
+        store.set_model_pinned("Gemma-4-12B.gguf", true).unwrap();
+        assert!(store.model_pinned_ids().unwrap().contains("Gemma-4-12B.gguf"));
+        assert!(!store
+            .model_context_overrides()
+            .unwrap()
+            .contains_key("Gemma-4-12B.gguf"));
+        // Theme palette round-trips through settings.
+        let mut themed = store.get_settings().unwrap();
+        themed.theme_palette = "ue5-slate".into();
+        store.save_settings(&themed).unwrap();
+        assert_eq!(store.get_settings().unwrap().theme_palette, "ue5-slate");
         let chat = store
             .create_chat(ProviderId::Local, "Qwen2.5-7B-Q4_K_M.gguf", 32_768)
             .unwrap();

@@ -5,6 +5,7 @@ import remarkGfm from "remark-gfm";
 import { api, isTauri } from "../api";
 import { formatElapsed, providerLabel, splitToolJson, stripToolJson } from "../lib/chatText";
 import type { CatalogModel, ChatMessage, CreateOutput, ToolStep } from "../types";
+import { ApplyFileIcon, CheckIcon, CopyIcon } from "./Icons";
 import { MeshView } from "./MeshView";
 import { PillSelect } from "./PillSelect";
 import { SplatView } from "./SplatView";
@@ -37,6 +38,8 @@ export function MessageView({
   onZoomImage,
   onApprovePlan,
   onRevisePlan,
+  codeWorkspaceActive = false,
+  onApplyCodeBlock,
   now,
 }: {
   message: ChatMessage;
@@ -51,6 +54,8 @@ export function MessageView({
   onZoomImage?: (src: string, name: string) => void;
   onApprovePlan?: (message: ChatMessage) => void;
   onRevisePlan?: (message: ChatMessage, feedback: string) => void;
+  codeWorkspaceActive?: boolean;
+  onApplyCodeBlock?: (path: string, content: string) => Promise<void>;
 }) {
   const user = message.role === "user";
   const body = message.content || (streaming ? (message.provider === "local" ? "Loading model…" : "…") : "");
@@ -69,6 +74,16 @@ export function MessageView({
       window.setTimeout(() => setCopied(false), 1200);
     });
   }
+
+  const codeRenderer = ({ className, children }: { className?: string; children?: ReactNode }) => (
+    <CodeBlock
+      className={className}
+      codeWorkspaceActive={codeWorkspaceActive}
+      onApplyCodeBlock={onApplyCodeBlock}
+    >
+      {children}
+    </CodeBlock>
+  );
 
   return (
     <article className={user ? "msg user" : "msg assistant"}>
@@ -229,7 +244,7 @@ export function MessageView({
           </div>
         ) : null}
         {message.toolSteps?.some((step) => step.name === "code_read" || step.name === "code_list") ? (
-          <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ code: CodeBlock }}>
+          <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ code: codeRenderer }}>
             {stripToolJson(splitServerLog(body).summary)}
           </ReactMarkdown>
         ) : (
@@ -240,7 +255,7 @@ export function MessageView({
                 <pre className="code-block">{part.raw}</pre>
               </details>
             ) : (
-              <ReactMarkdown key={`text-${index}`} remarkPlugins={[remarkGfm]} components={{ code: CodeBlock }}>
+              <ReactMarkdown key={`text-${index}`} remarkPlugins={[remarkGfm]} components={{ code: codeRenderer }}>
                 {part.text}
               </ReactMarkdown>
             ),
@@ -533,28 +548,112 @@ function phaseDuration(start: string | undefined, end: string | undefined, now: 
   return formatElapsed(Math.max(0, to - from));
 }
 
-function CodeBlock({ className, children }: { className?: string; children?: ReactNode }) {
+function detectPathFromCode(text: string): string {
+  const firstLine = text.split("\n")[0]?.trim() ?? "";
+  const match = firstLine.match(/^(?:\/\/|#|\/\*|--)\s*(?:file:\s*)?([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})\s*(?:\*\/)?$/);
+  return match?.[1] ?? "";
+}
+
+function CodeBlock({
+  className,
+  children,
+  codeWorkspaceActive = false,
+  onApplyCodeBlock,
+}: {
+  className?: string;
+  children?: ReactNode;
+  codeWorkspaceActive?: boolean;
+  onApplyCodeBlock?: (path: string, content: string) => Promise<void>;
+}) {
   const text = String(children).replace(/\n$/, "");
   const inline = !className && !text.includes("\n");
   const [copied, setCopied] = useState(false);
+  const [applyOpen, setApplyOpen] = useState(false);
+  const [targetPath, setTargetPath] = useState(() => detectPathFromCode(text));
+  const [applied, setApplied] = useState(false);
+  const [applying, setApplying] = useState(false);
   if (inline) return <code className="inline-code">{text}</code>;
-  const language = className?.replace("language-", "") ?? "";
+  const language = className?.replace("language-", "") ?? "code";
+  const detectedPath = detectPathFromCode(text);
+
+  async function submitApply() {
+    const clean = targetPath.trim();
+    if (!clean || !onApplyCodeBlock || applying) return;
+    setApplying(true);
+    try {
+      await onApplyCodeBlock(clean, text);
+      setApplied(true);
+      setApplyOpen(false);
+      window.setTimeout(() => setApplied(false), 2000);
+    } finally {
+      setApplying(false);
+    }
+  }
+
   return (
-    <pre className="code-block">
-      {language ? <div className="code-lang">{language}</div> : null}
-      <button
-        type="button"
-        className="copy-code"
-        onClick={() => {
-          void navigator.clipboard?.writeText(text).then(() => {
-            setCopied(true);
-            window.setTimeout(() => setCopied(false), 1200);
-          });
-        }}
-      >
-        {copied ? "Copied" : "Copy"}
-      </button>
-      <code className={className}>{text}</code>
-    </pre>
+    <div className="code-card">
+      <div className="code-card-head">
+        <span className="code-card-lang">{language}</span>
+        {detectedPath ? <span className="code-card-path">{detectedPath}</span> : null}
+        <div className="code-card-actions">
+          {codeWorkspaceActive && onApplyCodeBlock ? (
+            <button
+              type="button"
+              className="code-head-btn"
+              title="Propose applying this code block to a workspace file for diff review"
+              onClick={() => {
+                if (detectedPath && !applyOpen) {
+                  setTargetPath(detectedPath);
+                }
+                setApplyOpen((v) => !v);
+              }}
+            >
+              <ApplyFileIcon size={12} />
+              <span>{applied ? "Staged diff" : "Apply"}</span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="code-head-btn"
+            onClick={() => {
+              void navigator.clipboard?.writeText(text).then(() => {
+                setCopied(true);
+                window.setTimeout(() => setCopied(false), 1200);
+              });
+            }}
+          >
+            {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+            <span>{copied ? "Copied" : "Copy"}</span>
+          </button>
+        </div>
+      </div>
+      {applyOpen ? (
+        <div className="code-apply-bar">
+          <input
+            aria-label="Relative workspace path"
+            placeholder="e.g. src/main.rs or Source/Player.cpp"
+            value={targetPath}
+            onChange={(event) => setTargetPath(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                void submitApply();
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="primary row-btn"
+            disabled={applying || !targetPath.trim()}
+            onClick={() => void submitApply()}
+          >
+            {applying ? "Staging…" : "Stage diff"}
+          </button>
+        </div>
+      ) : null}
+      <pre className="code-block">
+        <code className={className}>{text}</code>
+      </pre>
+    </div>
   );
 }

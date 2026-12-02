@@ -5,8 +5,8 @@ import { PillSelect } from "../components/PillSelect";
 import { PluginsCard } from "../components/PluginsCard";
 import { SchedulesCard } from "../components/SchedulesCard";
 import { previewHash } from "../lib/studioPreview";
-import { applyTheme } from "../theme";
-import { PROVIDERS, type AppSettings, type Appearance, type CatalogModel, type ComfyStatus, type ProviderId, type ProviderStatus, type RuntimeStatus } from "../types";
+import { applyTheme, normalizePalette, THEME_PALETTES } from "../theme";
+import { PROVIDERS, type AppSettings, type Appearance, type CatalogModel, type ComfyStatus, type ProviderId, type ProviderStatus, type RuntimeStatus, type ThemePalette } from "../types";
 import { contextSteps } from "../components/MessageView";
 import { formatTokens } from "../lib/chatText";
 
@@ -34,7 +34,7 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
       setUrl(nextSettings.llamaServerUrl);
       setContextLength(nextSettings.contextLength);
       setGpuLayers(nextSettings.gpuLayers);
-      applyTheme(nextSettings.appearance);
+      applyTheme(nextSettings.appearance, nextSettings.themePalette);
       setVoices(await api.listVoices());
       if (navigator.mediaDevices?.enumerateDevices) {
         try {
@@ -62,7 +62,7 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
         setUrl(next.llamaServerUrl);
         setContextLength(next.contextLength);
         setGpuLayers(next.gpuLayers);
-        applyTheme(next.appearance);
+        applyTheme(next.appearance, next.themePalette);
       });
     }).then((unlisten) => {
       stop = unlisten;
@@ -91,7 +91,16 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
     if (!settings) return;
     const next = await api.saveSettings({ ...settings, appearance });
     setSettings(next);
-    applyTheme(appearance);
+    applyTheme(appearance, next.themePalette);
+  }
+
+  async function choosePalette(themePalette: ThemePalette) {
+    if (!settings) return;
+    const appearance: Appearance = settings.appearance === "light" ? "dark" : settings.appearance;
+    const next = await api.saveSettings({ ...settings, appearance, themePalette });
+    setSettings(next);
+    applyTheme(next.appearance, next.themePalette);
+    window.dispatchEvent(new CustomEvent("cllm-theme-changed", { detail: next }));
   }
 
   async function saveRuntime() {
@@ -259,7 +268,8 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
         </section>
 
         <section className="card" data-setting="appearance">
-          <h2>Appearance</h2>
+          <h2>Appearance &amp; Theme Palettes</h2>
+          <p className="hint">Choose light, dark, or system mode, plus your preferred studio color palette.</p>
           <div className="choice-row">
             {(["dark", "light", "system"] as Appearance[]).map((appearance) => (
               <button
@@ -271,6 +281,27 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
                 {appearance[0].toUpperCase() + appearance.slice(1)}
               </button>
             ))}
+          </div>
+          <div className="palette-grid" role="group" aria-label="Studio theme palettes">
+            {THEME_PALETTES.map((item) => {
+              const activePalette = normalizePalette(settings.themePalette) === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={activePalette ? "palette-card on" : "palette-card"}
+                  onClick={() => void choosePalette(item.id)}
+                >
+                  <span className="palette-swatches" aria-hidden="true">
+                    {item.swatches.map((hex, i) => (
+                      <span key={`${item.id}-${i}`} style={{ background: hex }} />
+                    ))}
+                  </span>
+                  <strong>{item.label}</strong>
+                  <small>{item.hint}</small>
+                </button>
+              );
+            })}
           </div>
         </section>
 

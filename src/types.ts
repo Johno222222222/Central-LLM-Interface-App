@@ -10,7 +10,18 @@ export type ProviderId =
 
 export type Effort = "default" | "low" | "medium" | "high";
 export type Appearance = "system" | "light" | "dark";
+export type ThemePalette = "obsidian-amber" | "midnight-cyan" | "oled-black" | "ue5-slate";
 export type ScreenId = "chat" | "create" | "benchmark" | "models" | "settings";
+
+export interface GpuTelemetry {
+  vramTotalMib: number;
+  vramUsedMib: number;
+  llamaVramMib: number;
+  loadedModel: string;
+  kvQuant: string;
+  llamaRunning: boolean;
+  comfyConnected: boolean;
+}
 
 export interface ChatSettings {
   temperature: number;
@@ -31,6 +42,7 @@ export interface ChatSettings {
   personaId: string;
   agentId: string;
   kbCollectionId: string;
+  autoRoute?: boolean;
 }
 
 export interface CodeProposal {
@@ -174,6 +186,7 @@ export interface AppSettings {
   memoryAuto: boolean;
   agentStepCap: number;
   minimizeToTray?: boolean;
+  themePalette?: ThemePalette;
 }
 
 export interface Persona {
@@ -296,6 +309,7 @@ export interface CatalogModel {
   chatCapable?: boolean;
   kvQuant?: string;
   contextQ8Max?: number;
+  pinned?: boolean;
 }
 
 export interface HfCacheRepo {
@@ -572,6 +586,7 @@ export function defaultChatSettings(): ChatSettings {
     personaId: "",
     agentId: "",
     kbCollectionId: "",
+    autoRoute: false,
   };
 }
 

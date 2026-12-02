@@ -70,6 +70,14 @@ pub fn propose_setting(
             &["dark", "light", "system"],
             false,
         )?,
+        "palette" | "themepalette" => text_choice(
+            "themePalette",
+            "Theme palette",
+            "obsidian-amber",
+            value,
+            &["obsidian-amber", "midnight-cyan", "oled-black", "ue5-slate"],
+            false,
+        )?,
         "contextlength" | "ctx" | "context" => number_setting(
             "contextLength",
             "Fallback context",

@@ -3,6 +3,7 @@ import { api, isTauri, onDesktopSession, onSettingsChanged, subscribe } from "..
 import { AgentMenu } from "../components/AgentMenu";
 import { ContextLimitModal } from "../components/ContextLimitModal";
 import { DESKTOP_PREVIEW_SHOT, DesktopApproval, DesktopBanner } from "../components/DesktopApproval";
+import { ChatIcon, CodeIcon, DesktopIcon, MicIcon, PaperclipIcon, PlanIcon, PlusIcon, SlidersIcon, VolumeIcon } from "../components/Icons";
 import { KnowledgeMenu } from "../components/KnowledgeMenu";
 import { PersonaMenu } from "../components/PersonaMenu";
 import { contextSteps, mediaUrlForPath, MessageView } from "../components/MessageView";
@@ -13,10 +14,12 @@ import { ModelPicker } from "../components/ModelPicker";
 import { PillSelect } from "../components/PillSelect";
 import { SamplingPopover } from "../components/SamplingPopover";
 import { askDelete, deleteAfterYes } from "../lib/confirm";
+import { resolveAutoLocalModel, speedMapFromBenchmarks } from "../lib/modelCatalog";
+import { usePopoverDismiss } from "../lib/usePopoverDismiss";
 import { previewHash, previewSearch } from "../lib/studioPreview";
 import { assistantErrorText, chatPickerModels, cycleEffort, dequeueApproval, effortLabel, enqueueApproval, estimateTokens, formatContext } from "../lib/chatText";
 import { encodeWav, wavBase64 } from "../lib/wav";
-import type { AppSettings, Attachment, CatalogModel, Chat, ChatMessage, ChatSearchHit, ChatSummary, ContextLimitNotice, Project } from "../types";
+import type { AppSettings, Attachment, BenchBoard, BenchResult, CatalogModel, Chat, ChatMessage, ChatSearchHit, ChatSummary, ContextLimitNotice, Project } from "../types";
 
 export function ChatScreen({ active = true }: { active?: boolean } = {}) {
   const [chats, setChats] = useState<ChatSummary[]>([]);
@@ -35,6 +38,10 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
   const [contextLimitNotice, setContextLimitNotice] = useState<ContextLimitNotice | null>(null);
   const [contextActionBusy, setContextActionBusy] = useState(false);
   const [sampling, setSampling] = useState(false);
+  const [studioOpen, setStudioOpen] = useState(false);
+  const [codePanelRevision, setCodePanelRevision] = useState(0);
+  const [benchBoard, setBenchBoard] = useState<BenchBoard>({ winners: [], summaries: [] });
+  const [benchResults, setBenchResults] = useState<BenchResult[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<string[]>([]);
   const pendingApproval = pendingApprovals[0] ?? null;
   const [chatQuery, setChatQuery] = useState(() => (previewHash() === "chat-bar" ? "salmon" : ""));
@@ -60,6 +67,9 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
   const buffers = useRef(new Map<string, { text: string; thinking: string }>());
   const fileRef = useRef<HTMLInputElement>(null);
   const samplingBtnRef = useRef<HTMLButtonElement>(null);
+  const studioBtnRef = useRef<HTMLButtonElement>(null);
+  const studioPopRef = useRef<HTMLDivElement>(null);
+  usePopoverDismiss([studioBtnRef, studioPopRef], studioOpen, () => setStudioOpen(false));
   const chatId = chat?.id;
   const now = useTicker(Boolean(streamingId));
 
@@ -302,14 +312,18 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
 
   useEffect(() => {
     void (async () => {
-      const [list, catalog, projectList] = await Promise.all([
+      const [list, catalog, projectList, board, benches] = await Promise.all([
         api.listChats(),
         api.listModels(),
         api.listProjects(),
+        api.benchmarkBoard().catch(() => ({ winners: [], summaries: [] })),
+        api.listBenchmarkResults().catch(() => []),
       ]);
       setChats(list);
       setModels(catalog);
       setProjects(projectList);
+      setBenchBoard(board);
+      setBenchResults(benches);
       if (list[0]) setChat(await api.getChat(list[0].id));
       const settings = await api.getSettings();
       setAppSettings(settings);
@@ -370,6 +384,75 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
     await api.updateChatSettings(chat.id, next);
   }
 
+  async function applyAutoRouteIfEnabled(
+    targetChat: Chat,
+    hasImages: boolean,
+    codeMode: boolean,
+    planMode: boolean,
+  ) {
+    if (!targetChat.settings.autoRoute) return targetChat;
+    const speeds = speedMapFromBenchmarks(benchResults);
+    const chosen = resolveAutoLocalModel(models, benchBoard.winners, speeds, {
+      hasImages,
+      codeMode,
+      planMode,
+    });
+    if (!chosen || (chosen.id === targetChat.modelId && chosen.provider === targetChat.provider)) {
+      return targetChat;
+    }
+    const updated = await api.updateChatModel(targetChat.id, chosen.provider, chosen.id);
+    setChat(updated);
+    setChats((list) => list.map((item) => (item.id === updated.id ? updated : item)));
+    return updated;
+  }
+
+  async function toggleAutoRoute(enabled: boolean) {
+    if (!chat) return;
+    const nextSettings = { ...chat.settings, autoRoute: enabled };
+    await saveSettings(nextSettings);
+    if (enabled) {
+      const hasImages = pending.length > 0 || chat.messages.some((m) => m.attachments.length > 0);
+      await applyAutoRouteIfEnabled(
+        { ...chat, settings: nextSettings },
+        hasImages,
+        nextSettings.code,
+        Boolean(nextSettings.plan),
+      );
+    }
+  }
+
+  async function applyCodeBlockToFile(path: string, content: string) {
+    if (!chat) return;
+    try {
+      const msg = await api.proposeCodeBlockApply(chat.id, path, content);
+      setCodePanelRevision((n) => n + 1);
+      setSmartContextNote(msg.split("\n")[0] ?? `Staged diff for ${path}.`);
+    } catch (reason) {
+      setError(messageOf(reason));
+    }
+  }
+
+  function setActiveMode(mode: "chat" | "plan" | "code" | "desktop") {
+    if (!chat) return;
+    const nextSettings = {
+      ...chat.settings,
+      plan: mode === "plan",
+      code: mode === "code" ? true : mode === "chat" ? false : chat.settings.code,
+      desktop: mode === "desktop",
+    };
+    void saveSettings(nextSettings).then(() => {
+      if (nextSettings.autoRoute) {
+        const hasImages = pending.length > 0 || chat.messages.some((m) => m.attachments.length > 0);
+        void applyAutoRouteIfEnabled(
+          { ...chat, settings: nextSettings },
+          hasImages,
+          nextSettings.code,
+          Boolean(nextSettings.plan),
+        );
+      }
+    });
+  }
+
   async function sendText(rawText: string) {
     if (!chat || streamingId) return;
     setError(null);
@@ -387,6 +470,10 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
       text = stripped;
     }
     try {
+      if (chat.settings.autoRoute) {
+        const hasImages = pending.length > 0 || chat.messages.some((m) => m.attachments.length > 0);
+        await applyAutoRouteIfEnabled(chat, hasImages, chat.settings.code, Boolean(chat.settings.plan));
+      }
       if (editingId) {
         const started = await api.editMessage(chat.id, editingId, text);
         const editedId = editingId;
@@ -945,6 +1032,8 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
                 onZoomImage={(src, name) => setLightbox({ src, name })}
                 onApprovePlan={(item) => void approvePlan(item)}
                 onRevisePlan={(item, feedback) => void revisePlan(item, feedback)}
+                codeWorkspaceActive={Boolean(chat.settings.code && chat.settings.workspace)}
+                onApplyCodeBlock={applyCodeBlockToFile}
                 now={now}
                 onFeedback={(item, rating, note) => {
                   if (!chat) return;
@@ -962,7 +1051,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
         {chat?.settings.code ? (
           <CodePanel
             chat={chat}
-            revision={chat.messages.length}
+            revision={chat.messages.length + codePanelRevision}
             onWorkspace={(path) => void saveSettings({ ...chat.settings, workspace: path })}
             onError={setError}
             onAttach={(path, excerpt) =>
@@ -972,7 +1061,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
         ) : null}
         </div>
         <form
-          className={dragging ? "composer drag-over" : "composer"}
+          className={dragging ? "composer floating-island drag-over" : "composer floating-island"}
           onPaste={handlePaste}
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
@@ -982,12 +1071,53 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
             void send();
           }}
         >
-          <div className="composer-line">
+          <div className="composer-zone-top">
+            <div className="mode-segmented" role="group" aria-label="Chat mode">
+              <button
+                type="button"
+                className={!chat?.settings.plan && !chat?.settings.code && !chat?.settings.desktop ? "mode-seg on" : "mode-seg"}
+                disabled={!chat}
+                onClick={() => setActiveMode("chat")}
+              >
+                <ChatIcon size={13} />
+                <span>Chat</span>
+              </button>
+              <button
+                type="button"
+                className={chat?.settings.plan ? "mode-seg on" : "mode-seg"}
+                disabled={!chat}
+                title="Investigate read-only and draft a Plan card before making edits (/plan)"
+                onClick={() => setActiveMode(chat?.settings.plan ? "chat" : "plan")}
+              >
+                <PlanIcon size={13} />
+                <span>Plan</span>
+              </button>
+              <button
+                type="button"
+                className={chat?.settings.code ? "mode-seg on" : "mode-seg"}
+                disabled={!chat}
+                onClick={() => chat && void saveSettings({ ...chat.settings, code: !chat.settings.code })}
+              >
+                <CodeIcon size={13} />
+                <span>Code</span>
+              </button>
+              <button
+                type="button"
+                className={chat?.settings.desktop || desktopPreview ? "mode-seg on" : "mode-seg"}
+                disabled={!chat}
+                onClick={() => chat && void saveSettings({ ...chat.settings, desktop: !chat.settings.desktop })}
+              >
+                <DesktopIcon size={13} />
+                <span>Desktop</span>
+              </button>
+            </div>
             <ModelPicker
               models={models}
               selectedId={chat?.modelId ?? ""}
+              autoRoute={Boolean(chat?.settings.autoRoute)}
               disabled={Boolean(streamingId)}
               onSelect={(model) => void chooseModel(model)}
+              onToggleAuto={(enabled) => void toggleAutoRoute(enabled)}
               onModels={setModels}
             />
             <button
@@ -1011,24 +1141,6 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
                 q8 KV
               </span>
             ) : null}
-            {selected?.provider === "local" ? (
-              <label className="ctx-slider">
-                Context
-                <input
-                  type="range"
-                  min={0}
-                  max={contextSteps(selected.contextMax ?? limit).length - 1}
-                  step={1}
-                  value={Math.max(0, contextSteps(selected.contextMax ?? limit).indexOf(limit))}
-                  onChange={(event) => {
-                    const steps = contextSteps(selected.contextMax ?? limit);
-                    const next = steps[Number(event.target.value)] ?? limit;
-                    void changeContext(next);
-                  }}
-                  disabled={Boolean(streamingId)}
-                />
-              </label>
-            ) : null}
             <button
               type="button"
               className={chat?.settings.think ? "chip on" : "chip"}
@@ -1037,124 +1149,139 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
             >
               Think
             </button>
-            {chat ? (
-              <ToolsMenu
-                settings={chat.settings}
-                disabled={Boolean(streamingId)}
-                onChange={(settings) => void saveSettings(settings)}
-              />
-            ) : null}
-            <button
-              type="button"
-              className="chip"
-              disabled={!chat}
-              title="Used when Think is on"
-              onClick={() =>
-                chat && void saveSettings({ ...chat.settings, effort: cycleEffort(chat.settings.effort) })
-              }
-            >
-              Effort: {effortLabel(chat?.settings.effort ?? "default")}
-            </button>
-          </div>
-          <div className="composer-line">
-            <button
-              type="button"
-              className={chat?.settings.plan ? "chip on" : "chip"}
-              disabled={!chat}
-              title="Investigate read-only and draft a Plan card before making edits (/plan)"
-              onClick={() => chat && void saveSettings({ ...chat.settings, plan: !chat.settings.plan })}
-            >
-              Plan
-            </button>
-            <button
-              type="button"
-              className={chat?.settings.code ? "chip on" : "chip"}
-              disabled={!chat}
-              onClick={() => chat && void saveSettings({ ...chat.settings, code: !chat.settings.code })}
-            >
-              Code
-            </button>
-            <button
-              type="button"
-              className={chat?.settings.desktop || desktopPreview ? "chip on" : "chip"}
-              disabled={!chat}
-              onClick={() => chat && void saveSettings({ ...chat.settings, desktop: !chat.settings.desktop })}
-            >
-              Desktop
-            </button>
-            {chat ? (
-              <PersonaMenu
-                personaId={chat.settings.personaId || ""}
-                disabled={Boolean(streamingId)}
-                onChange={(personaId) => void saveSettings({ ...chat.settings, personaId })}
-              />
-            ) : null}
-            {chat ? (
-              <AgentMenu
-                agentId={chat.settings.agentId || ""}
-                disabled={Boolean(streamingId)}
-                onChange={(agentId) => void saveSettings({ ...chat.settings, agentId })}
-              />
-            ) : null}
-            {chat ? (
-              <KnowledgeMenu
-                collectionId={chat.settings.kbCollectionId || ""}
-                disabled={Boolean(streamingId)}
-                onChange={(kbCollectionId) => void saveSettings({ ...chat.settings, kbCollectionId })}
-              />
-            ) : null}
-            <button
-              type="button"
-              className={listening ? "chip on listening" : "chip"}
-              disabled={!chat || Boolean(streamingId)}
-              onPointerDown={pressMic}
-              onPointerUp={releaseMic}
-              onPointerCancel={releaseMic}
-              title="Click to talk, or hold and release. Click again to stop. Recording stops after 20 seconds."
-            >
-              {listening ? (
-                <span className="mic-meter" style={{ width: `${Math.round(micLevel * 100)}%` }} />
-              ) : null}
-              {listening ? "Listening" : "Mic"}
-            </button>
-            <PillSelect
-              label="Spoken voice"
-              placement="up"
-              value={appSettings?.ttsVoice || "en_US-lessac-medium"}
-              disabled={!appSettings}
-              options={(voices.length > 0
-                ? voices
-                : [
-                    { id: "en_US-lessac-medium", label: "Piper · Lessac (US English)", available: true, note: "" },
-                    { id: "chatterbox-q8_0.gguf", label: "Chatterbox", available: true, note: "" },
-                  ]
-              ).map((voice) => ({
-                id: voice.id,
-                label: voice.available ? voice.label : `${voice.label} — not installed`,
-                short: shortVoice(voice.label),
-                disabled: !voice.available,
-              }))}
-              onChange={(id) => {
-                if (!appSettings) return;
-                void api.saveSettings({ ...appSettings, ttsVoice: id }).then((saved) => setAppSettings(saved));
-              }}
-            />
-            <button
-              type="button"
-              className={appSettings?.speakReplies ? "chip on" : "chip"}
-              disabled={!chat}
-              onClick={() => void toggleSpeak()}
-            >
-              {appSettings?.speakReplies ? "Speaking on" : "Speak replies"}
-            </button>
-            {speaking ? (
-              <button type="button" className="chip" onClick={stopTalking}>
-                Stop
+            {chat?.settings.think ? (
+              <button
+                type="button"
+                className="chip"
+                disabled={!chat}
+                title="Reasoning effort when Think is on"
+                onClick={() =>
+                  chat && void saveSettings({ ...chat.settings, effort: cycleEffort(chat.settings.effort) })
+                }
+              >
+                {effortLabel(chat?.settings.effort ?? "default")}
               </button>
             ) : null}
-            <button ref={samplingBtnRef} type="button" className="chip" disabled={!chat} onClick={() => setSampling((value) => !value)}>
-              Sampling
-            </button>
+            {chat?.settings.personaId ? <span className="active-ctx-pill">Persona</span> : null}
+            {chat?.settings.agentId ? <span className="active-ctx-pill">Agent</span> : null}
+            {chat?.settings.kbCollectionId ? <span className="active-ctx-pill">KB</span> : null}
+            {appSettings?.speakReplies ? (
+              <button type="button" className="chip on" onClick={() => void toggleSpeak()} title="Click to mute spoken replies">
+                <VolumeIcon size={13} />
+                <span>Speak</span>
+              </button>
+            ) : null}
+            {speaking ? (
+              <button type="button" className="chip" onClick={stopTalking}>
+                Stop voice
+              </button>
+            ) : null}
+            <div className="studio-menu-anchor">
+              <button
+                ref={studioBtnRef}
+                type="button"
+                className={studioOpen ? "chip on studio-trigger" : "chip studio-trigger"}
+                disabled={!chat}
+                aria-expanded={studioOpen}
+                onClick={() => setStudioOpen((v) => !v)}
+              >
+                <PlusIcon size={13} />
+                <span>Studio</span>
+              </button>
+              {studioOpen && chat ? (
+                <div ref={studioPopRef} className="studio-popover" role="dialog" aria-label="Studio controls">
+                  <div className="studio-pop-group">
+                    <span className="studio-pop-label">Context &amp; Tools</span>
+                    <div className="chip-row">
+                      <ToolsMenu
+                        settings={chat.settings}
+                        disabled={Boolean(streamingId)}
+                        onChange={(settings) => void saveSettings(settings)}
+                      />
+                      <PersonaMenu
+                        personaId={chat.settings.personaId || ""}
+                        disabled={Boolean(streamingId)}
+                        onChange={(personaId) => void saveSettings({ ...chat.settings, personaId })}
+                      />
+                      <AgentMenu
+                        agentId={chat.settings.agentId || ""}
+                        disabled={Boolean(streamingId)}
+                        onChange={(agentId) => void saveSettings({ ...chat.settings, agentId })}
+                      />
+                      <KnowledgeMenu
+                        collectionId={chat.settings.kbCollectionId || ""}
+                        disabled={Boolean(streamingId)}
+                        onChange={(kbCollectionId) => void saveSettings({ ...chat.settings, kbCollectionId })}
+                      />
+                    </div>
+                  </div>
+                  {selected?.provider === "local" ? (
+                    <div className="studio-pop-group">
+                      <span className="studio-pop-label">Local Context Window ({formatContext(used, limit)})</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={contextSteps(selected.contextMax ?? limit).length - 1}
+                        step={1}
+                        value={Math.max(0, contextSteps(selected.contextMax ?? limit).indexOf(limit))}
+                        onChange={(event) => {
+                          const steps = contextSteps(selected.contextMax ?? limit);
+                          const next = steps[Number(event.target.value)] ?? limit;
+                          void changeContext(next);
+                        }}
+                        disabled={Boolean(streamingId)}
+                      />
+                    </div>
+                  ) : null}
+                  <div className="studio-pop-group">
+                    <span className="studio-pop-label">Voice &amp; Sampling</span>
+                    <div className="chip-row">
+                      <PillSelect
+                        label="Spoken voice"
+                        placement="up"
+                        value={appSettings?.ttsVoice || "en_US-lessac-medium"}
+                        disabled={!appSettings}
+                        options={(voices.length > 0
+                          ? voices
+                          : [
+                              { id: "en_US-lessac-medium", label: "Piper · Lessac (US English)", available: true, note: "" },
+                              { id: "chatterbox-q8_0.gguf", label: "Chatterbox", available: true, note: "" },
+                            ]
+                        ).map((voice) => ({
+                          id: voice.id,
+                          label: voice.available ? voice.label : `${voice.label} — not installed`,
+                          short: shortVoice(voice.label),
+                          disabled: !voice.available,
+                        }))}
+                        onChange={(id) => {
+                          if (!appSettings) return;
+                          void api.saveSettings({ ...appSettings, ttsVoice: id }).then((saved) => setAppSettings(saved));
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className={appSettings?.speakReplies ? "chip on" : "chip"}
+                        disabled={!chat}
+                        onClick={() => void toggleSpeak()}
+                      >
+                        <VolumeIcon size={13} />
+                        <span>{appSettings?.speakReplies ? "Speaking on" : "Speak replies"}</span>
+                      </button>
+                      <button
+                        ref={samplingBtnRef}
+                        type="button"
+                        className={sampling ? "chip on" : "chip"}
+                        disabled={!chat}
+                        onClick={() => setSampling((value) => !value)}
+                      >
+                        <SlidersIcon size={13} />
+                        <span>Sampling</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
           </div>
           {pending.length > 0 ? (
             <div className="chip-row pending-thumbs">
@@ -1192,8 +1319,14 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
             />
           ) : null}
           <div className="composer-row">
-            <button type="button" className="chip" onClick={() => void attachImage(fileRef, setPending, setError)}>
-              Attach
+            <button
+              type="button"
+              className="composer-icon-btn"
+              title="Attach image (or paste with Ctrl+V / drag & drop)"
+              aria-label="Attach image"
+              onClick={() => void attachImage(fileRef, setPending, setError)}
+            >
+              <PaperclipIcon size={16} />
             </button>
             <input
               ref={fileRef}
@@ -1211,7 +1344,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
             <textarea
               aria-label="Message"
               value={draft}
-              placeholder="Message"
+              placeholder="Message… (type /plan for read-only planning, Ctrl+V to paste screenshots)"
               rows={2}
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={(event) => {
@@ -1221,6 +1354,21 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
                 }
               }}
             />
+            <button
+              type="button"
+              className={listening ? "composer-icon-btn listening" : "composer-icon-btn"}
+              disabled={!chat || Boolean(streamingId)}
+              onPointerDown={pressMic}
+              onPointerUp={releaseMic}
+              onPointerCancel={releaseMic}
+              aria-label={listening ? "Stop listening" : "Voice input"}
+              title="Click to talk, or hold and release. Recording stops after 20 seconds."
+            >
+              {listening ? (
+                <span className="mic-meter" style={{ width: `${Math.round(micLevel * 100)}%` }} />
+              ) : null}
+              <MicIcon size={16} />
+            </button>
             {streamingId ? (
               <button type="button" className="send" onClick={() => chat && void api.stopGeneration(chat.id)}>
                 Stop

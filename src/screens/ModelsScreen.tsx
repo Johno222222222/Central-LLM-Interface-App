@@ -1,11 +1,25 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { api, isTauri, onModelDownloadProgress } from "../api";
+import { StarIcon } from "../components/Icons";
+import { ModelFilterBar } from "../components/ModelFilterBar";
 import { MoveModelsDialog } from "../components/MoveModelsDialog";
 import { PillSelect } from "../components/PillSelect";
+import { formatTokens } from "../lib/chatText";
+import {
+  matchesModelFilter,
+  maxContextOf,
+  modelSpeedKey,
+  sortCatalogModels,
+  speedMapFromBenchmarks,
+  type ModelRoleFilter,
+  type ModelSortMode,
+  type SpeedStats,
+} from "../lib/modelCatalog";
 import { previewHash } from "../lib/studioPreview";
 import type {
   AppSettings,
   BenchBoard,
+  BenchResult,
   CatalogModel,
   HfCacheView,
   HfFile,
@@ -68,6 +82,10 @@ export function ModelsScreen() {
   const [pendingDelete, setPendingDelete] = useState<CatalogModel | null>(null);
   const [cache, setCache] = useState<HfCacheView | null>(null);
   const [board, setBoard] = useState<BenchBoard>({ winners: [], summaries: [] });
+  const [benchResults, setBenchResults] = useState<BenchResult[]>([]);
+  const [installedQuery, setInstalledQuery] = useState("");
+  const [installedRole, setInstalledRole] = useState<ModelRoleFilter>("all");
+  const [installedSort, setInstalledSort] = useState<ModelSortMode>("recommended");
   const [hubLimit, setHubLimit] = useState(50);
   const [moveOpen, setMoveOpen] = useState(previewHash() === "move-preview");
   const [downloadState, setDownloadState] = useState<ModelDownloadProgress | null>(null);
@@ -84,16 +102,18 @@ export function ModelsScreen() {
 
   async function reload() {
     try {
-      const [nextSettings, nextModels, nextWeights, nextBoard] = await Promise.all([
+      const [nextSettings, nextModels, nextWeights, nextBoard, nextBench] = await Promise.all([
         api.getSettings(),
         api.listModels(),
         api.listWeightFiles(),
         api.benchmarkBoard(),
+        api.listBenchmarkResults(),
       ]);
       setSettings(nextSettings);
       setModels(nextModels);
       setWeights(nextWeights);
       setBoard(nextBoard);
+      setBenchResults(nextBench);
     } catch (reason) {
       setNotice(reason instanceof Error ? reason.message : "Could not read the models folder.");
     } finally {
@@ -105,8 +125,41 @@ export function ModelsScreen() {
     void reload();
   }, []);
 
-  const local = models.filter((model) => model.provider === "local" && model.installed);
-  const ollama = models.filter((model) => model.provider === "ollama");
+  const winnerSet = useMemo(
+    () => new Set(board.winners.map((winner) => modelSpeedKey(winner.provider, winner.modelId))),
+    [board.winners],
+  );
+  const speedMap = useMemo(() => speedMapFromBenchmarks(benchResults), [benchResults]);
+
+  const local = useMemo(() => {
+    const raw = models.filter(
+      (model) =>
+        model.provider === "local" &&
+        model.installed &&
+        !model.tags?.includes("Paired projector") &&
+        matchesModelFilter(model, installedRole, installedQuery),
+    );
+    return sortCatalogModels(raw, installedSort, winnerSet, speedMap);
+  }, [models, installedRole, installedQuery, installedSort, winnerSet, speedMap]);
+
+  const ollama = useMemo(() => {
+    const raw = models.filter(
+      (model) => model.provider === "ollama" && matchesModelFilter(model, installedRole, installedQuery),
+    );
+    return sortCatalogModels(raw, installedSort, winnerSet, speedMap);
+  }, [models, installedRole, installedQuery, installedSort, winnerSet, speedMap]);
+
+  async function togglePin(model: CatalogModel) {
+    const nextPinned = !model.pinned;
+    setModels((list) =>
+      list.map((item) => (item.id === model.id && item.provider === model.provider ? { ...item, pinned: nextPinned } : item)),
+    );
+    try {
+      await api.toggleModelPin(model.id, nextPinned);
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : "Could not update pin.");
+    }
+  }
   const weightGroups = useMemo(() => summarizeWeights(weights), [weights]);
 
   const visible = useMemo(() => {
@@ -261,19 +314,28 @@ export function ModelsScreen() {
           </div>
         ) : null}
         {moveOpen ? <MoveModelsDialog onClose={() => setMoveOpen(false)} /> : null}
+        <ModelFilterBar
+          query={installedQuery}
+          onQuery={setInstalledQuery}
+          role={installedRole}
+          onRole={setInstalledRole}
+          sort={installedSort}
+          onSort={setInstalledSort}
+          includeNonChat
+        />
         {!loaded ? (
           <p className="muted">Checking the models folder…</p>
         ) : local.length === 0 ? (
-          <p className="muted">No GGUF files in {settings?.modelsDir || "the app models folder"}.</p>
+          <p className="muted">No local GGUF models match that filter.</p>
         ) : (
           <ul className="model-list">
-            {local
-              .filter((model) => !model.tags?.includes("Paired projector"))
-              .map((model) => (
+            {local.map((model) => (
               <CatalogRow
                 key={model.id}
                 model={model}
-                recommended={board.winners.some((winner) => winner.provider === model.provider && winner.modelId === model.id)}
+                recommended={winnerSet.has(modelSpeedKey(model.provider, model.id))}
+                speed={speedMap.get(modelSpeedKey(model.provider, model.id))}
+                onTogglePin={() => void togglePin(model)}
                 onDelete={() => setPendingDelete(model)}
               >
                 {model.tags?.includes("Incomplete file") ? (
@@ -307,14 +369,16 @@ export function ModelsScreen() {
         ) : null}
         <h3>Ollama</h3>
         {ollama.length === 0 ? (
-          <p className="muted">No local Ollama models. Start Ollama, pull a model, and turn it on in Settings.</p>
+          <p className="muted">No local Ollama models match that filter.</p>
         ) : (
           <ul className="model-list">
             {ollama.map((model) => (
               <CatalogRow
                 key={model.id}
                 model={model}
-                recommended={board.winners.some((winner) => winner.provider === model.provider && winner.modelId === model.id)}
+                recommended={winnerSet.has(modelSpeedKey(model.provider, model.id))}
+                speed={speedMap.get(modelSpeedKey(model.provider, model.id))}
+                onTogglePin={() => void togglePin(model)}
                 onDelete={() => setPendingDelete(model)}
               >
                 {pendingDelete?.id === model.id && pendingDelete.provider === model.provider ? (
@@ -502,25 +566,43 @@ function summarizeWeights(files: WeightFile[]) {
 function CatalogRow({
   model,
   recommended,
+  speed,
+  onTogglePin,
   onDelete,
   children,
 }: {
   model: CatalogModel;
   recommended: boolean;
+  speed?: SpeedStats;
+  onTogglePin: () => void;
   onDelete: () => void;
   children?: ReactNode;
 }) {
   const fit = model.provider === "local" ? fitLabel(model.sizeBytes ?? 0) : "";
+  const maxCtx = maxContextOf(model);
   return (
-    <li>
-      <strong className="model-name">
-        {model.name}
-        {recommended ? " · Recommended" : ""}
-      </strong>
+    <li className={model.pinned ? "pinned-row" : undefined}>
+      <div className="catalog-row-head">
+        <button
+          type="button"
+          className={model.pinned ? "pin-btn on" : "pin-btn"}
+          aria-label={model.pinned ? `Unpin ${model.name}` : `Pin ${model.name}`}
+          title={model.pinned ? "Unpin model" : "Pin model"}
+          onClick={onTogglePin}
+        >
+          <StarIcon size={14} filled={Boolean(model.pinned)} />
+        </button>
+        <strong className="model-name">
+          {model.name}
+          {recommended ? " · Winner" : ""}
+        </strong>
+      </div>
       <div className="model-meta">
         <TagList tags={model.tags} />
         {model.provider === "ollama" && model.family ? <span className="tag-bubble">{model.family}</span> : null}
         <span className="tag-bubble">{formatBytes(model.sizeBytes ?? 0)}</span>
+        {maxCtx > 0 ? <span className="tag-bubble">{formatTokens(maxCtx)} ctx</span> : null}
+        {speed ? <span className="tag-bubble accent">{speed.genTps.toFixed(1)} tok/s</span> : null}
         {model.provider === "local" ? <span className="tag-bubble">{fit || "Runs on your PC"}</span> : null}
         {model.mmprojPath && !model.tags?.includes("Vision add-on") ? <span className="tag-bubble">Vision add-on</span> : null}
         <button type="button" className="secondary row-btn" onClick={onDelete}>

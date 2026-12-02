@@ -1,21 +1,39 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
+import { BoltIcon, StarIcon } from "./Icons";
+import { ModelFilterBar } from "./ModelFilterBar";
 import { PillSelect } from "./PillSelect";
-import { chatPickerModels, groupModels, providerLabel } from "../lib/chatText";
+import { chatPickerModels, formatTokens, providerLabel } from "../lib/chatText";
+import {
+  formatShortBytes,
+  matchesModelFilter,
+  maxContextOf,
+  modelSpeedKey,
+  primaryRoleOf,
+  sortCatalogModels,
+  speedMapFromBenchmarks,
+  type ModelRoleFilter,
+  type ModelSortMode,
+  type SpeedStats,
+} from "../lib/modelCatalog";
 import { usePopoverDismiss } from "../lib/usePopoverDismiss";
 import type { CatalogModel, ProviderId } from "../types";
 
 export function ModelPicker({
   models,
   selectedId,
+  autoRoute = false,
   disabled,
   onSelect,
+  onToggleAuto,
   onModels,
 }: {
   models: CatalogModel[];
   selectedId: string;
+  autoRoute?: boolean;
   disabled: boolean;
   onSelect: (model: CatalogModel) => void;
+  onToggleAuto?: (enabled: boolean) => void;
   onModels: (models: CatalogModel[]) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -23,27 +41,75 @@ export function ModelPicker({
   const popRef = useRef<HTMLDivElement>(null);
   usePopoverDismiss([btnRef, popRef], open, () => setOpen(false));
   const [query, setQuery] = useState("");
+  const [role, setRole] = useState<ModelRoleFilter>("all");
+  const [sort, setSort] = useState<ModelSortMode>("recommended");
   const [customProvider, setCustomProvider] = useState<ProviderId>("openai");
   const [customId, setCustomId] = useState("");
   const [note, setNote] = useState<string | null>(null);
   const [recommended, setRecommended] = useState<Set<string>>(new Set());
+  const [speeds, setSpeeds] = useState<Map<string, SpeedStats>>(new Map());
   const selected = models.find((model) => model.id === selectedId);
+
   useEffect(() => {
     if (!open) return;
-    void api.benchmarkBoard().then((board) => {
-      setRecommended(new Set(board.winners.map((winner) => `${winner.provider}:${winner.modelId}`)));
-    }).catch(() => setRecommended(new Set()));
+    void Promise.all([api.benchmarkBoard(), api.listBenchmarkResults()])
+      .then(([board, results]) => {
+        setRecommended(new Set(board.winners.map((winner) => modelSpeedKey(winner.provider, winner.modelId))));
+        setSpeeds(speedMapFromBenchmarks(results));
+      })
+      .catch(() => {
+        setRecommended(new Set());
+        setSpeeds(new Map());
+      });
   }, [open]);
-  const groups = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    const visible = chatPickerModels(models);
-    const filtered = needle
-      ? visible.filter((model) => `${model.name} ${model.family}`.toLowerCase().includes(needle))
-      : visible;
-    return groupModels(filtered);
-  }, [models, query]);
 
-  const providers = [...new Set(groups.map((group) => group.provider))];
+  const filteredSorted = useMemo(() => {
+    const visible = chatPickerModels(models).filter((model) => matchesModelFilter(model, role, query));
+    return sortCatalogModels(visible, sort, recommended, speeds);
+  }, [models, role, query, sort, recommended, speeds]);
+
+  const sections = useMemo(() => {
+    if (sort === "role") {
+      const byRole = new Map<string, CatalogModel[]>();
+      for (const model of filteredSorted) {
+        const key = primaryRoleOf(model);
+        const list = byRole.get(key) ?? [];
+        list.push(model);
+        byRole.set(key, list);
+      }
+      return [...byRole.entries()].map(([title, list]) => ({ key: title, title, provider: null as ProviderId | null, models: list }));
+    }
+    if (sort === "recommended") {
+      const order: ProviderId[] = ["local", "ollama", "ollama-cloud", "openai", "anthropic", "gemini", "deepseek", "openrouter"];
+      const byProv = new Map<ProviderId, CatalogModel[]>();
+      for (const model of filteredSorted) {
+        const list = byProv.get(model.provider) ?? [];
+        list.push(model);
+        byProv.set(model.provider, list);
+      }
+      return order
+        .filter((p) => (byProv.get(p)?.length ?? 0) > 0)
+        .map((provider) => ({
+          key: provider,
+          title: providerLabel(provider),
+          provider,
+          models: byProv.get(provider) ?? [],
+        }));
+    }
+    return filteredSorted.length > 0
+      ? [{ key: "all", title: `Models (${filteredSorted.length})`, provider: null as ProviderId | null, models: filteredSorted }]
+      : [];
+  }, [filteredSorted, sort]);
+
+  async function togglePin(model: CatalogModel) {
+    const nextPinned = !model.pinned;
+    onModels(models.map((item) => (item.id === model.id && item.provider === model.provider ? { ...item, pinned: nextPinned } : item)));
+    try {
+      await api.toggleModelPin(model.id, nextPinned);
+    } catch (error) {
+      setNote(noteFrom(error, "Could not update pin."));
+    }
+  }
 
   async function unload() {
     try {
@@ -65,78 +131,121 @@ export function ModelPicker({
     }
   }
 
+  const buttonLabel = autoRoute
+    ? `Auto · ${selected ? selected.name.replace(/\.gguf$/i, "") : "Smart Router"}`
+    : selected
+      ? `${providerLabel(selected.provider)} · ${selected.name.replace(/\.gguf$/i, "")}`
+      : selectedId || "Pick a model";
+
   return (
     <>
       <button
         ref={btnRef}
         type="button"
-        className="model-button"
+        className={autoRoute ? "model-button auto-on" : "model-button"}
         disabled={disabled}
         title={selected ? `${providerLabel(selected.provider)} · ${selected.name}` : selectedId || "Pick a model"}
         onClick={() => setOpen((value) => !value)}
       >
-        {selected ? `${providerLabel(selected.provider)} · ${selected.name}` : selectedId || "Pick a model"}
+        {autoRoute ? <BoltIcon size={13} /> : null}
+        <span>{buttonLabel}</span>
       </button>
       {open ? (
-        <div ref={popRef} className="picker" role="dialog" aria-label="Models">
-          <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search models"
-            aria-label="Search models"
+        <div ref={popRef} className="picker picker-wide" role="dialog" aria-label="Models">
+          {onToggleAuto ? (
+            <button
+              type="button"
+              className={autoRoute ? "auto-router-card on" : "auto-router-card"}
+              onClick={() => {
+                onToggleAuto(!autoRoute);
+                if (!autoRoute) setOpen(false);
+              }}
+            >
+              <span className="auto-router-title">
+                <BoltIcon size={14} />
+                <strong>Auto (Smart Local Router)</strong>
+                <span className="tag-bubble">{autoRoute ? "Active" : "Off"}</span>
+              </span>
+              <small>Auto-picks Vision for images, Coding for Code/Plan mode, and fastest pinned local model for chat.</small>
+            </button>
+          ) : null}
+          <ModelFilterBar
+            query={query}
+            onQuery={setQuery}
+            role={role}
+            onRole={setRole}
+            sort={sort}
+            onSort={setSort}
+            compact
           />
           <div className="picker-scroll">
-            {providers.map((provider) => (
-              <section key={provider}>
-                <div className="choice-row">
-                  <h3>{providerLabel(provider)}</h3>
-                  {provider !== "local" ? (
-                    <button type="button" className="chip" onClick={() => void refresh(provider)}>
+            {sections.map((section) => (
+              <section key={section.key}>
+                <div className="choice-row section-head">
+                  <h3>{section.title}</h3>
+                  {section.provider && section.provider !== "local" ? (
+                    <button type="button" className="chip" onClick={() => void refresh(section.provider!)}>
                       Refresh
                     </button>
                   ) : null}
                 </div>
-                {groups
-                  .filter((group) => group.provider === provider)
-                  .map((group) => (
-                    <div key={`${group.provider}-${group.family}`}>
-                      <h4>{group.family}</h4>
-                      {group.models.map((model) => {
-                        const incomplete = model.tags?.includes("Incomplete file") ?? false;
-                        return (
-                        <button
-                          key={`${model.provider}-${model.id}`}
-                          type="button"
-                          className="model-option"
-                          disabled={incomplete || (!model.keySaved && model.provider !== "local")}
-                          onClick={() => {
-                            if (incomplete) return;
-                            onSelect(model);
-                            setOpen(false);
-                          }}
-                        >
-                          <strong>
-                            {model.name}
-                            {recommended.has(`${model.provider}:${model.id}`) ? <span className="chip">Recommended</span> : null}
-                            {incomplete ? <span className="chip">Incomplete file</span> : null}
-                          </strong>
-                          <small>
-                            {incomplete
-                              ? "Re-download this file before chatting."
-                              : model.loaded
-                                ? "Loaded"
-                                : model.keySaved || model.provider === "local"
-                                  ? ""
-                                  : "Add a key in Settings"}
-                          </small>
-                        </button>
-                        );
-                      })}
+                {section.models.map((model) => {
+                  const incomplete = model.tags?.includes("Incomplete file") ?? false;
+                  const speed = speeds.get(modelSpeedKey(model.provider, model.id));
+                  const sizeLabel = formatShortBytes(model.sizeBytes);
+                  const ctxMax = maxContextOf(model);
+                  const isRec = recommended.has(modelSpeedKey(model.provider, model.id));
+                  const isActive = model.id === selectedId;
+                  return (
+                    <div
+                      key={`${model.provider}-${model.id}`}
+                      className={`model-option-row${isActive ? " active" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        className={model.pinned ? "pin-btn on" : "pin-btn"}
+                        aria-label={model.pinned ? `Unpin ${model.name}` : `Pin ${model.name}`}
+                        title={model.pinned ? "Unpin model" : "Pin model to top"}
+                        onClick={() => void togglePin(model)}
+                      >
+                        <StarIcon size={13} filled={Boolean(model.pinned)} />
+                      </button>
+                      <button
+                        type="button"
+                        className="model-option"
+                        disabled={incomplete || (!model.keySaved && model.provider !== "local")}
+                        onClick={() => {
+                          if (incomplete) return;
+                          onToggleAuto?.(false);
+                          onSelect(model);
+                          setOpen(false);
+                        }}
+                      >
+                        <span className="model-option-top">
+                          <strong>{model.name}</strong>
+                          {model.loaded ? <span className="pill-badge ok">Loaded</span> : null}
+                          {isRec ? <span className="pill-badge accent">Winner</span> : null}
+                          {incomplete ? <span className="pill-badge danger">Incomplete</span> : null}
+                        </span>
+                        <span className="model-option-meta">
+                          {!section.provider ? <span className="meta-tag">{providerLabel(model.provider)}</span> : null}
+                          {sizeLabel ? <span className="meta-tag">{sizeLabel}</span> : null}
+                          {ctxMax > 0 ? <span className="meta-tag">{formatTokens(ctxMax)} ctx</span> : null}
+                          {speed ? <span className="meta-tag accent">{speed.genTps.toFixed(0)} tok/s</span> : null}
+                          {(model.tags ?? []).slice(0, 2).map((tag) => (
+                            <span key={tag} className="meta-tag">{tag}</span>
+                          ))}
+                          {!model.keySaved && model.provider !== "local" ? (
+                            <span className="meta-tag muted">Add key in Settings</span>
+                          ) : null}
+                        </span>
+                      </button>
                     </div>
-                  ))}
+                  );
+                })}
               </section>
             ))}
-            {groups.length === 0 ? <p className="hint">No models match that search.</p> : null}
+            {sections.length === 0 ? <p className="hint">No models match that filter.</p> : null}
           </div>
           <div className="custom-model">
             <PillSelect
@@ -159,6 +268,7 @@ export function ModelPicker({
               onClick={() => {
                 const id = customId.trim();
                 if (!id) return;
+                onToggleAuto?.(false);
                 onSelect({
                   id,
                   name: id,

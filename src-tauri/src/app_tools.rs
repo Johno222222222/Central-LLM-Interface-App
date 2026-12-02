@@ -24,7 +24,7 @@ pub fn apply_setting_change(app: &AppHandle, chat_id: &str, arguments: &str) -> 
         proposal.label, proposal.old_value, proposal.new_value
     );
     match proposal.setting.as_str() {
-        "appearance" | "contextLength" | "gpuLayers" | "extraModelDirs" | "llamaServerUrl"
+        "appearance" | "themePalette" | "contextLength" | "gpuLayers" | "extraModelDirs" | "llamaServerUrl"
         | "modelsDir" | "outputDir" => {
             let mut settings = with_store(app, |store| store.get_settings().map_err(|error| error.to_string()))?;
             match proposal.setting.as_str() {
@@ -38,6 +38,11 @@ pub fn apply_setting_change(app: &AppHandle, chat_id: &str, arguments: &str) -> 
                         }
                         _ => central_llm_core::Appearance::Dark,
                     };
+                }
+                "themePalette" => {
+                    if let SettingValue::Text(ref text) = proposal.value {
+                        settings.theme_palette = text.clone();
+                    }
                 }
                 "contextLength" => {
                     if let SettingValue::Number(value) = proposal.value {

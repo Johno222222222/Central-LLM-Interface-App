@@ -181,6 +181,9 @@ pub struct ChatSettings {
     /// Knowledge collection attached to this chat. Empty means off.
     #[serde(default)]
     pub kb_collection_id: String,
+    /// Smart Local Router: auto-picks vision, coding, or fastest local model per message.
+    #[serde(default)]
+    pub auto_route: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -301,6 +304,7 @@ impl Default for ChatSettings {
             persona_id: String::new(),
             agent_id: String::new(),
             kb_collection_id: String::new(),
+            auto_route: false,
         }
     }
 }
@@ -375,6 +379,13 @@ pub struct AppSettings {
     /// Closing the main window hides to the system tray so scheduled tasks stay active.
     #[serde(default)]
     pub minimize_to_tray: bool,
+    /// Visual dark-mode theme palette: obsidian-amber, midnight-cyan, oled-black, ue5-slate.
+    #[serde(default = "default_theme_palette")]
+    pub theme_palette: String,
+}
+
+fn default_theme_palette() -> String {
+    "obsidian-amber".into()
 }
 
 fn default_desktop_cap() -> u32 {
@@ -421,6 +432,7 @@ impl AppSettings {
             memory_auto: false,
             agent_step_cap: crate::DEFAULT_STEP_CAP,
             minimize_to_tray: false,
+            theme_palette: default_theme_palette(),
         }
     }
 }
@@ -540,6 +552,9 @@ pub struct CatalogModel {
     /// Largest safe context window on this GPU when using `q8_0` KV-cache quantization.
     #[serde(default)]
     pub context_q8_max: u32,
+    /// True when the user starred/pinned this model in ModelPicker or ModelsScreen.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -44,6 +44,18 @@ pub struct RuntimeStatus {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GpuTelemetry {
+    pub vram_total_mib: u32,
+    pub vram_used_mib: u32,
+    pub llama_vram_mib: u32,
+    pub loaded_model: String,
+    pub kv_quant: String,
+    pub llama_running: bool,
+    pub comfy_connected: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SendStarted {
     pub user: ChatMessage,
     pub assistant: ChatMessage,
@@ -318,7 +330,76 @@ pub async fn list_models(state: State<'_, AppState>) -> Result<Vec<CatalogModel>
         }
     }
     local.extend(hosted);
+    let pinned_ids = guard(&state.store)?
+        .model_pinned_ids()
+        .unwrap_or_default();
+    for model in &mut local {
+        let composite = format!("{}:{}", model.provider.slug(), model.id);
+        model.pinned = pinned_ids.contains(&model.id) || pinned_ids.contains(&composite);
+    }
     Ok(local)
+}
+
+#[tauri::command]
+pub fn toggle_model_pin(
+    state: State<AppState>,
+    model_id: String,
+    pinned: bool,
+) -> Result<(), String> {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return Err("Missing model id.".into());
+    }
+    guard(&state.store)?
+        .set_model_pinned(trimmed, pinned)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn gpu_telemetry(state: State<'_, AppState>) -> Result<GpuTelemetry, String> {
+    let (settings, kv_overrides) = {
+        let store = guard(&state.store)?;
+        let settings = store.get_settings().map_err(|error| error.to_string())?;
+        let kv = store.model_kv_quant_overrides().unwrap_or_default();
+        (settings, kv)
+    };
+    let (loaded_model, llama_running, pid) = {
+        let process = guard(&state.llama)?;
+        (
+            runtime::loaded_model_id(&process).unwrap_or_default(),
+            process.running,
+            runtime::child_pid(&process),
+        )
+    };
+    let kv_quant = kv_overrides
+        .get(&loaded_model)
+        .cloned()
+        .unwrap_or_default();
+    let vram_total_mib = (runtime::detect_vram_bytes() / (1024 * 1024)) as u32;
+    let vram_used_mib = runtime::detect_vram_used_mib().unwrap_or(0);
+    let llama_vram_mib = pid.and_then(runtime::vram_for_pid).unwrap_or(0);
+    let comfy_url = format!(
+        "http://{}:{}/system_stats",
+        settings.comfy_host.trim(),
+        settings.comfy_port
+    );
+    let comfy_connected = state
+        .client
+        .get(&comfy_url)
+        .timeout(Duration::from_millis(800))
+        .send()
+        .await
+        .map(|resp| resp.status().is_success())
+        .unwrap_or(false);
+    Ok(GpuTelemetry {
+        vram_total_mib,
+        vram_used_mib,
+        llama_vram_mib,
+        loaded_model,
+        kv_quant,
+        llama_running,
+        comfy_connected,
+    })
 }
 
 #[tauri::command]

@@ -347,6 +347,7 @@ pub fn hosted_catalog() -> Vec<CatalogModel> {
             chat_capable: true,
             kv_quant: String::new(),
             context_q8_max: 0,
+            pinned: false,
         })
         .collect()
 }
@@ -536,6 +537,7 @@ fn catalog_from_group(label: &str, group: &[FoundGguf]) -> Option<CatalogModel> 
         chat_capable,
         kv_quant: String::new(),
         context_q8_max: 0,
+        pinned: false,
     })
 }
 
@@ -737,6 +739,7 @@ pub fn catalog_from_ids(provider: ProviderId, ids: &[String]) -> Vec<CatalogMode
             chat_capable: true,
             kv_quant: String::new(),
             context_q8_max: 0,
+            pinned: false,
             id: id.clone(),
         })
         .collect()

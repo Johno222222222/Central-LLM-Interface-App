@@ -57,6 +57,7 @@ import {
   type SmartContextUpgradeNotice,
   type StreamResetNotice,
   type ContinuedChatStarted,
+  type GpuTelemetry,
 } from "./types";
 
 export function isTauri(): boolean {
@@ -126,6 +127,8 @@ export const api = {
   restartRuntime,
   setModelsDir,
   listModels,
+  toggleModelPin,
+  gpuTelemetry,
   refreshHosted,
   unloadAll,
   listChats,
@@ -192,6 +195,7 @@ export const api = {
   clearBenchmarkResults,
   listCodeTree,
   readCodeFile,
+  proposeCodeBlockApply,
   listCodeEdits,
   resolveCodeEdit,
   listPlugins,
@@ -611,6 +615,41 @@ async function setModelsDir(path: string): Promise<AppSettings> {
 async function listModels(): Promise<CatalogModel[]> {
   if (!isTauri()) return structuredClone(preview.models);
   return invoke("list_models");
+}
+
+async function toggleModelPin(modelId: string, pinned: boolean): Promise<void> {
+  if (!isTauri()) {
+    for (const model of preview.models) {
+      if (model.id === modelId || `${model.provider}:${model.id}` === modelId) {
+        model.pinned = pinned;
+      }
+    }
+    return;
+  }
+  await invoke("toggle_model_pin", { modelId, pinned });
+}
+
+async function gpuTelemetry(): Promise<GpuTelemetry> {
+  if (!isTauri()) {
+    const loaded = preview.models.find((m) => m.loaded);
+    return {
+      vramTotalMib: 12288,
+      vramUsedMib: loaded ? 6120 : 1240,
+      llamaVramMib: loaded ? 5480 : 0,
+      loadedModel: loaded?.name ?? "",
+      kvQuant: loaded?.kvQuant ?? "",
+      llamaRunning: Boolean(loaded),
+      comfyConnected: true,
+    };
+  }
+  return invoke("gpu_telemetry");
+}
+
+async function proposeCodeBlockApply(chatId: string, path: string, content: string): Promise<string> {
+  if (!isTauri()) {
+    return `Proposed edit preview for ${path} (${content.length} chars).`;
+  }
+  return invoke("propose_code_block_apply", { chatId, path, content });
 }
 
 async function refreshHosted(provider: ProviderId): Promise<CatalogModel[]> {
@@ -1498,6 +1537,7 @@ const preview = {
     weatherEnabled: false,
     memoryAuto: false,
     agentStepCap: 25,
+    themePalette: "obsidian-amber",
   } as AppSettings,
   runtime: {
     mode: "bundled",
@@ -1518,7 +1558,46 @@ const preview = {
   ] as ProviderStatus[],
   keys: new Map<ProviderId, string>(),
   webSearch: false,
-  benchmarks: [] as BenchResult[],
+  benchmarks: [
+    {
+      id: "preview-bench-1",
+      createdAt: "2026-12-01T10:00:00.000Z",
+      batchId: "preview",
+      provider: "local",
+      modelId: "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+      modelName: "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+      task: "coding",
+      status: "done",
+      loadMs: 820,
+      ttftMs: 210,
+      promptTokens: 64,
+      completionTokens: 120,
+      promptTps: 310,
+      genTps: 74.2,
+      vramMib: 5480,
+      toolOk: true,
+      error: "",
+    },
+    {
+      id: "preview-bench-2",
+      createdAt: "2026-12-01T10:02:00.000Z",
+      batchId: "preview",
+      provider: "local",
+      modelId: "Gemma-4-12B-Vision-Q4_K_M.gguf",
+      modelName: "Gemma-4-12B-Vision-Q4_K_M.gguf",
+      task: "chat",
+      status: "done",
+      loadMs: 1340,
+      ttftMs: 320,
+      promptTokens: 64,
+      completionTokens: 110,
+      promptTps: 215,
+      genTps: 48.6,
+      vramMib: 8200,
+      toolOk: true,
+      error: "",
+    },
+  ] as BenchResult[],
   models: [
     {
       id: "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
@@ -1528,14 +1607,37 @@ const preview = {
       contextLimit: 32768,
       contextAuto: 32768,
       contextMax: 131072,
+      contextQ8Max: 65536,
+      kvQuant: "q8_0",
       installed: true,
       path: "C:\\Users\\Johno\\AppData\\Roaming\\app.central-llm-interface\\models\\Qwen2.5-7B-Instruct-Q4_K_M.gguf",
-      loaded: false,
+      loaded: true,
       keySaved: true,
       sizeBytes: 4_700_000_000,
       sourceLabel: "App folder",
       chatCapable: true,
-      tags: ["Coding", "Small and fast"],
+      pinned: true,
+      tags: ["Coding", "Agent/tools", "Small and fast"],
+    },
+    {
+      id: "Gemma-4-12B-Vision-Q4_K_M.gguf",
+      name: "Gemma-4-12B-Vision-Q4_K_M.gguf",
+      provider: "local",
+      family: "Gemma",
+      contextLimit: 16384,
+      contextAuto: 16384,
+      contextMax: 131072,
+      contextQ8Max: 32768,
+      mmprojPath: "C:\\Users\\Johno\\AppData\\Roaming\\app.central-llm-interface\\models\\vision\\mmproj-gemma-4.gguf",
+      installed: true,
+      path: "C:\\Users\\Johno\\AppData\\Roaming\\app.central-llm-interface\\models\\Gemma-4-12B-Vision-Q4_K_M.gguf",
+      loaded: false,
+      keySaved: true,
+      sizeBytes: 7_800_000_000,
+      sourceLabel: "App folder",
+      chatCapable: true,
+      pinned: false,
+      tags: ["Sees images", "Reasoning"],
     },
     {
       id: "chatterbox-q8_0.gguf",

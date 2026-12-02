@@ -349,6 +349,23 @@ pub fn read_code_file(state: State<AppState>, chat_id: String, path: String) -> 
 }
 
 #[tauri::command]
+pub fn propose_code_block_apply(
+    app: AppHandle,
+    state: State<AppState>,
+    chat_id: String,
+    path: String,
+    content: String,
+) -> Result<String, String> {
+    let root = workspace_root(&state, &chat_id)?;
+    let result = propose_edit(&app, &chat_id, &root, &path, &content);
+    if result.starts_with("Proposed edit ") {
+        Ok(result)
+    } else {
+        Err(result)
+    }
+}
+
+#[tauri::command]
 pub fn list_code_edits(app: AppHandle, chat_id: String) -> Result<Vec<CodeProposal>, String> {
     let dir = proposal_dir(&app, &chat_id)?;
     let mut edits = Vec::new();
