@@ -56,9 +56,15 @@ jobs:
             $edge = $edgeCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
             if (-not $edge) { throw "Microsoft Edge was not found." }
             $shot = Join-Path (Resolve-Path target/desktop-e2e) "approval-card.png"
-            & $edge --headless=new --disable-gpu --hide-scrollbars --window-size=1280,900 --virtual-time-budget=8000 --screenshot="$shot" "http://127.0.0.1:5173/#desktop-preview"
-            Start-Sleep -Seconds 2
-            if (-not (Test-Path $shot)) { throw "The approval card screenshot was not written." }
+            Start-Process -FilePath $edge -ArgumentList "--headless=new","--disable-gpu","--hide-scrollbars","--window-size=1280,900","--virtual-time-budget=8000","--screenshot=$shot","http://127.0.0.1:5173/#desktop-preview" -Wait | Out-Null
+            $found = $false
+            foreach ($i in 1..20) {
+              if (Test-Path $shot) { $found = $true; break }
+              $fallback = Join-Path (Get-Location) "screenshot.png"
+              if (Test-Path $fallback) { Move-Item $fallback $shot -Force; $found = $true; break }
+              Start-Sleep -Seconds 1
+            }
+            if (-not $found) { throw "The approval card screenshot was not written." }
           } finally {
             if ($dev -and -not $dev.HasExited) { Stop-Process -Id $dev.Id -Force -ErrorAction SilentlyContinue }
           }
