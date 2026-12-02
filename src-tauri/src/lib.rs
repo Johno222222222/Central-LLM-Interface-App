@@ -68,6 +68,12 @@ pub fn is_local_gpu_busy(state: &AppState) -> bool {
 }
 
 pub fn run() {
+    #[cfg(windows)]
+    let show_event_handle = match acquire_single_instance() {
+        Some(handle) => Some(handle),
+        None => return,
+    };
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -75,7 +81,7 @@ pub fn run() {
             PermissionKind::Microphone => PermissionResponse::Allow,
             _ => PermissionResponse::Default,
         })
-        .setup(|app| {
+        .setup(move |app| {
             let data = app.path().app_data_dir()?;
             std::fs::create_dir_all(data.join("models"))?;
             std::fs::create_dir_all(data.join("outputs"))?;
@@ -155,6 +161,30 @@ pub fn run() {
                 }
             });
             crate::desktop::install(app.handle());
+            #[cfg(windows)]
+            if let Some(event_raw) = show_event_handle {
+                if event_raw != 0 {
+                    let wake_handle = app.handle().clone();
+                    let _ = std::thread::Builder::new()
+                        .name("single-instance-wake".into())
+                        .spawn(move || loop {
+                            let wait = unsafe {
+                                windows_sys::Win32::System::Threading::WaitForSingleObject(
+                                    event_raw as *mut std::ffi::c_void,
+                                    windows_sys::Win32::System::Threading::INFINITE,
+                                )
+                            };
+                            if wait != 0 {
+                                break;
+                            }
+                            if let Some(window) = wake_handle.get_webview_window("main") {
+                                let _ = window.show();
+                                let _ = window.unminimize();
+                                let _ = window.set_focus();
+                            }
+                        });
+                }
+            }
             #[cfg(windows)]
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.with_webview(|webview| {
@@ -360,6 +390,38 @@ fn setup_tray(app: &tauri::App) {
         builder = builder.icon(icon);
     }
     let _ = builder.build(app);
+}
+
+/// Ensure only one instance runs at a time. When a second launch occurs (e.g. clicking the
+/// Desktop shortcut while minimized to the system tray), signal the running instance to
+/// show and focus its main window, then exit immediately.
+#[cfg(windows)]
+fn acquire_single_instance() -> Option<usize> {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent};
+
+    let mutex_name: Vec<u16> = "Local\\CentralLlmInterfaceSingleInstance"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let event_name: Vec<u16> = "Local\\CentralLlmInterfaceShowWindow"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let event = CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr());
+        let mutex = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
+        let already_exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        if already_exists {
+            if !event.is_null() {
+                let _ = SetEvent(event);
+            }
+            return None;
+        }
+        // Intentionally hold the mutex handle for the process lifetime.
+        let _ = mutex;
+        Some(event as usize)
+    }
 }
 
 /// Saved WebView2 microphone prefs skip PermissionRequested. Allow the app origin
