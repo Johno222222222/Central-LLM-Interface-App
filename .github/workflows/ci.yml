@@ -30,6 +30,35 @@ jobs:
         run: cargo test -p central-llm-interface --lib desktop::e2e::notepad_hello_uses_the_real_input_path -- --nocapture
         env:
           DESKTOP_E2E: "1"
+      - name: Desktop approval card
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path target/desktop-e2e | Out-Null
+          $dev = Start-Process -FilePath "npm.cmd" -ArgumentList "run","dev","--","--host","127.0.0.1","--port","5173" -PassThru -WindowStyle Hidden
+          try {
+            $ready = $false
+            foreach ($i in 1..40) {
+              try {
+                Invoke-WebRequest -UseBasicParsing http://127.0.0.1:5173/ | Out-Null
+                $ready = $true
+                break
+              } catch {
+                Start-Sleep -Seconds 1
+              }
+            }
+            if (-not $ready) { throw "The chat preview did not start." }
+            $edge = @(
+              "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+              "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $edge) { throw "Microsoft Edge was not found." }
+            $shot = Join-Path (Resolve-Path target/desktop-e2e) "approval-card.png"
+            & $edge --headless=new --disable-gpu --hide-scrollbars --window-size=1280,800 --virtual-time-budget=5000 --screenshot="$shot" "http://127.0.0.1:5173/#desktop-preview"
+            if (-not (Test-Path $shot)) { throw "The approval card screenshot was not written." }
+          } finally {
+            if ($dev -and -not $dev.HasExited) { Stop-Process -Id $dev.Id -Force -ErrorAction SilentlyContinue }
+            Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object { $_.CommandLine -like "*vite*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

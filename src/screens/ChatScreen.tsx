@@ -755,7 +755,9 @@ export function ChatScreen() {
             )}
           </div>
           {pendingApproval && approvalStep?.name === "desktop" ? (
-            <DesktopApproval callId={pendingApproval} label={approvalStep.arguments} preview={approvalStep.preview} />
+            <div className="desktop-approval-dock">
+              <DesktopApproval callId={pendingApproval} label={approvalStep.arguments} preview={approvalStep.preview} />
+            </div>
           ) : pendingApproval ? (
             <div className="approval-card">
               <strong>{approvalStep?.name === "update_settings" ? "Change setting" : "Allow this action?"}</strong>

@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 
 use crate::{ProviderId, RepeatDecision, RepeatGuard};
 
+pub const CANT_SEE_SCREEN: &str =
+    "This model can't see the screen. Load a vision model (e.g. Gemma 3 with its mmproj).";
+pub const STOPPED_WITHOUT_ACTING: &str = "The model stopped without doing anything";
 pub const DEFAULT_STEP_CAP: u32 = 25;
 pub const SHOT_WIDTH: u32 = 1280;
 pub const ALREADY_ACTED: &str =
@@ -322,15 +325,64 @@ pub fn consider_repeat(guard: &mut RepeatGuard, action: &DesktopAction) -> Repea
     guard.decide("desktop", &action.canonical())
 }
 
-pub fn desktop_can_see(provider: ProviderId, model_name: &str, has_mmproj: bool) -> Result<(), String> {
-    match provider {
-        ProviderId::Local => {
-            if has_mmproj {
+/// What the desktop loop should do with one parsed action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionOutcome {
+    /// Run it after approval. A `done` action never reaches this.
+    Execute,
+    /// End the task now. No further model turns, and no row when nothing ran.
+    Finish { message: String },
+}
+
+pub fn on_model_action(executed: u32, action: &DesktopAction) -> ActionOutcome {
+    match action {
+        DesktopAction::Done { .. } => ActionOutcome::Finish {
+            message: if executed == 0 {
+                STOPPED_WITHOUT_ACTING.to_string()
+            } else {
+                action.describe()
+            },
+        },
+        _ => ActionOutcome::Execute,
+    }
+}
+
+/// `props` is the body of llama-server `GET /props`, when the server answered.
+/// A running server that reports no vision is refused even if an mmproj file
+/// sits next to the GGUF, because that file is not the model that is loaded.
+pub fn local_can_drive_desktop(props: Option<&str>, has_mmproj: bool) -> Result<(), String> {
+    if let Some(body) = props {
+        if let Some(sees) = props_accept_images(body) {
+            return if sees {
                 Ok(())
             } else {
-                Err("This model can't see the screen. Desktop control needs a vision add-on. Pair a matching mmproj GGUF with this model, or pick a cloud model that accepts images.".into())
-            }
+                Err(CANT_SEE_SCREEN.into())
+            };
         }
+    }
+    if has_mmproj {
+        Ok(())
+    } else {
+        Err(CANT_SEE_SCREEN.into())
+    }
+}
+
+pub fn props_accept_images(body: &str) -> Option<bool> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let modalities = value.get("modalities")?;
+    if let Some(flag) = modalities.get("vision").and_then(|item| item.as_bool()) {
+        return Some(flag);
+    }
+    let list = modalities.as_array()?;
+    Some(list.iter().filter_map(|item| item.as_str()).any(|item| {
+        let lower = item.to_ascii_lowercase();
+        lower == "image" || lower == "vision" || lower.contains("image")
+    }))
+}
+
+pub fn desktop_can_see(provider: ProviderId, model_name: &str, has_mmproj: bool) -> Result<(), String> {
+    match provider {
+        ProviderId::Local => local_can_drive_desktop(None, has_mmproj),
         ProviderId::Ollama => {
             let normalized = model_name.replace(':', "-");
             if crate::looks_like_vision(model_name) || crate::looks_like_vision(&normalized) {
@@ -608,5 +660,40 @@ mod tests {
         assert!(desktop_can_see(ProviderId::Ollama, "llava:7b", false).is_ok());
         assert!(desktop_can_see(ProviderId::Ollama, "gemma4:12b", false).is_err());
         assert!(desktop_can_see(ProviderId::Openai, "gpt-4o", false).is_ok());
+        let blind = r#"{"modalities":{"vision":false}}"#;
+        let seeing = r#"{"modalities":{"vision":true}}"#;
+        assert!(local_can_drive_desktop(Some(blind), true).unwrap_err().contains("Gemma 3"));
+        assert!(local_can_drive_desktop(Some(seeing), false).is_ok());
+        assert!(local_can_drive_desktop(None, false).is_err());
+        assert!(props_accept_images(r#"{"modalities":["text","image"]}"#) == Some(true));
+    }
+
+    #[test]
+    fn a_done_action_ends_the_task_and_the_first_one_is_not_a_row() {
+        let done = parse_desktop_action(r#"{"action":"done","summary":"List written"}"#).unwrap();
+        match on_model_action(0, &done) {
+            ActionOutcome::Finish { message } => assert_eq!(message, STOPPED_WITHOUT_ACTING),
+            ActionOutcome::Execute => panic!("done must not run"),
+        }
+        let typed = parse_desktop_action(r#"{"action":"type","text":"eggs"}"#).unwrap();
+        assert_eq!(typed.describe(), "Type \"eggs\"");
+        assert!(matches!(on_model_action(0, &typed), ActionOutcome::Execute));
+        match on_model_action(1, &done) {
+            ActionOutcome::Finish { message } => assert_eq!(message, "List written"),
+            ActionOutcome::Execute => panic!("done must stop"),
+        }
+    }
+
+    #[test]
+    fn a_gemma3_vl_file_pairs_with_its_mmproj_and_gemma4_does_not() {
+        let model = "gemma-3-12b-it-vl-Deepseek-v3.1-Heretic-Uncensored-Thinking-Q4_K_M.gguf".to_string();
+        let projector = "gemma-3-12b-it-vl-Deepseek-v3.1-Heretic-Uncensored-Thinking.mmproj-Q8_0.gguf".to_string();
+        let gemma4 = "gemma-4-12B-agentic-fable5-composer2.5-v2-3.5x-tau2.Q4_K_M.gguf".to_string();
+        assert_eq!(
+            crate::pair_mmproj(&model, &[projector.clone()]).as_deref(),
+            Some(projector.as_str())
+        );
+        let wrong = crate::pair_mmproj(&gemma4, &[projector.clone()]);
+        assert!(wrong.is_none(), "gemma 4 paired with {wrong:?}");
     }
 }

@@ -229,6 +229,11 @@ function groupToolSteps(steps: ToolStep[]): Array<{ kind: "reads"; steps: ToolSt
   return groups;
 }
 
+function desktopStepTitle(detail: string) {
+  const text = detail.trim();
+  return text.length > 80 ? `${text.slice(0, 77)}…` : text;
+}
+
 function pathOf(step: ToolStep): string {
   try {
     const value = JSON.parse(step.arguments) as { path?: string; query?: string };
@@ -242,7 +247,7 @@ function ToolStepCard({ step, now }: { step: ToolStep; now: number }) {
   return (
     <details className="thinking" open={step.status === "running" || step.status === "approval"}>
       <summary>
-        {step.name} · {step.status}
+        {step.name === "desktop" ? desktopStepTitle(step.arguments) : step.name} · {step.status}
         {stepDuration(step, now) ? ` · ${stepDuration(step, now)}` : ""}
       </summary>
       {step.name === "desktop" && step.preview && step.status !== "approval" ? (

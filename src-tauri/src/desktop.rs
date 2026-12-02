@@ -10,7 +10,8 @@ use std::time::Duration;
 use base64::Engine;
 use central_llm_core::{
     action_hits_own_window, consider_repeat, desktop_can_see, desktop_instructions,
-    parse_desktop_action, ApprovalChoice, ApprovalReply, CaptureGeometry, DesktopAction,
+    local_can_drive_desktop, on_model_action, parse_desktop_action, ActionOutcome, ApprovalChoice,
+    ApprovalReply, CaptureGeometry, DesktopAction,
     DesktopTask, ImagePart, OutgoingMessage, RepeatDecision, RepeatGuard, StepPermit, StreamPiece,
     ToolStep, WindowRect, ALREADY_ACTED,
 };
@@ -104,7 +105,13 @@ async fn run_session_inner(
     cap: u32,
     has_mmproj: bool,
 ) -> SessionResult {
-    if let Err(message) = desktop_can_see(request.provider, &request.model, has_mmproj) {
+    let allowed = if request.provider == central_llm_core::ProviderId::Local {
+        let props = fetch_props(client, &request.origin).await;
+        local_can_drive_desktop(props.as_deref(), has_mmproj)
+    } else {
+        desktop_can_see(request.provider, &request.model, has_mmproj)
+    };
+    if let Err(message) = allowed {
         return SessionResult {
             text: message.clone(),
             steps: Vec::new(),
@@ -205,8 +212,8 @@ async fn run_session_inner(
                 }
             }
         };
-        if let DesktopAction::Done { .. } = &action {
-            final_text = action.describe();
+        if let ActionOutcome::Finish { message } = on_model_action(task.steps, &action) {
+            final_text = message;
             log_line(&log_dir, &action, "done");
             break;
         }
@@ -302,6 +309,15 @@ async fn run_session_inner(
         cancelled: stopped && flag.load(Ordering::Relaxed),
         error: None,
     }
+}
+
+async fn fetch_props(client: &reqwest::Client, origin: &str) -> Option<String> {
+    let url = format!("{}/props", origin.trim_end_matches('/'));
+    let response = client.get(url).timeout(Duration::from_secs(5)).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.text().await.ok()
 }
 
 fn screenshot_request(
@@ -563,11 +579,13 @@ fn perform_windows(action: &DesktopAction, geo: &CaptureGeometry) -> Result<Stri
             Ok(format!("Opened {target}"))
         }
         DesktopAction::Type { text } => {
-            let mut enigo = Enigo::new(&Settings::default()).map_err(|error| error.to_string())?;
-            enigo.text(text).map_err(|error| error.to_string())?;
+            release_modifiers();
+            type_text(text)?;
+            release_modifiers();
             Ok(format!("Typed {text}"))
         }
         DesktopAction::Key { keys, .. } => {
+            release_modifiers();
             let parsed: Vec<Key> = keys.iter().map(|key| key_from_name(key)).collect::<Result<_, _>>()?;
             let mut enigo = Enigo::new(&Settings::default()).map_err(|error| error.to_string())?;
             for key in &parsed {
@@ -576,6 +594,7 @@ fn perform_windows(action: &DesktopAction, geo: &CaptureGeometry) -> Result<Stri
             for key in parsed.iter().rev() {
                 enigo.key(*key, Direction::Release).map_err(|error| error.to_string())?;
             }
+            release_modifiers();
             Ok(format!("Pressed {}", keys.join("+")))
         }
         DesktopAction::Done { summary } => Ok(summary.clone()),
@@ -635,6 +654,169 @@ fn launch_target(target: &str) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("Could not open {target}: {error}"))
+}
+
+#[cfg(windows)]
+fn type_text(text: &str) -> Result<(), String> {
+    if text.chars().count() > 10 {
+        paste_text(text)
+    } else {
+        type_unicode(text)
+    }
+}
+
+#[cfg(windows)]
+fn type_unicode(text: &str) -> Result<(), String> {
+    for ch in text.chars() {
+        if ch == '\n' {
+            tap_vk(0x0D);
+        } else if ch != '\r' {
+            let mut buffer = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buffer) {
+                send_unicode(*unit);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn paste_text(text: &str) -> Result<(), String> {
+    let previous = clipboard_text();
+    set_clipboard(text)?;
+    std::thread::sleep(Duration::from_millis(40));
+    chord_ctrl_v();
+    std::thread::sleep(Duration::from_millis(200));
+    if let Some(saved) = previous {
+        let _ = set_clipboard(&saved);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn release_modifiers() {
+    for vk in [0x10u16, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5] {
+        release_vk(vk);
+    }
+}
+
+#[cfg(windows)]
+fn tap_vk(vk: u16) {
+    send_inputs(&[key_event(vk, 0, false), key_event(vk, 0, true)]);
+}
+
+#[cfg(windows)]
+fn release_vk(vk: u16) {
+    send_inputs(&[key_event(vk, 0, true)]);
+}
+
+#[cfg(windows)]
+fn chord_ctrl_v() {
+    let ctrl = 0x11u16;
+    let key_v = u16::from(b'V');
+    send_inputs(&[
+        key_event(ctrl, 0, false),
+        key_event(key_v, 0, false),
+        key_event(key_v, 0, true),
+        key_event(ctrl, 0, true),
+    ]);
+}
+
+#[cfg(windows)]
+fn send_unicode(unit: u16) {
+    send_inputs(&[
+        key_event(0, unit, false),
+        key_event(0, unit, true),
+    ]);
+}
+
+#[cfg(windows)]
+fn key_event(vk: u16, scan: u16, up: bool) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    };
+    let flags = if scan == 0 {
+        if up { KEYEVENTF_KEYUP } else { 0 }
+    } else if up {
+        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+    } else {
+        KEYEVENTF_UNICODE
+    };
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+#[cfg(windows)]
+fn send_inputs(inputs: &[windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT]) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SendInput;
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT>() as i32,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn set_clipboard(text: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock};
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err("Could not open the clipboard.".into());
+        }
+        EmptyClipboard();
+        let memory = GlobalAlloc(0x0002, bytes);
+        if memory.is_null() {
+            CloseClipboard();
+            return Err("Could not allocate clipboard text.".into());
+        }
+        let ptr = GlobalLock(memory) as *mut u16;
+        if ptr.is_null() {
+            CloseClipboard();
+            return Err("Could not lock clipboard text.".into());
+        }
+        ptr.copy_from_nonoverlapping(wide.as_ptr(), wide.len());
+        GlobalUnlock(memory);
+        if SetClipboardData(13, memory).is_null() {
+            CloseClipboard();
+            return Err("Could not put text on the clipboard.".into());
+        }
+        CloseClipboard();
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn click_window(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, SetCursorPos};
+    unsafe {
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return;
+        }
+        let x = (rect.left + rect.right) / 2;
+        let y = rect.top + ((rect.bottom - rect.top) * 2 / 3);
+        SetCursorPos(x, y);
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    }
 }
 
 #[cfg(windows)]
@@ -798,7 +980,9 @@ mod e2e {
         SHOT_WIDTH,
     };
 
-    use super::{capture_primary, clipboard_text, find_notepad, focus_window, notepad_text, perform_action};
+    use super::{
+        capture_primary, click_window, clipboard_text, find_notepad, focus_window, notepad_text, perform_action,
+    };
 
     #[test]
     fn notepad_hello_uses_the_real_input_path() {
@@ -817,34 +1001,48 @@ mod e2e {
             origin_x: 0,
             origin_y: 0,
         };
+        let list = "Shopping list:\n1. Eggs\n2. Butter, milk & bread\n3. Salmon $12.99";
         let mut task = DesktopTask::new(25);
         let open = parse_desktop_action(r#"{"action":"open","target":"notepad"}"#).unwrap();
-        let typed = parse_desktop_action(r#"{"action":"type","text":"hello"}"#).unwrap();
-        for action in [&open, &typed] {
+        let typed = DesktopAction::Type { text: list.to_string() };
+        let done = parse_desktop_action(r#"{"action":"done","summary":"List written"}"#).unwrap();
+        let mut rows = 0u32;
+        for action in [&open, &typed, &done] {
+            if let central_llm_core::ActionOutcome::Finish { .. } =
+                central_llm_core::on_model_action(rows, action)
+            {
+                assert_eq!(rows, 2, "done must stop after open and the one type action");
+                break;
+            }
             assert_eq!(task.gate(), StepPermit::NeedsApproval);
             assert!(task.apply(ApprovalChoice::Allow));
             perform_action(action, &geo).expect("action");
             task.record_executed();
+            rows += 1;
             if matches!(action, DesktopAction::Open { .. }) {
                 let hwnd = wait_notepad();
                 focus_window(hwnd);
+                click_window(hwnd);
                 std::thread::sleep(Duration::from_millis(400));
             }
         }
+        assert_eq!(rows, 2);
         let hwnd = find_notepad().expect("notepad window");
         focus_window(hwnd);
+        click_window(hwnd);
         std::thread::sleep(Duration::from_millis(200));
         let select_all = parse_desktop_action(r#"{"action":"key","keys":["ctrl","a"]}"#).unwrap();
         let copy = parse_desktop_action(r#"{"action":"key","keys":["ctrl","c"]}"#).unwrap();
         perform_action(&select_all, &geo).expect("select");
+        std::thread::sleep(Duration::from_millis(80));
         perform_action(&copy, &geo).expect("copy");
         std::thread::sleep(Duration::from_millis(200));
-        let copied = clipboard_text().unwrap_or_default();
-        let text = notepad_text(hwnd).unwrap_or_default();
+        let copied = clipboard_text().unwrap_or_default().replace("\r\n", "\n");
+        let text = notepad_text(hwnd).unwrap_or_default().replace("\r\n", "\n");
         let shot = capture_primary().expect("screenshot");
         let file = dir.join("notepad-hello.png");
         std::fs::write(&file, &shot.png).expect("write screenshot");
-        let found = text.to_lowercase().contains("hello") || copied.to_lowercase().contains("hello");
+        let found = copied.contains(list) || text.contains(list);
         assert!(
             found,
             "notepad text was {text:?}, clipboard was {copied:?}; screenshot {}",
