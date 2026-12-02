@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
 import { api, isTauri, onSettingsChanged } from "../api";
+import { MemoryCard } from "../components/MemoryCard";
 import { PillSelect } from "../components/PillSelect";
+import { PluginsCard } from "../components/PluginsCard";
+import { previewHash } from "../lib/studioPreview";
 import { applyTheme } from "../theme";
 import { PROVIDERS, type AppSettings, type Appearance, type CatalogModel, type ComfyStatus, type ProviderId, type ProviderStatus, type RuntimeStatus } from "../types";
 import { contextSteps } from "../components/MessageView";
@@ -131,6 +134,30 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
     await openPath(settings.modelsDir);
   }
 
+  const preview = previewHash();
+  if (preview === "plugins-preview") {
+    return (
+      <main className="page">
+        <div className="page-inner">
+          <p className="eyebrow">Settings</p>
+          <h1>Plugins</h1>
+          <PluginsCard settings={settings} onChange={setSettings} />
+        </div>
+      </main>
+    );
+  }
+  if (preview === "memory-preview") {
+    return (
+      <main className="page">
+        <div className="page-inner">
+          <p className="eyebrow">Settings</p>
+          <h1>Memory</h1>
+          <MemoryCard settings={settings} onChange={setSettings} />
+        </div>
+      </main>
+    );
+  }
+
   return (
     <main className="page">
       <div className="page-inner">
@@ -204,6 +231,9 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
             />
           </label>
         </section>
+
+        <PluginsCard settings={settings} onChange={setSettings} />
+        <MemoryCard settings={settings} onChange={setSettings} />
 
         <section className="card" data-setting="desktop">
           <h2>Desktop control</h2>

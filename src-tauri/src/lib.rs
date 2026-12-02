@@ -5,8 +5,10 @@ mod code_workspace;
 mod comfy_client;
 mod comfy_frontend;
 mod commands;
+mod helpers;
 mod keychain;
 mod runtime;
+mod studio;
 mod tool_runtime;
 mod voice;
 
@@ -197,6 +199,24 @@ pub fn run() {
             code_workspace::read_code_file,
             code_workspace::list_code_edits,
             code_workspace::resolve_code_edit,
+            studio::list_plugins,
+            studio::list_personas,
+            studio::save_persona,
+            studio::delete_persona,
+            studio::list_agents,
+            studio::save_agent,
+            studio::delete_agent,
+            studio::list_memories,
+            studio::save_memory,
+            studio::delete_memory,
+            studio::search_chats,
+            studio::list_collections,
+            studio::save_collection,
+            studio::delete_collection,
+            studio::index_knowledge,
+            studio::preview_lu_move,
+            studio::move_lu_models,
+            studio::delete_lu_folders,
         ])
         .build(tauri::generate_context!())
         .expect("Central LLM Interface App failed to start")

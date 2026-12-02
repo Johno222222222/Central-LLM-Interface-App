@@ -253,6 +253,7 @@ async fn run_session_inner(
             started_at: Some(central_llm_core::now_stamp()),
             finished_at: None,
             preview: preview.clone(),
+            children: Vec::new(),
         };
         let auto = task.gate() == StepPermit::Auto;
         if !auto {

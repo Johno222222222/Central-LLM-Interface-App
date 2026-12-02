@@ -27,6 +27,9 @@ export interface ChatSettings {
   think: boolean;
   effort: Effort;
   tools: ToolToggles;
+  personaId: string;
+  agentId: string;
+  kbCollectionId: string;
 }
 
 export interface CodeProposal {
@@ -57,6 +60,7 @@ export interface ToolStep {
   startedAt?: string;
   finishedAt?: string;
   preview?: string;
+  children?: ToolStep[];
 }
 
 export interface McpServerConfig {
@@ -92,6 +96,69 @@ export interface AppSettings {
   ttsVoice: string;
   micDevice: string;
   desktopStepCap: number;
+  calculatorEnabled: boolean;
+  weatherEnabled: boolean;
+  memoryAuto: boolean;
+  agentStepCap: number;
+}
+
+export interface Persona {
+  id: string;
+  name: string;
+  prompt: string;
+}
+
+export interface AgentProfile {
+  id: string;
+  name: string;
+  modelId: string;
+  provider: string;
+  prompt: string;
+  tools: string[];
+}
+
+export interface MemoryFact {
+  id: string;
+  agentId: string;
+  text: string;
+  createdAt: string;
+}
+
+export interface KbCollection {
+  id: string;
+  name: string;
+}
+
+export interface PluginRow {
+  id: string;
+  name: string;
+  kind: string;
+  enabled: boolean;
+  approval: string;
+  detail: string;
+}
+
+export interface PlannedFile {
+  from: string;
+  to: string;
+  bytes: number;
+  kind: string;
+}
+
+export interface FolderSize {
+  path: string;
+  bytes: number;
+}
+
+export interface LuPreview {
+  files: PlannedFile[];
+  folders: FolderSize[];
+}
+
+export interface ChatSearchHit {
+  chatId: string;
+  title: string;
+  snippet: string;
 }
 
 export interface Attachment {
@@ -386,6 +453,9 @@ export function defaultChatSettings(): ChatSettings {
       mcp: false,
       app: true,
     },
+    personaId: "",
+    agentId: "",
+    kbCollectionId: "",
   };
 }
 

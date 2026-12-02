@@ -440,6 +440,26 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   border-radius: 8px;
   background: var(--bg-sunken);
 }
+.step-status, .memory-chip, .search-hit { margin: 6px 0; font-size: 13px; }
+.memory-chip { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.plugin-row { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+.plugin-row small, .search-hit { color: var(--muted); }
+.plugin-row small { display: block; }
+.subagent { border-left: 3px solid var(--accent); padding-left: 8px; }
+.popover .choice { display: flex; flex-direction: column; align-items: flex-start; text-align: left; }
+.popover .choice small { display: block; color: var(--muted); }
+.chat-search { width: 100%; margin: 8px 0; }
+.modal-back {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 24px 16px;
+  background: rgba(0, 0, 0, 0.45);
+}
+.modal { width: min(720px, 100%); max-height: calc(100vh - 48px); overflow: auto; }
 .desktop-approval-dock {
   position: fixed;
   top: 64px;

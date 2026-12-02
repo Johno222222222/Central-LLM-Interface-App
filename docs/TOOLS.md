@@ -40,6 +40,10 @@ Reads return plain text and do not ask. `list_settings` reports each provider ke
 
 When a chat's Code toggle is on, `code_list`, `code_read`, `code_search`, and `code_edit` are added even if Files is off. They only touch the workspace folder chosen in that chat. `code_edit` stores a diff and does not write. The Code panel accepts or rejects hunks. Shell is also offered, and each command still needs Approve. The process is created with `CREATE_NO_WINDOW` and the app job object, with the workspace as its working directory.
 
+## v0.8 add-ons
+
+Calculator, weather, `remember`, `forget`, `search_knowledge`, and `spawn_subagent` are added beside the built-in row when Code mode is off. Code mode does not receive them. `remember` asks unless automatic memory is on. A helper cannot call `spawn_subagent`. Shell, desktop, and any tool whose name writes, deletes, or runs a command still use `needs_command_approval`.
+
 ## Reserved names
 
 These names are already in `approval_for` and are not built yet. Use them when their milestone arrives so the approval behavior stays the same.

@@ -2,7 +2,6 @@ import { useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api } from "../api";
-import { DesktopApproval } from "./DesktopApproval";
 import { formatElapsed, providerLabel, splitToolJson, stripToolJson } from "../lib/chatText";
 import type { CatalogModel, ChatMessage, ToolStep } from "../types";
 import { PillSelect } from "./PillSelect";
@@ -244,18 +243,43 @@ function pathOf(step: ToolStep): string {
 }
 
 function ToolStepCard({ step, now }: { step: ToolStep; now: number }) {
+  if (step.name === "desktop" && step.status === "approval") {
+    return <p className="step-status">{desktopStepTitle(step.arguments)} · approval</p>;
+  }
+  if (step.name === "remember" && step.status === "approval") {
+    return (
+      <p className="memory-chip">
+        {step.arguments}
+        <button type="button" className="primary" onClick={() => void api.resolveToolApproval(step.id, true)}>
+          Keep
+        </button>
+        <button type="button" className="secondary" onClick={() => void api.resolveToolApproval(step.id, false)}>
+          Skip
+        </button>
+      </p>
+    );
+  }
+  if (step.name === "subagent" || step.name === "spawn_subagent") {
+    return (
+      <details className="thinking subagent" open>
+        <summary>
+          {step.arguments || "Helper"} · {step.status}
+        </summary>
+        {step.children?.map((child) => (
+          <ToolStepCard key={child.id} step={child} now={now} />
+        ))}
+        {step.result ? <p>{step.result}</p> : null}
+      </details>
+    );
+  }
   return (
     <details className="thinking" open={step.status === "running" || step.status === "approval"}>
       <summary>
         {step.name === "desktop" ? desktopStepTitle(step.arguments) : step.name} · {step.status}
         {stepDuration(step, now) ? ` · ${stepDuration(step, now)}` : ""}
       </summary>
-      {step.name === "desktop" && step.preview && step.status !== "approval" ? (
-        <img className="desktop-shot" src={step.preview} alt="" />
-      ) : null}
-      {step.name === "desktop" && step.status === "approval" ? (
-        <DesktopApproval callId={step.id} label={step.arguments} preview={step.preview} />
-      ) : step.name === "update_settings" && step.status === "approval" ? (
+      {step.name === "desktop" && step.preview ? <img className="desktop-shot" src={step.preview} alt="" /> : null}
+      {step.name === "update_settings" && step.status === "approval" ? (
         <div className="approval-card">
           <strong>Change setting</strong>
           <p>{step.arguments}</p>
