@@ -4,10 +4,11 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use central_llm_core::{
-    brave_search_url, builtin_tools, code_tools, enabled_builtin, html_to_text, mcp_initialize,
-    mcp_initialized_notification, mcp_tool_name, mcp_tools_call, mcp_tools_list, parse_mcp_tool_list,
-    path_is_inside, public_http_url, AppSettings, ChatSettings, McpBuffer, McpServerConfig, ToolSpec,
-    BRAVE_SEARCH_ACCOUNT,
+    brave_search_url, builtin_tools, chat_addons, code_tools, enabled_builtin, eval_math, fact_text,
+    forget_matching, format_weather, html_to_text, mcp_initialize, mcp_initialized_notification,
+    mcp_tool_name, mcp_tools_call, mcp_tools_list, parse_mcp_tool_list, path_is_inside, public_http_url,
+    rank_chunks, weather_query, AddonFlags, AppSettings, ChatSettings, McpBuffer, McpServerConfig,
+    ToolSpec, BRAVE_SEARCH_ACCOUNT,
 };
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
@@ -28,6 +29,13 @@ pub fn collect_tools(chat: &ChatSettings, settings: &AppSettings) -> Vec<ToolSpe
                 tools.push(shell);
             }
         }
+    }
+    if !chat.code {
+        tools.extend(chat_addons(AddonFlags {
+            calculator: settings.calculator_enabled,
+            weather: settings.weather_enabled,
+            knowledge: !chat.kb_collection_id.trim().is_empty(),
+        }));
     }
     if chat.tools.mcp {
         for server in settings.mcp_servers.iter().filter(|server| server.enabled) {
@@ -76,6 +84,22 @@ pub async fn run_tool(
         "code_list" | "code_read" | "code_search" | "code_edit" => {
             return code_tool(app, chat_id, name, &args);
         }
+        "calculator" => eval_math(args.get("expression").and_then(|item| item.as_str()).unwrap_or(""))
+            .unwrap_or_else(|error| error),
+        "weather" => {
+            weather(
+                &app.state::<AppState>().client,
+                args.get("place").and_then(|item| item.as_str()).unwrap_or(""),
+            )
+            .await
+        }
+        "remember" => remember(app, chat_id, &args),
+        "forget" => forget(app, chat_id, &args),
+        "search_knowledge" => search_knowledge(
+            app,
+            chat_id,
+            args.get("query").and_then(|item| item.as_str()).unwrap_or(""),
+        ),
         "files" => files(
             settings,
             args.get("action")
@@ -633,6 +657,144 @@ fn mcp_exchange(server: &McpServerConfig, outbound: &[Value]) -> Result<Vec<Valu
     }
 }
 
+async fn weather(client: &reqwest::Client, place: &str) -> String {
+    let place = match weather_query(place) {
+        Ok(place) => place,
+        Err(error) => return error,
+    };
+    let geo_url = format!(
+        "https://geocoding-api.open-meteo.com/v1/search?count=1&name={}",
+        encode(&place)
+    );
+    let geo: Value = match client.get(geo_url).send().await {
+        Ok(response) => response.json().await.unwrap_or(Value::Null),
+        Err(error) => return format!("Weather lookup failed. {error}"),
+    };
+    let row = geo
+        .get("results")
+        .and_then(|item| item.as_array())
+        .and_then(|rows| rows.first());
+    let Some(row) = row else {
+        return format!("No weather match for {place}.");
+    };
+    let lat = row.get("latitude").and_then(|item| item.as_f64()).unwrap_or(0.0);
+    let lon = row.get("longitude").and_then(|item| item.as_f64()).unwrap_or(0.0);
+    let name = row.get("name").and_then(|item| item.as_str()).unwrap_or(&place);
+    let url = format!(
+        "https://api.open-meteo.com/v1/forecast?current=temperature_2m,weather_code&latitude={lat}&longitude={lon}"
+    );
+    let forecast: Value = match client.get(url).send().await {
+        Ok(response) => response.json().await.unwrap_or(Value::Null),
+        Err(error) => return format!("Weather lookup failed. {error}"),
+    };
+    let current = forecast.get("current");
+    let temp = current
+        .and_then(|item| item.get("temperature_2m"))
+        .and_then(|item| item.as_f64())
+        .unwrap_or(0.0);
+    let code = current
+        .and_then(|item| item.get("weather_code"))
+        .and_then(|item| item.as_i64())
+        .unwrap_or(-1);
+    format_weather(name, temp, code)
+}
+
+fn encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn remember(app: &AppHandle, chat_id: &str, args: &Value) -> String {
+    let fact = match fact_text(&args.to_string()) {
+        Ok(fact) => fact,
+        Err(error) => return error,
+    };
+    save_fact(app, &agent_of(app, chat_id), &fact)
+}
+
+fn forget(app: &AppHandle, chat_id: &str, args: &Value) -> String {
+    let fact = match fact_text(&args.to_string()) {
+        Ok(fact) => fact,
+        Err(error) => return error,
+    };
+    let agent_id = agent_of(app, chat_id);
+    let state = app.state::<AppState>();
+    let Ok(store) = state.store.lock() else {
+        return "The database is busy.".into();
+    };
+    let facts = store.list_memories(&agent_id).unwrap_or_default();
+    let mut kept = facts.clone();
+    let removed = forget_matching(&mut kept, &fact);
+    for fact in &facts {
+        if !kept.iter().any(|item| item.id == fact.id) {
+            let _ = store.delete_memory(&fact.id);
+        }
+    }
+    if removed == 0 {
+        format!("No saved fact matched \"{fact}\".")
+    } else {
+        format!("Forgot {removed}.")
+    }
+}
+
+fn agent_of(app: &AppHandle, chat_id: &str) -> String {
+    let state = app.state::<AppState>();
+    let Ok(store) = state.store.lock() else {
+        return String::new();
+    };
+    store
+        .get_chat(chat_id)
+        .ok()
+        .map(|chat| chat.settings.agent_id)
+        .unwrap_or_default()
+}
+
+fn save_fact(app: &AppHandle, agent_id: &str, text: &str) -> String {
+    let state = app.state::<AppState>();
+    let Ok(store) = state.store.lock() else {
+        return "The database is busy.".into();
+    };
+    let fact = central_llm_core::MemoryFact {
+        id: central_llm_core::new_id(),
+        agent_id: agent_id.to_string(),
+        text: text.to_string(),
+        created_at: central_llm_core::now_stamp(),
+    };
+    match store.save_memory(&fact) {
+        Ok(()) => format!("Remembered: {text}"),
+        Err(error) => error.to_string(),
+    }
+}
+
+fn search_knowledge(app: &AppHandle, chat_id: &str, query: &str) -> String {
+    let state = app.state::<AppState>();
+    let Ok(store) = state.store.lock() else {
+        return "The database is busy.".into();
+    };
+    let Ok(chat) = store.get_chat(chat_id) else {
+        return "No knowledge collection is attached.".into();
+    };
+    if chat.settings.kb_collection_id.is_empty() {
+        return "No knowledge collection is attached.".into();
+    }
+    let Ok(chunks) = store.list_chunks(&chat.settings.kb_collection_id) else {
+        return "That collection could not be read.".into();
+    };
+    let hits = rank_chunks(query, None, &chunks, 4);
+    if hits.is_empty() {
+        "Nothing in the collection matched.".into()
+    } else {
+        central_llm_core::knowledge_block(&hits)
+    }
+}
+
 fn truncate(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars {
@@ -640,5 +802,31 @@ fn truncate(text: &str, max_chars: usize) -> String {
     } else {
         let clipped: String = text.chars().take(max_chars).collect();
         format!("{clipped}\n…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_mode_does_not_gain_helper_tools() {
+        let settings = AppSettings::fresh("models", "out");
+        let mut chat = ChatSettings::default();
+        chat.code = true;
+        let names: Vec<_> = collect_tools(&chat, &settings)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(!names.iter().any(|name| name == "spawn_subagent" || name == "calculator"));
+        chat.code = false;
+        chat.tools.app = false;
+        let names: Vec<_> = collect_tools(&chat, &settings)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(names.iter().any(|name| name == "spawn_subagent"));
+        assert!(names.iter().any(|name| name == "calculator"));
+        assert!(names.iter().any(|name| name == "remember"));
     }
 }

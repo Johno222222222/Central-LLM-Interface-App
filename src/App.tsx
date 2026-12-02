@@ -11,6 +11,8 @@ import { NAV, type ScreenId } from "./types";
 
 function screenFromHash(): ScreenId {
   const name = window.location.hash.replace("#", "");
+  if (name === "plugins-preview" || name === "memory-preview") return "settings";
+  if (name === "move-preview") return "models";
   if (name === "chat" || name === "create" || name === "benchmark" || name === "models" || name === "settings") {
     return name;
   }

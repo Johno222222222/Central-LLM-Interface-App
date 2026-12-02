@@ -1,0 +1,301 @@
+//! Personas, agents, memory, knowledge collections, and the Locally Uncensored move.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use central_llm_core::{
+    apply_move, chunk_document, delete_folders, extract_text, file_name, inventory, leftovers,
+    plan_move, plugin_rows, without_sources, AgentProfile, ChatSearchHit, FolderSize, KbChunk,
+    KbCollection, MemoryFact, Persona, PlannedFile, PluginRow,
+};
+use serde::Serialize;
+use tauri::{AppHandle, Manager};
+
+use crate::helpers::embed_texts;
+use crate::AppState;
+
+fn with_store<T>(
+    app: &AppHandle,
+    body: impl FnOnce(&central_llm_core::Store) -> Result<T, String>,
+) -> Result<T, String> {
+    let state = app.state::<AppState>();
+    let guard = state.store.lock().map_err(|_| "The database is busy.".to_string())?;
+    body(&guard)
+}
+
+#[tauri::command]
+pub fn list_plugins(app: AppHandle) -> Result<Vec<PluginRow>, String> {
+    let settings = with_store(&app, |store| store.get_settings().map_err(|error| error.to_string()))?;
+    Ok(plugin_rows(
+        settings.calculator_enabled,
+        settings.weather_enabled,
+        &settings.mcp_servers,
+    ))
+}
+
+#[tauri::command]
+pub fn list_personas(app: AppHandle) -> Result<Vec<Persona>, String> {
+    with_store(&app, |store| store.list_personas().map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+pub fn save_persona(app: AppHandle, persona: Persona) -> Result<Persona, String> {
+    let mut persona = persona;
+    if persona.id.trim().is_empty() {
+        persona.id = central_llm_core::new_id();
+    }
+    persona.name = persona.name.trim().to_string();
+    if persona.name.is_empty() {
+        return Err("Give the persona a name.".into());
+    }
+    with_store(&app, |store| store.save_persona(&persona).map_err(|error| error.to_string()))?;
+    Ok(persona)
+}
+
+#[tauri::command]
+pub fn delete_persona(app: AppHandle, id: String) -> Result<(), String> {
+    with_store(&app, |store| store.delete_persona(&id).map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+pub fn list_agents(app: AppHandle) -> Result<Vec<AgentProfile>, String> {
+    with_store(&app, |store| store.list_agents().map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+pub fn save_agent(app: AppHandle, agent: AgentProfile) -> Result<AgentProfile, String> {
+    let mut agent = agent;
+    if agent.id.trim().is_empty() {
+        agent.id = central_llm_core::new_id();
+    }
+    agent.name = agent.name.trim().to_string();
+    if agent.name.is_empty() {
+        return Err("Give the agent a name.".into());
+    }
+    with_store(&app, |store| store.save_agent(&agent).map_err(|error| error.to_string()))?;
+    Ok(agent)
+}
+
+#[tauri::command]
+pub fn delete_agent(app: AppHandle, id: String) -> Result<(), String> {
+    with_store(&app, |store| store.delete_agent(&id).map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+pub fn list_memories(app: AppHandle, agent_id: String) -> Result<Vec<MemoryFact>, String> {
+    with_store(&app, |store| store.list_memories(&agent_id).map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+pub fn save_memory(app: AppHandle, fact: MemoryFact) -> Result<MemoryFact, String> {
+    let mut fact = fact;
+    if fact.id.trim().is_empty() {
+        fact.id = central_llm_core::new_id();
+    }
+    fact.text = fact.text.trim().to_string();
+    if fact.text.is_empty() {
+        return Err("Write the fact first.".into());
+    }
+    if fact.created_at.is_empty() {
+        fact.created_at = central_llm_core::now_stamp();
+    }
+    with_store(&app, |store| store.save_memory(&fact).map_err(|error| error.to_string()))?;
+    Ok(fact)
+}
+
+#[tauri::command]
+pub fn delete_memory(app: AppHandle, id: String) -> Result<(), String> {
+    with_store(&app, |store| store.delete_memory(&id).map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+pub fn search_chats(app: AppHandle, query: String) -> Result<Vec<ChatSearchHit>, String> {
+    with_store(&app, |store| store.search_messages(&query).map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+pub fn list_collections(app: AppHandle) -> Result<Vec<KbCollection>, String> {
+    with_store(&app, |store| store.list_collections().map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+pub fn save_collection(app: AppHandle, collection: KbCollection) -> Result<KbCollection, String> {
+    let mut collection = collection;
+    if collection.id.trim().is_empty() {
+        collection.id = central_llm_core::new_id();
+    }
+    collection.name = collection.name.trim().to_string();
+    if collection.name.is_empty() {
+        return Err("Give the collection a name.".into());
+    }
+    with_store(&app, |store| {
+        store.save_collection(&collection).map_err(|error| error.to_string())
+    })?;
+    Ok(collection)
+}
+
+#[tauri::command]
+pub fn delete_collection(app: AppHandle, id: String) -> Result<(), String> {
+    with_store(&app, |store| store.delete_collection(&id).map_err(|error| error.to_string()))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LuPreview {
+    pub files: Vec<PlannedFile>,
+    pub folders: Vec<FolderSize>,
+}
+
+#[tauri::command]
+pub fn preview_lu_move(app: AppHandle) -> Result<LuPreview, String> {
+    let settings = with_store(&app, |store| store.get_settings().map_err(|error| error.to_string()))?;
+    Ok(preview_for(&settings.models_dir))
+}
+
+#[tauri::command]
+pub fn move_lu_models(app: AppHandle) -> Result<LuPreview, String> {
+    let mut settings = with_store(&app, |store| store.get_settings().map_err(|error| error.to_string()))?;
+    let roots = lu_roots();
+    let mut files = Vec::new();
+    for root in &roots {
+        files.extend(inventory(root));
+    }
+    let plan = plan_move(&files, Path::new(&settings.models_dir));
+    apply_move(&plan)?;
+    let moved: Vec<String> = plan.iter().map(|item| item.from.clone()).collect();
+    settings.extra_model_dirs = without_sources(&settings.extra_model_dirs, &moved);
+    with_store(&app, |store| store.save_settings(&settings).map_err(|error| error.to_string()))?;
+    Ok(preview_for(&settings.models_dir))
+}
+
+#[tauri::command]
+pub fn delete_lu_folders(app: AppHandle, paths: Vec<String>) -> Result<LuPreview, String> {
+    let settings = with_store(&app, |store| store.get_settings().map_err(|error| error.to_string()))?;
+    let allowed = lu_roots();
+    let mut chosen = Vec::new();
+    for path in paths {
+        let candidate = PathBuf::from(&path);
+        if allowed.iter().any(|root| root == &candidate) {
+            chosen.push(candidate);
+        }
+    }
+    delete_folders(&chosen)?;
+    let mut settings = settings;
+    settings.extra_model_dirs = without_sources(
+        &settings.extra_model_dirs,
+        &chosen.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+    );
+    with_store(&app, |store| store.save_settings(&settings).map_err(|error| error.to_string()))?;
+    Ok(preview_for(&settings.models_dir))
+}
+
+fn preview_for(models_dir: &str) -> LuPreview {
+    let roots = lu_roots();
+    let mut files = Vec::new();
+    for root in &roots {
+        files.extend(inventory(root));
+    }
+    LuPreview {
+        files: plan_move(&files, Path::new(models_dir)),
+        folders: leftovers(&roots),
+    }
+}
+
+fn lu_roots() -> Vec<PathBuf> {
+    let Some(roaming) = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join("AppData").join("Roaming")))
+    else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    let own = roaming.join("Locally Uncensored").join("models");
+    if own.exists() {
+        roots.push(own);
+    }
+    if let Some(found) = central_llm_core::detect_lu_model_folder(&roaming) {
+        let path = PathBuf::from(found);
+        if !roots.iter().any(|item| item == &path) {
+            roots.push(path);
+        }
+    }
+    roots
+}
+
+#[tauri::command]
+pub async fn index_knowledge(app: AppHandle, collection_id: String, paths: Vec<String>) -> Result<usize, String> {
+    let settings = with_store(&app, |store| store.get_settings().map_err(|error| error.to_string()))?;
+    let mut chunks = if paths.is_empty() {
+        let existing = with_store(&app, |store| store.list_chunks(&collection_id).map_err(|error| error.to_string()))?;
+        let unique: Vec<String> = existing
+            .iter()
+            .map(|chunk| chunk.path.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        read_chunks(&collection_id, &unique)?
+    } else {
+        let mut files = Vec::new();
+        for path in &paths {
+            collect_files(Path::new(path), &mut files);
+        }
+        let mut chunks = with_store(&app, |store| Ok(store.list_chunks(&collection_id).unwrap_or_default()))?;
+        chunks.extend(read_chunks(&collection_id, &files.iter().map(|path| path.display().to_string()).collect::<Vec<_>>())?);
+        chunks
+    };
+    let texts: Vec<String> = chunks.iter().map(|chunk| chunk.text.clone()).collect();
+    if let Some(vectors) = embed_texts(&app.state::<AppState>().client, &settings, &texts).await {
+        if vectors.len() == chunks.len() {
+            for (chunk, vector) in chunks.iter_mut().zip(vectors) {
+                chunk.embedding = vector;
+            }
+        }
+    }
+    let count = chunks.len();
+    with_store(&app, |store| {
+        store
+            .replace_chunks(&collection_id, &chunks)
+            .map_err(|error| error.to_string())
+    })?;
+    Ok(count)
+}
+
+fn read_chunks(collection_id: &str, paths: &[String]) -> Result<Vec<KbChunk>, String> {
+    let mut chunks = Vec::new();
+    for path in paths {
+        let bytes = fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+        if bytes.len() > 2_000_000 {
+            continue;
+        }
+        let name = file_name(path);
+        let text = match extract_text(&name, &bytes) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+        for (section, body) in chunk_document(path, &text) {
+            chunks.push(KbChunk {
+                id: central_llm_core::new_id(),
+                collection_id: collection_id.to_string(),
+                path: path.clone(),
+                section,
+                text: body,
+                embedding: Vec::new(),
+            });
+        }
+    }
+    Ok(chunks)
+}
+
+fn collect_files(path: &Path, files: &mut Vec<PathBuf>) {
+    if path.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                collect_files(&entry.path(), files);
+            }
+        }
+        return;
+    }
+    if path.is_file() {
+        files.push(path.to_path_buf());
+    }
+}

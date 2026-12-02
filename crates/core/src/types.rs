@@ -167,6 +167,15 @@ pub struct ChatSettings {
     /// Per-chat tool toggles. Risky tools stay off until the user turns them on.
     #[serde(default)]
     pub tools: ToolToggles,
+    /// Saved persona applied to this chat. Empty means none.
+    #[serde(default)]
+    pub persona_id: String,
+    /// Saved agent applied to this chat. Empty means none.
+    #[serde(default)]
+    pub agent_id: String,
+    /// Knowledge collection attached to this chat. Empty means off.
+    #[serde(default)]
+    pub kb_collection_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -220,6 +229,9 @@ pub struct ToolStep {
     /// Small image for a desktop approval card. A data URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    /// Steps a helper took. Empty for a normal tool call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<ToolStep>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -259,6 +271,9 @@ impl Default for ChatSettings {
             think: false,
             effort: Effort::Default,
             tools: ToolToggles::default(),
+            persona_id: String::new(),
+            agent_id: String::new(),
+            kb_collection_id: String::new(),
         }
     }
 }
@@ -318,6 +333,18 @@ pub struct AppSettings {
     /// How many desktop actions one message may run. Allow-all still stops here.
     #[serde(default = "default_desktop_cap")]
     pub desktop_step_cap: u32,
+    /// Calculator plugin. On until the user turns it off.
+    #[serde(default = "default_true")]
+    pub calculator_enabled: bool,
+    /// Weather plugin. Off until the user turns it on.
+    #[serde(default)]
+    pub weather_enabled: bool,
+    /// Save remembered facts without an extra confirmation.
+    #[serde(default)]
+    pub memory_auto: bool,
+    /// Tool steps one reply may use, including every helper. Code mode keeps its own limit.
+    #[serde(default = "default_desktop_cap")]
+    pub agent_step_cap: u32,
 }
 
 fn default_desktop_cap() -> u32 {
@@ -359,6 +386,10 @@ impl AppSettings {
             tts_voice: default_tts_voice(),
             mic_device: String::new(),
             desktop_step_cap: crate::DEFAULT_STEP_CAP,
+            calculator_enabled: true,
+            weather_enabled: false,
+            memory_auto: false,
+            agent_step_cap: crate::DEFAULT_STEP_CAP,
         }
     }
 }

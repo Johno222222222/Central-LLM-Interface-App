@@ -55,16 +55,48 @@ jobs:
             if ($env:ProgramFiles) { $edgeCandidates += (Join-Path $env:ProgramFiles "Microsoft\Edge\Application\msedge.exe") }
             $edge = $edgeCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
             if (-not $edge) { throw "Microsoft Edge was not found." }
-            $shot = Join-Path (Resolve-Path target/desktop-e2e) "approval-card.png"
-            Start-Process -FilePath $edge -ArgumentList "--headless=new","--disable-gpu","--hide-scrollbars","--window-size=1280,900","--virtual-time-budget=8000","--screenshot=$shot","http://127.0.0.1:5173/#desktop-preview" -Wait | Out-Null
-            $found = $false
-            foreach ($i in 1..20) {
-              if (Test-Path $shot) { $found = $true; break }
-              $fallback = Join-Path (Get-Location) "screenshot.png"
-              if (Test-Path $fallback) { Move-Item $fallback $shot -Force; $found = $true; break }
-              Start-Sleep -Seconds 1
+            $shots = @(
+              @{ Name = "approval-card.png"; Url = "http://127.0.0.1:5173/#desktop-preview" },
+              @{ Name = "plugins.png"; Url = "http://127.0.0.1:5173/#plugins-preview" },
+              @{ Name = "persona-picker.png"; Url = "http://127.0.0.1:5173/#persona-preview" },
+              @{ Name = "agent-picker.png"; Url = "http://127.0.0.1:5173/#agent-preview" },
+              @{ Name = "subagents.png"; Url = "http://127.0.0.1:5173/#subagents-preview" },
+              @{ Name = "memory.png"; Url = "http://127.0.0.1:5173/#memory-preview" },
+              @{ Name = "knowledge.png"; Url = "http://127.0.0.1:5173/#kb-preview" },
+              @{ Name = "move-models.png"; Url = "http://127.0.0.1:5173/#move-preview" }
+            )
+            foreach ($item in $shots) {
+              $shot = Join-Path (Resolve-Path target/desktop-e2e) $item.Name
+              Start-Process -FilePath $edge -ArgumentList "--headless=new","--disable-gpu","--hide-scrollbars","--window-size=1280,900","--virtual-time-budget=8000","--screenshot=$shot",$item.Url -Wait | Out-Null
+              $found = $false
+              foreach ($i in 1..20) {
+                if (Test-Path $shot) { $found = $true; break }
+                $fallback = Join-Path (Get-Location) "screenshot.png"
+                if (Test-Path $fallback) { Move-Item $fallback $shot -Force; $found = $true; break }
+                Start-Sleep -Seconds 1
+              }
+              if (-not $found) { throw "The $($item.Name) screenshot was not written." }
             }
-            if (-not $found) { throw "The approval card screenshot was not written." }
+            $pages = @(
+              @{ Name = "chat-bar"; Url = "http://127.0.0.1:5173/#chat-bar" },
+              @{ Name = "memory"; Url = "http://127.0.0.1:5173/#memory-preview" },
+              @{ Name = "plugins"; Url = "http://127.0.0.1:5173/#plugins-preview" },
+              @{ Name = "models"; Url = "http://127.0.0.1:5173/#models" }
+            )
+            foreach ($width in 1280, 1920) {
+              foreach ($item in $pages) {
+                $shot = Join-Path (Resolve-Path target/desktop-e2e) "$($item.Name)-$width.png"
+                Start-Process -FilePath $edge -ArgumentList "--headless=new","--disable-gpu","--hide-scrollbars","--window-size=$width,900","--virtual-time-budget=8000","--screenshot=$shot",$item.Url -Wait | Out-Null
+                $found = $false
+                foreach ($i in 1..20) {
+                  if (Test-Path $shot) { $found = $true; break }
+                  $fallback = Join-Path (Get-Location) "screenshot.png"
+                  if (Test-Path $fallback) { Move-Item $fallback $shot -Force; $found = $true; break }
+                  Start-Sleep -Seconds 1
+                }
+                if (-not $found) { throw "The $($item.Name) $width screenshot was not written." }
+              }
+            }
           } finally {
             if ($dev -and -not $dev.HasExited) { Stop-Process -Id $dev.Id -Force -ErrorAction SilentlyContinue }
           }

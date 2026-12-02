@@ -67,6 +67,7 @@ export function ModelPicker({
         type="button"
         className="model-button"
         disabled={disabled}
+        title={selected ? `${providerLabel(selected.provider)} · ${selected.name}` : selectedId || "Pick a model"}
         onClick={() => setOpen((value) => !value)}
       >
         {selected ? `${providerLabel(selected.provider)} · ${selected.name}` : selectedId || "Pick a model"}

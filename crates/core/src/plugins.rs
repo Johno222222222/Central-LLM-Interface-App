@@ -1,0 +1,372 @@
+//! Chat add-ons beyond the built-in tool row: calculator, weather, and MCP servers.
+
+use serde::Serialize;
+
+use crate::tools::{Approval, ToolSpec};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddonFlags {
+    pub calculator: bool,
+    pub weather: bool,
+    pub knowledge: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRow {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub enabled: bool,
+    pub approval: String,
+    pub detail: String,
+}
+
+pub fn plugin_rows(calculator: bool, weather: bool, mcp: &[crate::McpServerConfig]) -> Vec<PluginRow> {
+    let mut rows = vec![
+        PluginRow {
+            id: "calculator".into(),
+            name: "Calculator".into(),
+            kind: "calculator".into(),
+            enabled: calculator,
+            approval: "No approval".into(),
+            detail: "Math with + - * / and parentheses. Nothing is sent off this computer.".into(),
+        },
+        PluginRow {
+            id: "weather".into(),
+            name: "Weather".into(),
+            kind: "weather".into(),
+            enabled: weather,
+            approval: "No approval".into(),
+            detail: "Looks up the current weather for a place name.".into(),
+        },
+        PluginRow {
+            id: "shell".into(),
+            name: "Shell".into(),
+            kind: "shell".into(),
+            enabled: true,
+            approval: "Each call".into(),
+            detail: "Runs a command only after you allow that exact command.".into(),
+        },
+        PluginRow {
+            id: "files".into(),
+            name: "Files".into(),
+            kind: "files".into(),
+            enabled: true,
+            approval: "Reads need no approval. A write still asks.".into(),
+            detail: "Reads folders you approved. A plugin that writes a file asks first.".into(),
+        },
+        PluginRow {
+            id: "desktop".into(),
+            name: "Desktop".into(),
+            kind: "desktop".into(),
+            enabled: true,
+            approval: "Each call".into(),
+            detail: "Click, type, and keys use the desktop approval card.".into(),
+        },
+    ];
+    for server in mcp {
+        rows.push(PluginRow {
+            id: server.id.clone(),
+            name: server.name.clone(),
+            kind: "mcp".into(),
+            enabled: server.enabled,
+            approval: "Each call when a tool writes, deletes, or runs a command".into(),
+            detail: format!("{} {}", server.command, server.args.join(" ")).trim().to_string(),
+        });
+    }
+    rows
+}
+
+pub fn chat_addons(flags: AddonFlags) -> Vec<ToolSpec> {
+    let mut tools = Vec::new();
+    if flags.calculator {
+        tools.push(calculator_spec());
+    }
+    if flags.weather {
+        tools.push(weather_spec());
+    }
+    tools.push(crate::agents::spawn_spec());
+    tools.push(crate::memory::remember_spec());
+    tools.push(crate::memory::forget_spec());
+    if flags.knowledge {
+        tools.push(crate::knowledge::search_spec());
+    }
+    tools
+}
+
+pub fn calculator_spec() -> ToolSpec {
+    ToolSpec {
+        name: "calculator".into(),
+        title: "Calculator".into(),
+        description: "Evaluate one math expression. Use numbers, + - * /, and parentheses.".into(),
+        parameters: object(
+            serde_json::json!({
+                "expression": {"type": "string", "description": "Example: (3 + 4) * 2"}
+            }),
+            &["expression"],
+        ),
+        risky: false,
+    }
+}
+
+pub fn weather_spec() -> ToolSpec {
+    ToolSpec {
+        name: "weather".into(),
+        title: "Weather".into(),
+        description: "Current weather for a city or place name.".into(),
+        parameters: object(
+            serde_json::json!({
+                "place": {"type": "string", "description": "City or place, such as Austin"}
+            }),
+            &["place"],
+        ),
+        risky: false,
+    }
+}
+
+fn object(properties: serde_json::Value, required: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false
+    })
+}
+
+/// Shell, desktop, settings changes, and any tool that writes or runs a command
+/// wait for the existing approval card. Reads do not.
+pub fn needs_each_call(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    matches!(
+        n.as_str(),
+        "shell" | "update_settings" | "desktop_click" | "desktop_type" | "desktop_key"
+    ) || n.contains("write")
+        || n.contains("delete")
+        || n.contains("shell")
+        || n.contains("exec")
+        || n.contains("desktop")
+}
+
+pub fn approval_label(name: &str) -> &'static str {
+    if needs_each_call(name) {
+        "Each call"
+    } else {
+        "No approval"
+    }
+}
+
+pub fn eval_math(input: &str) -> Result<String, String> {
+    let mut parser = Parser {
+        bytes: input.as_bytes(),
+        index: 0,
+    };
+    let value = parser.expr()?;
+    parser.skip();
+    if parser.index != parser.bytes.len() {
+        return Err("Could not read that expression.".into());
+    }
+    if !value.is_finite() {
+        return Err("That expression did not produce a number.".into());
+    }
+    Ok(format_number(value))
+}
+
+fn format_number(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        format!("{}", value as i64)
+    } else {
+        let text = format!("{value:.6}");
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    index: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn skip(&mut self) {
+        while self.index < self.bytes.len() && self.bytes[self.index].is_ascii_whitespace() {
+            self.index += 1;
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        self.skip();
+        if self.index < self.bytes.len() && self.bytes[self.index] == byte {
+            self.index += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expr(&mut self) -> Result<f64, String> {
+        let mut value = self.term()?;
+        loop {
+            if self.eat(b'+') {
+                value += self.term()?;
+            } else if self.eat(b'-') {
+                value -= self.term()?;
+            } else {
+                break;
+            }
+        }
+        Ok(value)
+    }
+
+    fn term(&mut self) -> Result<f64, String> {
+        let mut value = self.unary()?;
+        loop {
+            if self.eat(b'*') {
+                value *= self.unary()?;
+            } else if self.eat(b'/') {
+                let divisor = self.unary()?;
+                if divisor == 0.0 {
+                    return Err("Division by zero.".into());
+                }
+                value /= divisor;
+            } else {
+                break;
+            }
+        }
+        Ok(value)
+    }
+
+    fn unary(&mut self) -> Result<f64, String> {
+        if self.eat(b'-') {
+            return Ok(-self.unary()?);
+        }
+        if self.eat(b'+') {
+            return self.unary();
+        }
+        self.primary()
+    }
+
+    fn primary(&mut self) -> Result<f64, String> {
+        if self.eat(b'(') {
+            let value = self.expr()?;
+            if !self.eat(b')') {
+                return Err("Missing a closing parenthesis.".into());
+            }
+            return Ok(value);
+        }
+        self.number()
+    }
+
+    fn number(&mut self) -> Result<f64, String> {
+        self.skip();
+        let start = self.index;
+        while self.index < self.bytes.len()
+            && (self.bytes[self.index].is_ascii_digit() || self.bytes[self.index] == b'.')
+        {
+            self.index += 1;
+        }
+        if start == self.index {
+            return Err("Could not read that expression.".into());
+        }
+        let text = std::str::from_utf8(&self.bytes[start..self.index]).unwrap_or("");
+        text.parse::<f64>()
+            .map_err(|_| "Could not read that expression.".into())
+    }
+}
+
+pub fn weather_query(place: &str) -> Result<String, String> {
+    let place = place.trim();
+    if place.is_empty() {
+        return Err("Say which place to look up.".into());
+    }
+    Ok(place.to_string())
+}
+
+pub fn format_weather(place: &str, celsius: f64, code: i64) -> String {
+    format!(
+        "{place}: {temp}°C, {sky}.",
+        temp = format_number(celsius),
+        sky = weather_sky(code)
+    )
+}
+
+fn weather_sky(code: i64) -> &'static str {
+    match code {
+        0 => "clear",
+        1 | 2 => "partly cloudy",
+        3 => "overcast",
+        45 | 48 => "fog",
+        51 | 53 | 55 | 61 | 63 | 65 | 80 | 81 | 82 => "rain",
+        71 | 73 | 75 | 77 | 85 | 86 => "snow",
+        95 | 96 | 99 => "thunderstorms",
+        _ => "unknown conditions",
+    }
+}
+
+/// Keep an agent's chosen tools, and always leave spawn plus memory available.
+pub fn restrict_tools(tools: Vec<ToolSpec>, allow: &[String]) -> Vec<ToolSpec> {
+    if allow.is_empty() {
+        return tools;
+    }
+    tools
+        .into_iter()
+        .filter(|tool| {
+            matches!(tool.name.as_str(), "spawn_subagent" | "remember" | "forget")
+                || allow.iter().any(|name| name == &tool.name)
+        })
+        .collect()
+}
+
+pub fn approval_of(name: &str) -> Approval {
+    if needs_each_call(name) {
+        Approval::EachCall
+    } else {
+        Approval::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calculator_reads_parentheses_and_refuses_a_blank() {
+        assert_eq!(eval_math("(3 + 4) * 2").unwrap(), "14");
+        assert_eq!(eval_math("10 / 4").unwrap(), "2.5");
+        assert!(eval_math("2 +").is_err());
+        assert!(eval_math("1 / 0").is_err());
+    }
+
+    #[test]
+    fn acting_plugins_ask_and_reads_do_not() {
+        assert!(needs_each_call("shell"));
+        assert!(needs_each_call("desktop_type"));
+        assert!(needs_each_call("mcp_files_write_file"));
+        assert!(needs_each_call("mcp_shell_run"));
+        assert!(!needs_each_call("files"));
+        assert!(!needs_each_call("calculator"));
+        assert!(!needs_each_call("weather"));
+        assert!(!needs_each_call("mcp_search"));
+        assert_eq!(approval_of("calculator"), Approval::None);
+        assert_eq!(approval_of("desktop_click"), Approval::EachCall);
+    }
+
+    #[test]
+    fn plugin_rows_list_mcp_with_its_approval_rule() {
+        let rows = plugin_rows(
+            true,
+            false,
+            &[crate::McpServerConfig {
+                id: "srv".into(),
+                name: "filesystem".into(),
+                command: "npx".into(),
+                args: vec!["server".into()],
+                enabled: true,
+            }],
+        );
+        assert!(rows.iter().any(|row| row.id == "calculator" && row.enabled));
+        assert!(rows.iter().any(|row| row.id == "weather" && !row.enabled));
+        let mcp = rows.iter().find(|row| row.id == "srv").unwrap();
+        assert!(mcp.approval.contains("writes"));
+        assert!(mcp.detail.contains("npx"));
+    }
+}

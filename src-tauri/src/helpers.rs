@@ -1,0 +1,379 @@
+//! One helper at a time. A second local GGUF is not loaded while one is already running.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use central_llm_core::{
+    default_origin, helper_tools, knowledge_block, memory_block, now_stamp, parse_spawn, rank_chunks,
+    route_helper, AgentProfile, AppSettings, CompletionRequest, HelperRoute, OutgoingMessage, ProviderId,
+    ToolCall, ToolStep,
+};
+use serde_json::Value;
+use tauri::{AppHandle, Manager};
+
+use crate::commands::{stream_until_loaded, wait_approval};
+use central_llm_core::SecretStore;
+use crate::keychain::KeychainStore;
+use crate::tool_runtime::run_tool;
+use crate::AppState;
+
+pub struct HelperOutput {
+    pub title: String,
+    pub text: String,
+    pub children: Vec<ToolStep>,
+    pub steps_used: usize,
+}
+
+pub async fn run_helper(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    parent: &CompletionRequest,
+    parent_key: &str,
+    flag: &AtomicBool,
+    settings: &AppSettings,
+    arguments: &str,
+    budget: usize,
+    mut publish: impl FnMut(&[ToolStep]),
+) -> HelperOutput {
+    let request = match parse_spawn(arguments) {
+        Ok(request) => request,
+        Err(reason) => return empty("Helper", reason, 1),
+    };
+    if budget == 0 || flag.load(Ordering::Relaxed) {
+        return empty("Helper", "Stopped before this helper started.".into(), 0);
+    }
+    let agent = find_agent(app, &request.agent);
+    let (provider, model, note, key) = resolve_route(parent, parent_key, settings, &request, agent.as_ref());
+    let title = agent
+        .as_ref()
+        .map(|item| item.name.clone())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Helper".into());
+    let allow = if request.tools.is_empty() {
+        agent.as_ref().map(|item| item.tools.clone()).unwrap_or_default()
+    } else {
+        request.tools.clone()
+    };
+    let mut system = agent
+        .as_ref()
+        .map(|item| item.prompt.clone())
+        .unwrap_or_else(|| "You are a helper. Answer the brief. Do not spawn helpers.".into());
+    if !note.is_empty() {
+        system.push('\n');
+        system.push_str(&note);
+    }
+    let mut helper_request = CompletionRequest {
+        provider,
+        model,
+        messages: vec![
+            OutgoingMessage::text("system", system),
+            OutgoingMessage::text("user", request.brief.clone()),
+        ],
+        settings: parent.settings.clone(),
+        origin: origin_for(settings, provider),
+        tools: helper_tools(&parent.tools, &allow),
+    };
+    let mut children = Vec::new();
+    let mut used = 1usize;
+    let mut text = String::new();
+    let halt = AtomicBool::new(false);
+    for _ in 0..budget {
+        if flag.load(Ordering::Relaxed) {
+            text.push_str("\nStopped.");
+            break;
+        }
+        let outcome = match stream_until_loaded(client, &helper_request, &key, flag, &halt, |_| {}).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                text = error.to_string();
+                break;
+            }
+        };
+        text = if outcome.text.trim().is_empty() {
+            outcome
+                .error
+                .unwrap_or_else(|| "The helper returned an empty reply.".into())
+        } else {
+            outcome.text
+        };
+        if outcome.cancelled || flag.load(Ordering::Relaxed) {
+            break;
+        }
+        let (calls, cleaned) = crate::commands::calls_from_outcome(&outcome.tool_calls, &text);
+        text = cleaned;
+        if calls.is_empty() {
+            break;
+        }
+        let mut assistant = OutgoingMessage::text("assistant", text.clone());
+        assistant.tool_calls = calls.clone();
+        helper_request.messages.push(assistant);
+        for call in calls {
+            if used >= budget {
+                text = central_llm_core::STEP_LIMIT_REACHED.into();
+                break;
+            }
+            if call.name == "spawn_subagent" {
+                let message = "Helpers cannot spawn other helpers.";
+                children.push(done_child(&call, message));
+                publish(&children);
+                push_tool(&mut helper_request, &call, message);
+                used += 1;
+                continue;
+            }
+            let mut child = ToolStep {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+                result: None,
+                status: "running".into(),
+                started_at: Some(now_stamp()),
+                finished_at: None,
+                preview: None,
+                children: Vec::new(),
+            };
+            if central_llm_core::needs_command_approval(&call.name)
+                || (call.name == "remember" && !settings.memory_auto)
+            {
+                child.status = "approval".into();
+                children.push(child.clone());
+                publish(&children);
+                let approved = matches!(
+                    wait_approval(app, &call.id).await,
+                    central_llm_core::ApprovalReply::Allow | central_llm_core::ApprovalReply::AllowAll
+                );
+                children.pop();
+                if !approved {
+                    child.status = "denied".into();
+                    child.result = Some("You denied this.".into());
+                    child.finished_at = Some(now_stamp());
+                    children.push(child);
+                    publish(&children);
+                    push_tool(&mut helper_request, &call, "The user denied this action.");
+                    used += 1;
+                    continue;
+                }
+            }
+            used += 1;
+            let result = run_tool(app, &call.name, &call.arguments, settings, "").await;
+            child.status = "done".into();
+            child.result = Some(result.clone());
+            child.finished_at = Some(now_stamp());
+            children.push(child);
+            publish(&children);
+            push_tool(&mut helper_request, &call, &result);
+        }
+    }
+    if text.trim().is_empty() {
+        text = "The helper finished without an answer.".into();
+    }
+    HelperOutput {
+        title,
+        text,
+        children,
+        steps_used: used.min(budget.max(1)),
+    }
+}
+
+fn empty(title: &str, text: String, steps_used: usize) -> HelperOutput {
+    HelperOutput {
+        title: title.into(),
+        text,
+        children: Vec::new(),
+        steps_used,
+    }
+}
+
+fn done_child(call: &ToolCall, result: &str) -> ToolStep {
+    ToolStep {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        arguments: call.arguments.clone(),
+        result: Some(result.into()),
+        status: "done".into(),
+        started_at: Some(now_stamp()),
+        finished_at: Some(now_stamp()),
+        preview: None,
+        children: Vec::new(),
+    }
+}
+
+fn push_tool(request: &mut CompletionRequest, call: &ToolCall, result: &str) {
+    let mut message = OutgoingMessage::text("tool", result);
+    message.tool_call_id = Some(call.id.clone());
+    message.tool_name = Some(call.name.clone());
+    request.messages.push(message);
+}
+
+fn find_agent(app: &AppHandle, name_or_id: &str) -> Option<AgentProfile> {
+    let needle = name_or_id.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let state = app.state::<AppState>();
+    let store = state.store.lock().ok()?;
+    store.list_agents().ok()?.into_iter().find(|agent| {
+        agent.id == needle || agent.name.eq_ignore_ascii_case(needle)
+    })
+}
+
+fn resolve_route(
+    parent: &CompletionRequest,
+    parent_key: &str,
+    settings: &AppSettings,
+    request: &central_llm_core::SpawnRequest,
+    agent: Option<&AgentProfile>,
+) -> (ProviderId, String, String, String) {
+    let _ = settings;
+    let requested_model = if request.model.is_empty() {
+        agent.map(|item| item.model_id.clone()).unwrap_or_default()
+    } else {
+        request.model.clone()
+    };
+    let requested_provider = if request.provider.is_empty() {
+        agent.map(|item| item.provider.clone()).unwrap_or_default()
+    } else {
+        request.provider.clone()
+    };
+    match route_helper(parent.provider.slug(), &parent.model, &requested_provider, &requested_model) {
+        HelperRoute::Reuse { note } => (parent.provider, parent.model.clone(), note, parent_key.to_string()),
+        HelperRoute::Switch { provider, model } => {
+            let provider_id = ProviderId::from_slug(&provider).unwrap_or(parent.provider);
+            if provider_id == ProviderId::Local {
+                return (
+                    parent.provider,
+                    parent.model.clone(),
+                    format!("Kept {} loaded so a second local model is not started.", parent.model),
+                    parent_key.to_string(),
+                );
+            }
+            let key = if provider_id.needs_key() {
+                KeychainStore.get_key(provider_id.slug()).ok().flatten().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if provider_id.needs_key() && key.is_empty() {
+                return (
+                    parent.provider,
+                    parent.model.clone(),
+                    format!("No key is saved for {provider}, so the loaded model was used."),
+                    parent_key.to_string(),
+                );
+            }
+            (provider_id, model, String::new(), key)
+        }
+    }
+}
+
+pub fn origin_for(settings: &AppSettings, provider: ProviderId) -> String {
+    match provider {
+        ProviderId::Local => {
+            let custom = settings.llama_server_url.trim();
+            if custom.is_empty() {
+                default_origin(provider).to_string()
+            } else {
+                custom.trim_end_matches('/').to_string()
+            }
+        }
+        ProviderId::Ollama => settings.ollama_url.trim_end_matches('/').to_string(),
+        _ => default_origin(provider).to_string(),
+    }
+}
+
+pub fn studio_notes(app: &AppHandle, request: &CompletionRequest) -> Vec<String> {
+    if request.settings.code || request.settings.desktop {
+        return Vec::new();
+    }
+    let state = app.state::<AppState>();
+    let Ok(store) = state.store.lock() else {
+        return Vec::new();
+    };
+    let mut notes = Vec::new();
+    if let Ok(Some(agent)) = store.get_agent(&request.settings.agent_id) {
+        if !agent.prompt.trim().is_empty() {
+            notes.push(agent.prompt);
+        }
+    }
+    if let Ok(personas) = store.list_personas() {
+        if let Some(persona) = personas.into_iter().find(|item| item.id == request.settings.persona_id) {
+            if !persona.prompt.trim().is_empty() {
+                notes.push(format!("Persona {}:\n{}", persona.name, persona.prompt));
+            }
+        }
+    }
+    let mut facts = store.list_memories("").unwrap_or_default();
+    if !request.settings.agent_id.is_empty() {
+        facts.extend(store.list_memories(&request.settings.agent_id).unwrap_or_default());
+    }
+    let memory = memory_block(&facts);
+    if !memory.is_empty() {
+        notes.push(memory);
+    }
+    if !request.settings.kb_collection_id.trim().is_empty() {
+        if let Ok(chunks) = store.list_chunks(&request.settings.kb_collection_id) {
+            let query = request
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "user")
+                .map(|message| message.content.clone())
+                .unwrap_or_default();
+            let hits = rank_chunks(&query, None, &chunks, 4);
+            let block = knowledge_block(&hits);
+            if !block.is_empty() {
+                notes.push(block);
+            }
+        }
+    }
+    notes
+}
+
+pub async fn embed_texts(client: &reqwest::Client, settings: &AppSettings, texts: &[String]) -> Option<Vec<Vec<f32>>> {
+    if texts.is_empty() {
+        return None;
+    }
+    let ollama = settings.ollama_url.trim_end_matches('/');
+    if let Some(vectors) = post_embed(
+        client,
+        &format!("{ollama}/api/embed"),
+        serde_json::json!({ "model": "nomic-embed-text", "input": texts }),
+    )
+    .await
+    {
+        return Some(vectors);
+    }
+    let origin = origin_for(settings, ProviderId::Local);
+    post_embed(
+        client,
+        &format!("{origin}/v1/embeddings"),
+        serde_json::json!({ "model": "nomic-embed-text", "input": texts }),
+    )
+    .await
+}
+
+async fn post_embed(client: &reqwest::Client, url: &str, body: Value) -> Option<Vec<Vec<f32>>> {
+    let response = client.post(url).json(&body).timeout(Duration::from_secs(8)).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    parse_embeddings(&response.json().await.ok()?)
+}
+
+fn parse_embeddings(value: &Value) -> Option<Vec<Vec<f32>>> {
+    if let Some(rows) = value.get("embeddings").and_then(|item| item.as_array()) {
+        return Some(rows.iter().filter_map(vector_of).collect());
+    }
+    value.get("data").and_then(|item| item.as_array()).map(|rows| {
+        rows.iter()
+            .filter_map(|row| row.get("embedding").and_then(vector_of))
+            .collect()
+    })
+}
+
+fn vector_of(value: &Value) -> Option<Vec<f32>> {
+    value.as_array().map(|items| {
+        items
+            .iter()
+            .filter_map(|item| item.as_f64().map(|number| number as f32))
+            .collect()
+    })
+}

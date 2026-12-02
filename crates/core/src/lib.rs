@@ -3,6 +3,7 @@
 //! The Tauri shell calls into this crate. API keys never pass through the
 //! database types defined here; callers keep them in the OS keychain.
 
+mod agents;
 mod app_awareness;
 mod benchmark;
 mod comfy;
@@ -13,8 +14,12 @@ mod comfy_run;
 mod db;
 mod desktop;
 mod gguf;
+mod knowledge;
 mod llama;
+mod memory;
+mod model_move;
 mod models;
+mod plugins;
 mod providers;
 mod reply;
 mod secrets;
@@ -24,6 +29,10 @@ mod tokens;
 mod tools;
 mod types;
 
+pub use agents::{
+    helper_tools, merged_answer, parse_spawn, route_helper, run_sequential, spawn_allowed, spawn_spec,
+    AgentProfile, HelperJob, HelperRoute, HelperTrace, SpawnRequest,
+};
 pub use app_awareness::{
     open_tab_name, propose_setting, provider_key_line, quant_label, setting_is_forbidden,
     settings_report, SettingProposal, SettingSnapshot, SettingValue,
@@ -53,7 +62,7 @@ pub use comfy_run::{
     history_failed, history_finished, media_kind, pick_outputs, speech_sentences, view_ref_from_source,
     view_url, ComfyFolders, OutputPick, PickedOutput, RunFailure, ViewRef,
 };
-pub use db::{new_message, now_stamp, Store};
+pub use db::{new_id, new_message, now_stamp, Store};
 pub use desktop::{
     action_hits_own_window, consider_repeat, desktop_can_see, desktop_instructions, downscale_size,
     local_can_drive_desktop, map_point, on_model_action, parse_desktop_action, point_in_rect,
@@ -62,6 +71,22 @@ pub use desktop::{
     CANT_SEE_SCREEN, DEFAULT_STEP_CAP, SHOT_WIDTH, STOPPED_WITHOUT_ACTING,
 };
 pub use gguf::{gguf_file_is_truncated, gguf_is_truncated, read_gguf_meta, GgufMeta};
+pub use knowledge::{
+    chunk_document, citation, extract_text, file_name, knowledge_block, rank_chunks, search_spec,
+    KbChunk, KbCollection, RankedChunk,
+};
+pub use memory::{
+    fact_text, forget_matching, forget_spec, memory_block, remember_choice, remember_spec, search_chats,
+    ChatSearchHit, MemoryFact, Persona, RememberChoice,
+};
+pub use model_move::{
+    apply_move, delete_folders, folder_bytes, gguf_kind, inventory, leftovers, plan_move,
+    without_sources, FolderSize, PlannedFile,
+};
+pub use plugins::{
+    approval_label, approval_of, chat_addons, eval_math, format_weather, needs_each_call, plugin_rows,
+    restrict_tools, weather_query, AddonFlags, PluginRow,
+};
 pub use llama::{bundled_origin, llama_command_args, LlamaLaunch, DEFAULT_PORT, VRAM_MARGIN_MIB};
 pub use models::{
     catalog_from_ids, clamp_context_step, collect_projectors, context_ceiling,
