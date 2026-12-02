@@ -11,6 +11,7 @@ import { ModelPicker } from "../components/ModelPicker";
 import { PillSelect } from "../components/PillSelect";
 import { SamplingPopover } from "../components/SamplingPopover";
 import { askDelete, deleteAfterYes } from "../lib/confirm";
+import { previewHash, previewSearch } from "../lib/studioPreview";
 import { assistantErrorText, chatPickerModels, cycleEffort, effortLabel, estimateTokens, formatContext } from "../lib/chatText";
 import { encodeWav, wavBase64 } from "../lib/wav";
 import type { AppSettings, Attachment, CatalogModel, Chat, ChatMessage, ChatSearchHit, ChatSummary } from "../types";
@@ -25,8 +26,8 @@ export function ChatScreen() {
   const [error, setError] = useState<string | null>(null);
   const [sampling, setSampling] = useState(false);
   const [pendingApproval, setPendingApproval] = useState<string | null>(null);
-  const [chatQuery, setChatQuery] = useState("");
-  const [chatHits, setChatHits] = useState<ChatSearchHit[]>([]);
+  const [chatQuery, setChatQuery] = useState(() => (previewHash() === "chat-bar" ? "salmon" : ""));
+  const [chatHits, setChatHits] = useState<ChatSearchHit[]>(() => (previewHash() === "chat-bar" ? previewSearch : []));
   const [editingId, setEditingId] = useState<string | null>(null);
   const [listening, setListening] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
@@ -611,7 +612,7 @@ export function ChatScreen() {
             void send();
           }}
         >
-          <div className="composer-tools">
+          <div className="composer-line">
             <ModelPicker
               models={models}
               selectedId={chat?.modelId ?? ""}
@@ -666,6 +667,8 @@ export function ChatScreen() {
             >
               Effort: {effortLabel(chat?.settings.effort ?? "default")}
             </button>
+          </div>
+          <div className="composer-line">
             <button
               type="button"
               className={chat?.settings.code ? "chip on" : "chip"}
@@ -731,6 +734,7 @@ export function ChatScreen() {
               ).map((voice) => ({
                 id: voice.id,
                 label: voice.available ? voice.label : `${voice.label} — not installed`,
+                short: shortVoice(voice.label),
                 disabled: !voice.available,
               }))}
               onChange={(id) => {
@@ -921,6 +925,13 @@ function takeSentences(spoken: { current: string }, full: string, done: boolean)
     sentences.push(rest.trim());
   }
   return sentences;
+}
+
+function shortVoice(label: string): string {
+  if (label.toLowerCase().includes("chatterbox")) return "Chatterbox";
+  if (label.startsWith("Piper")) return "Piper · Lessac";
+  const cut = label.split(" (")[0];
+  return cut.length > 18 ? `${cut.slice(0, 16)}…` : cut;
 }
 
 async function blobToTranscript(blob: Blob): Promise<string> {

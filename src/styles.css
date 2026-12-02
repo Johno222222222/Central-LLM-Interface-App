@@ -562,13 +562,38 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   position: relative;
 }
 
-.composer-tools, .composer-row, .chip-row {
+.composer-tools, .composer-row, .composer-line, .chip-row {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
 .composer-tools { flex-wrap: wrap; }
+
+.composer-line {
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.composer-line .chip,
+.composer-line .model-button,
+.composer-line .meter,
+.composer-line .ctx-slider {
+  padding: 0 8px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.composer-line .model-button {
+  flex: 1 1 140px;
+  min-width: 0;
+  max-width: 260px;
+  justify-content: flex-start;
+}
+
+.composer-line .ctx-slider { gap: 6px; padding-right: 6px; }
+.composer-line .ctx-slider input { width: 64px; }
 
 .spacer { flex: 1; }
 
@@ -854,9 +879,48 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   font-size: 11px;
 }
 
+.chat-search,
+.fact-row input,
+.plugin-install input,
+.models-page .hub-search input {
+  width: 100%;
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  padding: 8px 10px;
+}
+
+.fact-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fact-row input { flex: 1; min-width: 0; }
+.fact-row .secondary { flex: 0 0 auto; }
+
+.plugin-install { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
+.plugin-install .secondary { align-self: flex-start; }
+
+.models-page .hub-filters { flex-wrap: wrap; }
+.models-page .hub-filters .chip {
+  flex: 0 0 auto;
+  max-width: none;
+  overflow: visible;
+}
+.models-page .hub-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.models-page .hub-search input { flex: 1; min-width: 0; }
+.models-page .hub-search .primary { flex: 0 0 auto; }
+
 @media (max-width: 800px) {
   .chat-shell { grid-template-columns: 1fr; }
   .sidebar { display: none; }
   .messages, .composer { padding-left: 16px; padding-right: 16px; }
   .brand strong { display: none; }
+  .composer-line { flex-wrap: wrap; }
 }

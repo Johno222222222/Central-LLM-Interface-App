@@ -102,10 +102,19 @@ export function PluginsCard({
         />
       </label>
       <p className="hint">One Stop ends the main reply and every helper. Helpers cannot spawn helpers.</p>
-      <div className="folder-row">
-        <input aria-label="Plugin name" value={name} placeholder="Name" onChange={(event) => setName(event.target.value)} />
-        <input aria-label="Plugin command" value={command} placeholder="Command" onChange={(event) => setCommand(event.target.value)} />
-        <input aria-label="Plugin arguments" value={args} placeholder="Arguments" onChange={(event) => setArgs(event.target.value)} />
+      <div className="plugin-install">
+        <label className="field">
+          Name
+          <input aria-label="Plugin name" value={name} placeholder="Name" onChange={(event) => setName(event.target.value)} />
+        </label>
+        <label className="field">
+          Command
+          <input aria-label="Plugin command" value={command} placeholder="Command" onChange={(event) => setCommand(event.target.value)} />
+        </label>
+        <label className="field">
+          Arguments
+          <input aria-label="Plugin arguments" value={args} placeholder="Arguments" onChange={(event) => setArgs(event.target.value)} />
+        </label>
         <button type="button" className="secondary" onClick={() => void addMcp()}>
           Install MCP
         </button>

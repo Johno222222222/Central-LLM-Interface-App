@@ -77,6 +77,26 @@ jobs:
               }
               if (-not $found) { throw "The $($item.Name) screenshot was not written." }
             }
+            $pages = @(
+              @{ Name = "chat-bar"; Url = "http://127.0.0.1:5173/#chat-bar" },
+              @{ Name = "memory"; Url = "http://127.0.0.1:5173/#memory-preview" },
+              @{ Name = "plugins"; Url = "http://127.0.0.1:5173/#plugins-preview" },
+              @{ Name = "models"; Url = "http://127.0.0.1:5173/#models" }
+            )
+            foreach ($width in 1280, 1920) {
+              foreach ($item in $pages) {
+                $shot = Join-Path (Resolve-Path target/desktop-e2e) "$($item.Name)-$width.png"
+                Start-Process -FilePath $edge -ArgumentList "--headless=new","--disable-gpu","--hide-scrollbars","--window-size=$width,900","--virtual-time-budget=8000","--screenshot=$shot",$item.Url -Wait | Out-Null
+                $found = $false
+                foreach ($i in 1..20) {
+                  if (Test-Path $shot) { $found = $true; break }
+                  $fallback = Join-Path (Get-Location) "screenshot.png"
+                  if (Test-Path $fallback) { Move-Item $fallback $shot -Force; $found = $true; break }
+                  Start-Sleep -Seconds 1
+                }
+                if (-not $found) { throw "The $($item.Name) $width screenshot was not written." }
+              }
+            }
           } finally {
             if ($dev -and -not $dev.HasExited) { Stop-Process -Id $dev.Id -Force -ErrorAction SilentlyContinue }
           }

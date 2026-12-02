@@ -350,13 +350,13 @@ export function ModelsScreen() {
           Search Hugging Face for GGUF files. A download goes into the app models folder
           {settings ? ` (${settings.modelsDir})` : ""}, not into ComfyUI. IQ2 is listed, but the picker starts at Q4_K_M or the next higher quant.
         </p>
-        <div className="button-row">
+        <div className="hub-search">
           <input aria-label="Search Hugging Face" value={query} onChange={(event) => setQuery(event.target.value)} />
           <button type="button" className="primary" disabled={busy} onClick={() => void search()}>
             Search
           </button>
         </div>
-        <div className="chip-row">
+        <div className="chip-row hub-filters">
           {CATEGORIES.map((item) => (
             <button
               key={item}

@@ -40,7 +40,7 @@ export function MemoryCard({
         Save new facts without asking
       </label>
       {facts.map((fact) => (
-        <div key={fact.id} className="folder-row">
+        <div key={fact.id} className="fact-row">
           <input
             aria-label={`Fact ${fact.text}`}
             value={fact.text}
@@ -54,7 +54,7 @@ export function MemoryCard({
           </button>
         </div>
       ))}
-      <div className="folder-row">
+      <div className="fact-row">
         <input aria-label="New fact" value={text} placeholder="Add a fact" onChange={(event) => setText(event.target.value)} />
         <button
           type="button"
