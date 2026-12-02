@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use central_llm_core::{
-    apply_prompt_overrides, batch_warning, class_types_of_prompt, folders_from_system_stats,
-    form_from_api_prompt, kind_from_class_types, missing_class_types, missing_model_files,
-    view_ref_from_source, view_url, CreateOutput, CreateRun, InputValue, StoredWorkflow, ViewRef,
+    apply_prompt_overrides, batch_warning, class_types_of_prompt, detect_comfy_shared_dirs,
+    folders_from_system_stats, form_from_api_prompt, infer_workflow_sub_mode,
+    kind_from_class_types, missing_class_types, missing_model_files, view_ref_from_source,
+    view_url, CreateOutput, CreateRun, InputValue, StoredWorkflow, ViewRef,
 };
 use futures_util::StreamExt;
 use serde::Serialize;
@@ -21,6 +23,8 @@ pub struct ComfyStatus {
     pub connected: bool,
     pub detail: String,
     pub node_count: u32,
+    pub input_dir: String,
+    pub output_dir: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -44,21 +48,39 @@ pub async fn comfy_status(state: State<'_, AppState>) -> Result<ComfyStatus, Str
         .get_settings()
         .map_err(|error| error.to_string())?;
     let origin = comfy_origin(&settings);
+    let fallback_folders = detect_comfy_shared_dirs(
+        Path::new(&settings.comfy_path),
+        &central_llm_core::ComfyFolders {
+            input_dir: String::new(),
+            output_dir: String::new(),
+        },
+    );
     match state.client.get(format!("{origin}/system_stats")).send().await {
-        Ok(response) if response.status().is_success() => Ok(ComfyStatus {
-            connected: true,
-            detail: format!("Connected to ComfyUI at {origin}."),
-            node_count: 0,
-        }),
+        Ok(response) if response.status().is_success() => {
+            let body = response.text().await.unwrap_or_default();
+            let stats = folders_from_system_stats(&body);
+            let folders = detect_comfy_shared_dirs(Path::new(&settings.comfy_path), &stats);
+            Ok(ComfyStatus {
+                connected: true,
+                detail: format!("Connected to ComfyUI at {origin}."),
+                node_count: 0,
+                input_dir: folders.input_dir,
+                output_dir: folders.output_dir,
+            })
+        }
         Ok(response) => Ok(ComfyStatus {
             connected: false,
             detail: format!("ComfyUI answered HTTP {} at {origin}.", response.status()),
             node_count: 0,
+            input_dir: fallback_folders.input_dir,
+            output_dir: fallback_folders.output_dir,
         }),
         Err(_) => Ok(ComfyStatus {
             connected: false,
             detail: format!("ComfyUI Desktop is not running at {origin}. Start Desktop, then check again. This app does not update or replace that install."),
             node_count: 0,
+            input_dir: fallback_folders.input_dir,
+            output_dir: fallback_folders.output_dir,
         }),
     }
 }
@@ -101,23 +123,30 @@ pub async fn import_workflow(app: AppHandle, path: String) -> Result<StoredWorkf
         .and_then(|item| item.to_str())
         .unwrap_or("Workflow")
         .to_string();
+    let sub_mode = infer_workflow_sub_mode(&kind, &name).to_string();
     let workflow = StoredWorkflow {
         id,
         name,
         format: format.into(),
         kind,
+        sub_mode,
         tags: Vec::new(),
         inputs,
         outputs: class_types
             .iter()
             .filter_map(|name| {
                 let lowered = name.to_ascii_lowercase();
-                let kind = if lowered.contains("video") {
+                let kind = if lowered.contains("glb")
+                    || lowered.contains("gltf")
+                    || lowered.contains("splat")
+                    || lowered.contains("spz")
+                    || lowered.contains("mesh")
+                {
+                    "3d"
+                } else if lowered.contains("video") {
                     "video"
                 } else if lowered.contains("audio") || lowered.contains("music") {
                     "music"
-                } else if lowered.contains("glb") || lowered.contains("mesh") {
-                    "3d"
                 } else if lowered.contains("saveimage") || lowered.contains("previewimage") {
                     "image"
                 } else {
@@ -171,6 +200,40 @@ pub fn set_workflow_tags(
         .map_err(|_| "The app is busy.")?
         .set_workflow_tags(&id, &tags)
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn set_workflow_sub_mode(
+    state: State<AppState>,
+    id: String,
+    sub_mode: String,
+) -> Result<(), String> {
+    state
+        .store
+        .lock()
+        .map_err(|_| "The app is busy.")?
+        .set_workflow_sub_mode(&id, &sub_mode)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn cancel_create_run(state: State<'_, AppState>) -> Result<(), String> {
+    state.create_cancel.store(true, Ordering::Relaxed);
+    let settings = state
+        .store
+        .lock()
+        .map_err(|_| "The app is busy.")?
+        .get_settings()
+        .map_err(|error| error.to_string())?;
+    let origin = comfy_origin(&settings);
+    let _ = state
+        .client
+        .post(format!("{origin}/interrupt"))
+        .json(&json!({}))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -300,6 +363,7 @@ pub async fn run_workflow(
         crate::comfy_frontend::convert_with_frontend(&app, &origin, &graph, &values).await?;
     apply_prompt_overrides(&mut prompt, &values);
     free_gpu_for_comfy(&app, &state, &origin).await;
+    state.create_cancel.store(false, Ordering::Relaxed);
     let client_id = new_id();
     let run_id = new_id();
     let run = CreateRun {
@@ -316,25 +380,54 @@ pub async fn run_workflow(
         .map_err(|_| "The app is busy.")?
         .insert_run(&run)
         .map_err(|error| error.to_string())?;
-    let prompt_id = queue_prompt(&state.client, &origin, &prompt, &client_id).await?;
-    emit_progress(&app, &run_id, "running", 0, 1, "", "Queued in ComfyUI.", "");
-    let ws_origin = origin.replacen("http", "ws", 1);
-    let ws_url = format!("{ws_origin}/ws?clientId={client_id}");
-    let outputs =
-        wait_for_outputs(&app, &state.client, &origin, &prompt_id, &run_id, &ws_url).await?;
-    let saved = save_outputs(&state, &origin, &run_id, &outputs).await?;
-    state
-        .store
-        .lock()
-        .map_err(|_| "The app is busy.")?
-        .update_run(&run_id, "done", "", &saved)
-        .map_err(|error| error.to_string())?;
-    emit_progress(&app, &run_id, "done", 1, 1, "", "Create finished.", "");
-    Ok(CreateRun {
-        status: "done".into(),
-        outputs: saved,
-        ..run
-    })
+    let execution = async {
+        let prompt_id = queue_prompt(&state.client, &origin, &prompt, &client_id).await?;
+        emit_progress(&app, &run_id, "running", 0, 1, "", "Queued in ComfyUI.", "");
+        let ws_origin = origin.replacen("http", "ws", 1);
+        let ws_url = format!("{ws_origin}/ws?clientId={client_id}");
+        let outputs = wait_for_outputs(
+            &app,
+            &state.client,
+            &origin,
+            &prompt_id,
+            &run_id,
+            &ws_url,
+            &state.create_cancel,
+        )
+        .await?;
+        save_outputs(&state, &origin, &run_id, &outputs).await
+    }
+    .await;
+    match execution {
+        Ok(saved) => {
+            state
+                .store
+                .lock()
+                .map_err(|_| "The app is busy.")?
+                .update_run(&run_id, "done", "", &saved)
+                .map_err(|error| error.to_string())?;
+            emit_progress(&app, &run_id, "done", 1, 1, "", "Create finished.", "");
+            Ok(CreateRun {
+                status: "done".into(),
+                outputs: saved,
+                ..run
+            })
+        }
+        Err(err) => {
+            let final_status = if state.create_cancel.load(Ordering::Relaxed)
+                || err.to_ascii_lowercase().contains("stopped")
+            {
+                "cancelled"
+            } else {
+                "error"
+            };
+            if let Ok(store) = state.store.lock() {
+                let _ = store.update_run(&run_id, final_status, &err, &[]);
+            }
+            emit_progress(&app, &run_id, final_status, 1, 1, "", &err, "");
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -649,14 +742,17 @@ async fn comfy_folders(state: &AppState) -> central_llm_core::ComfyFolders {
         return central_llm_core::ComfyFolders { input_dir: String::new(), output_dir: String::new() };
     };
     let origin = comfy_origin(&settings);
-    let Ok(response) = state.client.get(format!("{origin}/system_stats")).send().await else {
-        return central_llm_core::ComfyFolders { input_dir: String::new(), output_dir: String::new() };
+    let stats = match state.client.get(format!("{origin}/system_stats")).send().await {
+        Ok(response) if response.status().is_success() => {
+            let body = response.text().await.unwrap_or_default();
+            folders_from_system_stats(&body)
+        }
+        _ => central_llm_core::ComfyFolders {
+            input_dir: String::new(),
+            output_dir: String::new(),
+        },
     };
-    if !response.status().is_success() {
-        return central_llm_core::ComfyFolders { input_dir: String::new(), output_dir: String::new() };
-    }
-    let body = response.text().await.unwrap_or_default();
-    folders_from_system_stats(&body)
+    detect_comfy_shared_dirs(Path::new(&settings.comfy_path), &stats)
 }
 
 fn mime_for(path: &Path) -> &'static str {
@@ -678,8 +774,13 @@ fn mime_for(path: &Path) -> &'static str {
         "webm" => "video/webm",
         "mov" => "video/quicktime",
         "glb" => "model/gltf-binary",
+        "gltf" => "model/gltf+json",
+        "spz" | "ply" | "splat" => "application/octet-stream",
         "wav" => "audio/wav",
         "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
         _ => "application/octet-stream",
     }
 }
@@ -846,6 +947,7 @@ async fn wait_for_outputs(
     prompt_id: &str,
     run_id: &str,
     ws_url: &str,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Vec<central_llm_core::PickedOutput>, String> {
     let mut socket = connect_async(ws_url).await.ok().map(|(stream, _)| stream);
     let started = Instant::now();
@@ -855,6 +957,10 @@ async fn wait_for_outputs(
     let mut saw_success = false;
     let mut announced_preview = String::new();
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            crate::comfy_frontend::append_create_log(app, "Create run stopped by user.");
+            return Err("Create stopped.".into());
+        }
         if started.elapsed() > Duration::from_secs(15 * 60) {
             let message = format!(
                 "ComfyUI did not finish within 15 minutes{}.",
@@ -1059,6 +1165,10 @@ fn handle_ws(
             crate::comfy_frontend::append_create_log(app, &failure.detail);
             return Err(failure.summary);
         }
+        "execution_interrupted" => {
+            crate::comfy_frontend::append_create_log(app, "ComfyUI reported execution_interrupted.");
+            return Err("Create stopped.".into());
+        }
         _ => {}
     }
     Ok(())
@@ -1081,9 +1191,19 @@ async fn save_outputs(
         .join(run_id);
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let mut saved = Vec::new();
+    let has_rich = files
+        .iter()
+        .any(|file| matches!(file.kind.as_str(), "3d" | "video" | "audio"));
+    let mut saved_temp_images = 0usize;
     for file in files {
-        if file.folder_type.eq_ignore_ascii_case("temp") || file.folder_type.eq_ignore_ascii_case("input") {
+        if file.folder_type.eq_ignore_ascii_case("input") {
             continue;
+        }
+        if file.folder_type.eq_ignore_ascii_case("temp") && file.kind == "image" {
+            if has_rich || saved_temp_images >= 12 {
+                continue;
+            }
+            saved_temp_images += 1;
         }
         let url = format!(
             "{origin}/view?filename={}&subfolder={}&type={}",
@@ -1130,11 +1250,17 @@ fn kind_for_file(name: &str) -> String {
         || lower.ends_with(".gltf")
         || lower.ends_with(".spz")
         || lower.ends_with(".ply")
+        || lower.ends_with(".splat")
     {
         "3d".into()
-    } else if lower.ends_with(".mp4") || lower.ends_with(".webm") || lower.ends_with(".gif") {
+    } else if lower.ends_with(".mp4") || lower.ends_with(".webm") || lower.ends_with(".gif") || lower.ends_with(".mov") {
         "video".into()
-    } else if lower.ends_with(".mp3") || lower.ends_with(".wav") || lower.ends_with(".flac") {
+    } else if lower.ends_with(".mp3")
+        || lower.ends_with(".wav")
+        || lower.ends_with(".flac")
+        || lower.ends_with(".ogg")
+        || lower.ends_with(".m4a")
+    {
         "audio".into()
     } else {
         "image".into()

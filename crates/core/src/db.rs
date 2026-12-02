@@ -305,6 +305,32 @@ impl Store {
             "sort_order",
             "sort_order INTEGER NOT NULL DEFAULT 0",
         )?;
+        self.ensure_column(
+            "workflows",
+            "sub_mode",
+            "sub_mode TEXT NOT NULL DEFAULT ''",
+        )?;
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, name, kind FROM workflows WHERE sub_mode = ''")?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (id, name, kind) in rows {
+                let inferred = crate::infer_workflow_sub_mode(&kind, &name);
+                self.conn.execute(
+                    "UPDATE workflows SET sub_mode = ?1 WHERE id = ?2",
+                    params![inferred, id],
+                )?;
+            }
+        }
         if count == 0 {
             self.save_settings(defaults)?;
         }
@@ -978,9 +1004,14 @@ impl Store {
 
 impl Store {
     pub fn insert_workflow(&self, workflow: &StoredWorkflow) -> Result<(), CoreError> {
+        let sub_mode = if workflow.sub_mode.trim().is_empty() {
+            crate::infer_workflow_sub_mode(&workflow.kind, &workflow.name).to_string()
+        } else {
+            workflow.sub_mode.clone()
+        };
         self.conn.execute(
-            "INSERT INTO workflows (id, name, format, kind, tags_json, inputs_json, outputs_json, missing_json, graph_path, created_at, missing_files, sort_order)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO workflows (id, name, format, kind, tags_json, inputs_json, outputs_json, missing_json, graph_path, created_at, missing_files, sort_order, sub_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 workflow.id,
                 workflow.name,
@@ -994,6 +1025,7 @@ impl Store {
                 workflow.created_at,
                 serde_json::to_string(&workflow.missing_files)?,
                 workflow.sort_order,
+                sub_mode,
             ],
         )?;
         Ok(())
@@ -1001,7 +1033,7 @@ impl Store {
 
     pub fn list_workflows(&self) -> Result<Vec<StoredWorkflow>, CoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, format, kind, tags_json, inputs_json, outputs_json, missing_json, graph_path, created_at, missing_files, sort_order
+            "SELECT id, name, format, kind, tags_json, inputs_json, outputs_json, missing_json, graph_path, created_at, missing_files, sort_order, sub_mode
              FROM workflows ORDER BY sort_order ASC, created_at ASC",
         )?;
         let rows = stmt.query_map([], workflow_row)?;
@@ -1012,6 +1044,14 @@ impl Store {
         self.conn.execute(
             "UPDATE workflows SET tags_json = ?1 WHERE id = ?2",
             params![serde_json::to_string(tags)?, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_workflow_sub_mode(&self, id: &str, sub_mode: &str) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE workflows SET sub_mode = ?1 WHERE id = ?2",
+            params![sub_mode.trim(), id],
         )?;
         Ok(())
     }
@@ -1181,16 +1221,25 @@ impl Store {
 }
 
 fn workflow_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredWorkflow> {
+    let name: String = row.get(1)?;
+    let kind: String = row.get(3)?;
     let tags: String = row.get(4)?;
     let inputs: String = row.get(5)?;
     let outputs: String = row.get(6)?;
     let missing: String = row.get(7)?;
     let files: String = row.get(10).unwrap_or_else(|_| "[]".into());
+    let raw_sub_mode: String = row.get(12).unwrap_or_default();
+    let sub_mode = if raw_sub_mode.trim().is_empty() {
+        crate::infer_workflow_sub_mode(&kind, &name).to_string()
+    } else {
+        raw_sub_mode
+    };
     Ok(StoredWorkflow {
         id: row.get(0)?,
-        name: row.get(1)?,
+        name,
         format: row.get(2)?,
-        kind: row.get(3)?,
+        kind,
+        sub_mode,
         tags: serde_json::from_str(&tags).unwrap_or_default(),
         inputs: serde_json::from_str(&inputs).unwrap_or_default(),
         outputs: serde_json::from_str(&outputs).unwrap_or_default(),

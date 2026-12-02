@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { api, isTauri, onCreateProgress } from "../api";
 import { MeshView } from "../components/MeshView";
 import { SplatView } from "../components/SplatView";
@@ -14,12 +15,66 @@ const HEADERS: { id: CreateKind; label: string }[] = [
   { id: "3d", label: "3D" },
 ];
 
+const SUB_MODES: Record<CreateKind, { id: string; label: string }[]> = {
+  image: [
+    { id: "all", label: "All" },
+    { id: "generate", label: "Generate" },
+    { id: "edit", label: "Edit" },
+    { id: "cutout", label: "Cutout" },
+    { id: "upscale", label: "Upscale" },
+    { id: "pose", label: "Pose" },
+  ],
+  video: [
+    { id: "all", label: "All" },
+    { id: "generate", label: "Generate" },
+    { id: "control", label: "Control/Transfer" },
+    { id: "inpaint", label: "Inpaint/Segment" },
+    { id: "upscale", label: "Upscale" },
+  ],
+  music: [
+    { id: "all", label: "All" },
+    { id: "generate", label: "Generate" },
+  ],
+  "3d": [
+    { id: "all", label: "All" },
+    { id: "mesh", label: "Mesh / GLB" },
+    { id: "splat", label: "Gaussian Splat" },
+  ],
+};
+
+function inferSubMode(workflow: Pick<StoredWorkflow, "kind" | "name" | "subMode">): string {
+  if (workflow.subMode && workflow.subMode.trim()) return workflow.subMode;
+  const lower = workflow.name.toLowerCase();
+  if (workflow.kind === "image") {
+    if (lower.includes("upscale") || lower.includes("seedvr")) return "upscale";
+    if (lower.includes("background remove") || lower.includes("rembg") || lower.includes("cutout") || lower.includes("segment")) return "cutout";
+    if (lower.includes("pose") || lower.includes("sdpose") || lower.includes("depth") || lower.includes("moge") || lower.includes("geometry")) return "pose";
+    if (lower.includes("edit") || lower.includes("inpaint")) return "edit";
+    return "generate";
+  }
+  if (workflow.kind === "video") {
+    if (lower.includes("upscale") || lower.includes("seedvr") || lower.includes("interpolat") || lower.includes("frame net")) return "upscale";
+    if (lower.includes("inpaint") || lower.includes("segment") || lower.includes("sam3")) return "inpaint";
+    if (lower.includes("motion transfer") || lower.includes("control") || lower.includes("pose") || lower.includes("sdpose")) return "control";
+    return "generate";
+  }
+  if (workflow.kind === "3d") {
+    return lower.includes("splat") || lower.includes("spz") || lower.includes("gaussian") ? "splat" : "mesh";
+  }
+  return "generate";
+}
+
+function isLocalPath(path: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(path) || path.startsWith("\\\\") || (path.startsWith("/") && !path.startsWith("//"));
+}
+
 export function CreateScreen() {
   const [kind, setKind] = useState<CreateKind>(() => {
     const saved = localStorage.getItem("create-kind");
     if (saved === "image" || saved === "video" || saved === "music" || saved === "3d") return saved;
     return "3d";
   });
+  const [subMode, setSubMode] = useState("all");
   const [status, setStatus] = useState<ComfyStatus | null>(null);
   const [workflows, setWorkflows] = useState<StoredWorkflow[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -42,10 +97,14 @@ export function CreateScreen() {
   const [compare, setCompare] = useState(false);
   const selected = workflows.find((item) => item.id === selectedId) ?? null;
   const header = HEADERS.find((item) => item.id === kind) ?? HEADERS[0];
-  const visible = workflows.filter((item) => item.kind === kind);
+  const subModeOptions = SUB_MODES[kind];
+  const visible = workflows.filter(
+    (item) => item.kind === kind && (subMode === "all" || inferSubMode(item) === subMode),
+  );
 
   useEffect(() => {
     localStorage.setItem("create-kind", kind);
+    setSubMode("all");
   }, [kind]);
 
   useEffect(() => {
@@ -71,7 +130,7 @@ export function CreateScreen() {
     setStatus(nextStatus);
     setWorkflows(nextWorkflows);
     const root = settings.comfyPath.replace(/[\\/]+$/, "");
-    setInputDir(root ? `${root}\\input` : "");
+    setInputDir(nextStatus.inputDir || (root ? `${root}\\input` : ""));
     const host = settings.comfyHost.trim() || "127.0.0.1";
     setComfyOrigin(`http://${host}:${settings.comfyPort || 8188}`);
   }
@@ -103,11 +162,10 @@ export function CreateScreen() {
   }, [libraryKind, runs]);
 
   useEffect(() => {
-    if (workflows.length === 0) return;
-    if (workflows.some((item) => item.id === selectedId && item.kind === kind)) return;
-    const first = workflows.find((item) => item.kind === kind);
-    if (first) choose(first);
-  }, [workflows, kind, selectedId]);
+    if (visible.length === 0) return;
+    if (visible.some((item) => item.id === selectedId)) return;
+    choose(visible[0]);
+  }, [workflows, kind, subMode, selectedId]);
 
   async function importFile() {
     if (!isTauri()) {
@@ -165,6 +223,21 @@ export function CreateScreen() {
     const next = tags.split(",").map((item) => item.trim()).filter(Boolean);
     await api.setWorkflowTags(selected.id, next);
     setWorkflows((list) => list.map((item) => (item.id === selected.id ? { ...item, tags: next } : item)));
+  }
+
+  async function saveSubMode(nextSubMode: string) {
+    if (!selected) return;
+    await api.setWorkflowSubMode(selected.id, nextSubMode);
+    setWorkflows((list) => list.map((item) => (item.id === selected.id ? { ...item, subMode: nextSubMode } : item)));
+  }
+
+  async function stopRun() {
+    setProgress("Stopping ComfyUI run…");
+    try {
+      await api.cancelCreateRun();
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : String(reason));
+    }
   }
 
   async function importFolder() {
@@ -239,6 +312,13 @@ export function CreateScreen() {
               </button>
             ))}
           </div>
+          <div className="choice-row">
+            {subModeOptions.map((item) => (
+              <button key={item.id} type="button" className={subMode === item.id ? "choice on" : "choice"} onClick={() => setSubMode(item.id)}>
+                {item.label}
+              </button>
+            ))}
+          </div>
         </div>
         <SourcePreview
           source={source}
@@ -255,11 +335,24 @@ export function CreateScreen() {
             </figure>
           ) : null}
           {viewport ? (
-            <SafeMedia path={viewport.path} kind={viewport.kind === "video" ? "video" : viewport.kind === "3d" ? "image" : "image"} busy={busy} alt={viewport.filename} mesh={viewport.kind === "3d"} filename={viewport.filename} />
+            <SafeMedia
+              path={viewport.path}
+              kind={(viewport.kind === "video" || viewport.kind === "audio" || viewport.kind === "3d" ? viewport.kind : "image")}
+              busy={busy}
+              alt={viewport.filename}
+              mesh={viewport.kind === "3d"}
+              filename={viewport.filename}
+            />
           ) : live ? (
             <div>
               <p className="hint">Preview (in progress)</p>
-              <SafeMedia path={livePreview} kind={livePreview.includes(".mp4") || livePreview.includes(".webm") ? "video" : "image"} busy alt="Preview" filename={livePreview} />
+              <SafeMedia
+                path={livePreview}
+                kind={livePreview.includes(".mp4") || livePreview.includes(".webm") ? "video" : livePreview.includes(".mp3") || livePreview.includes(".wav") || livePreview.includes(".flac") ? "audio" : "image"}
+                busy
+                alt="Preview"
+                filename={livePreview}
+              />
             </div>
           ) : busy ? (
             <div className="media-placeholder">{progress}</div>
@@ -335,10 +428,26 @@ export function CreateScreen() {
           {selected ? (
             <>
               <h2>{selected.name}</h2>
-              <button type="button" className="primary" disabled={busy} onClick={() => void create(false)}>
-                {busy ? "Working…" : "Create"}
-              </button>
+              <div className="button-row">
+                <button type="button" className="primary" disabled={busy} onClick={() => void create(false)}>
+                  {busy ? "Working…" : "Create"}
+                </button>
+                {busy ? (
+                  <button type="button" className="secondary" onClick={() => void stopRun()}>
+                    Stop
+                  </button>
+                ) : null}
+              </div>
               <p className="hint">{progress}</p>
+              <label className="field">
+                Sub-mode slot
+                <PillSelect
+                  label="Sub-mode slot"
+                  value={inferSubMode(selected)}
+                  options={SUB_MODES[(selected.kind as CreateKind) in SUB_MODES ? (selected.kind as CreateKind) : "image"].filter((item) => item.id !== "all")}
+                  onChange={(value) => void saveSubMode(value)}
+                />
+              </label>
               <label className="field">
                 Tags
                 <input value={tags} onChange={(event) => setTags(event.target.value)} onBlur={() => void saveTags()} />
@@ -614,6 +723,7 @@ function useMediaUrl(path: string, fallbackPath = "") {
   const [error, setError] = useState("");
   useEffect(() => {
     let cancel = false;
+    let objectUrl = "";
     setError("");
     setUrl("");
     if (!path) return;
@@ -626,17 +736,31 @@ function useMediaUrl(path: string, fallbackPath = "") {
       else setError(`Could not preview ${path}. Preview runs in the Windows app.`);
       return;
     }
+    if (isLocalPath(path)) {
+      setUrl(convertFileSrc(path));
+      return;
+    }
     const source = path;
     void api
       .previewMedia(source)
       .catch(async (reason: unknown) => {
-        if (fallbackPath && fallbackPath !== source) return api.previewMedia(fallbackPath);
+        if (fallbackPath && fallbackPath !== source) {
+          if (isLocalPath(fallbackPath)) {
+            return { directUrl: convertFileSrc(fallbackPath) } as const;
+          }
+          return api.previewMedia(fallbackPath);
+        }
         throw reason;
       })
       .then((file) => {
         if (cancel || !file) return;
+        if ("directUrl" in file) {
+          setUrl(file.directUrl);
+          return;
+        }
         const bytes = Uint8Array.from(atob(file.base64), (char) => char.charCodeAt(0));
-        setUrl(URL.createObjectURL(new Blob([bytes], { type: file.mime })));
+        objectUrl = URL.createObjectURL(new Blob([bytes], { type: file.mime }));
+        setUrl(objectUrl);
       })
       .catch((reason: unknown) => {
         if (cancel) return;
@@ -645,6 +769,7 @@ function useMediaUrl(path: string, fallbackPath = "") {
       });
     return () => {
       cancel = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [path, fallbackPath]);
   return { url, error };
@@ -662,7 +787,7 @@ function SafeMedia({
 }: {
   path: string;
   fallbackPath?: string;
-  kind: "image" | "video";
+  kind: "image" | "video" | "audio" | "3d";
   busy: boolean;
   alt: string;
   mesh?: boolean;
@@ -674,9 +799,26 @@ function SafeMedia({
   if (media.error) return <div className="media-placeholder">{media.error}</div>;
   if (!media.url) return <div className="media-placeholder">{busy ? "Working…" : path ? "Loading preview…" : "No source file"}</div>;
   if (lower.endsWith(".glb") || lower.endsWith(".gltf")) return <MeshView url={media.url} />;
-  if (lower.endsWith(".spz") || lower.endsWith(".ply") || lower.endsWith(".splat")) return <SplatView url={media.url} />;
+  if (lower.endsWith(".spz") || lower.endsWith(".ply") || lower.endsWith(".splat")) {
+    return <SplatView url={media.url} filename={filename || path} />;
+  }
   if (mesh && (lower.endsWith(".obj") || lower.endsWith(".fbx"))) {
     return <p className="hint">This mesh is saved. Use Reveal in folder, or open the rendered video if this workflow made one.</p>;
+  }
+  if (
+    kind === "audio" ||
+    lower.endsWith(".mp3") ||
+    lower.endsWith(".wav") ||
+    lower.endsWith(".flac") ||
+    lower.endsWith(".ogg") ||
+    lower.endsWith(".m4a")
+  ) {
+    return (
+      <div className="audio-stage">
+        {!compact ? <p className="hint">{filename || alt}</p> : null}
+        <audio controls src={media.url} style={{ width: "100%", maxWidth: 540 }} />
+      </div>
+    );
   }
   if (kind === "video" && compact) {
     return <video src={media.url} muted loop autoPlay playsInline />;

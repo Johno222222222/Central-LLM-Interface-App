@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "central-llm-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "chrono",
  "futures-util",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "central-llm-interface"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.22.1",
  "central-llm-core",

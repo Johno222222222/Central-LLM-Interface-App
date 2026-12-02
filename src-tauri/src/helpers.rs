@@ -279,79 +279,124 @@ pub fn origin_for(settings: &AppSettings, provider: ProviderId) -> String {
     }
 }
 
-pub fn studio_notes(app: &AppHandle, request: &CompletionRequest) -> Vec<String> {
+pub async fn studio_notes(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    settings: &AppSettings,
+    request: &CompletionRequest,
+) -> Vec<String> {
     if request.settings.code || request.settings.desktop {
         return Vec::new();
     }
-    let state = app.state::<AppState>();
-    let Ok(store) = state.store.lock() else {
-        return Vec::new();
+    let (mut notes, kb_chunks, query) = {
+        let state = app.state::<AppState>();
+        let Ok(store) = state.store.lock() else {
+            return Vec::new();
+        };
+        let mut notes = Vec::new();
+        if let Ok(Some(agent)) = store.get_agent(&request.settings.agent_id) {
+            if !agent.prompt.trim().is_empty() {
+                notes.push(agent.prompt);
+            }
+        }
+        if let Ok(personas) = store.list_personas() {
+            if let Some(persona) = personas.into_iter().find(|item| item.id == request.settings.persona_id) {
+                if !persona.prompt.trim().is_empty() {
+                    notes.push(format!("Persona {}:\n{}", persona.name, persona.prompt));
+                }
+            }
+        }
+        let mut facts = store.list_memories("").unwrap_or_default();
+        if !request.settings.agent_id.is_empty() {
+            facts.extend(store.list_memories(&request.settings.agent_id).unwrap_or_default());
+        }
+        let memory = memory_block(&facts);
+        if !memory.is_empty() {
+            notes.push(memory);
+        }
+        let kb_chunks = if !request.settings.kb_collection_id.trim().is_empty() {
+            store.list_chunks(&request.settings.kb_collection_id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let query = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        (notes, kb_chunks, query)
     };
-    let mut notes = Vec::new();
-    if let Ok(Some(agent)) = store.get_agent(&request.settings.agent_id) {
-        if !agent.prompt.trim().is_empty() {
-            notes.push(agent.prompt);
-        }
-    }
-    if let Ok(personas) = store.list_personas() {
-        if let Some(persona) = personas.into_iter().find(|item| item.id == request.settings.persona_id) {
-            if !persona.prompt.trim().is_empty() {
-                notes.push(format!("Persona {}:\n{}", persona.name, persona.prompt));
-            }
-        }
-    }
-    let mut facts = store.list_memories("").unwrap_or_default();
-    if !request.settings.agent_id.is_empty() {
-        facts.extend(store.list_memories(&request.settings.agent_id).unwrap_or_default());
-    }
-    let memory = memory_block(&facts);
-    if !memory.is_empty() {
-        notes.push(memory);
-    }
-    if !request.settings.kb_collection_id.trim().is_empty() {
-        if let Ok(chunks) = store.list_chunks(&request.settings.kb_collection_id) {
-            let query = request
-                .messages
-                .iter()
-                .rev()
-                .find(|message| message.role == "user")
-                .map(|message| message.content.clone())
-                .unwrap_or_default();
-            let hits = rank_chunks(&query, None, &chunks, 4);
-            let block = knowledge_block(&hits);
-            if !block.is_empty() {
-                notes.push(block);
-            }
+    if !kb_chunks.is_empty() && !query.trim().is_empty() {
+        let query_vec = if kb_chunks.iter().any(|chunk| !chunk.embedding.is_empty()) {
+            embed_texts(app, client, settings, std::slice::from_ref(&query))
+                .await
+                .and_then(|mut vectors| vectors.pop())
+        } else {
+            None
+        };
+        let hits = rank_chunks(&query, query_vec.as_deref(), &kb_chunks, 4);
+        let block = knowledge_block(&hits);
+        if !block.is_empty() {
+            notes.push(block);
         }
     }
     notes
 }
 
-pub async fn embed_texts(client: &reqwest::Client, settings: &AppSettings, texts: &[String]) -> Option<Vec<Vec<f32>>> {
+pub async fn embed_texts(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    settings: &AppSettings,
+    texts: &[String],
+) -> Option<Vec<Vec<f32>>> {
     if texts.is_empty() {
         return None;
     }
-    let ollama = settings.ollama_url.trim_end_matches('/');
-    if let Some(vectors) = post_embed(
-        client,
-        &format!("{ollama}/api/embed"),
-        serde_json::json!({ "model": "nomic-embed-text", "input": texts }),
-    )
-    .await
-    {
-        return Some(vectors);
+    if settings.ollama_enabled {
+        let ollama = settings.ollama_url.trim_end_matches('/');
+        if let Some(vectors) = post_embed(
+            client,
+            &format!("{ollama}/api/embed"),
+            serde_json::json!({ "model": "nomic-embed-text", "input": texts }),
+            Duration::from_secs(3),
+        )
+        .await
+        {
+            return Some(vectors);
+        }
     }
-    let origin = origin_for(settings, ProviderId::Local);
-    post_embed(
-        client,
-        &format!("{origin}/v1/embeddings"),
-        serde_json::json!({ "model": "nomic-embed-text", "input": texts }),
-    )
-    .await
+    if !settings.llama_server_url.trim().is_empty() {
+        let origin = origin_for(settings, ProviderId::Local);
+        if let Some(vectors) = post_embed(
+            client,
+            &format!("{origin}/v1/embeddings"),
+            serde_json::json!({ "model": "nomic-embed-text", "input": texts }),
+            Duration::from_secs(6),
+        )
+        .await
+        {
+            return Some(vectors);
+        }
+    }
+    if let Some(gguf) = crate::runtime::find_embedding_gguf(settings) {
+        if let Some(vectors) =
+            crate::runtime::embed_with_local_gguf(app, client, &gguf, texts).await
+        {
+            return Some(vectors);
+        }
+    }
+    None
 }
 
-async fn post_embed(client: &reqwest::Client, url: &str, body: Value) -> Option<Vec<Vec<f32>>> {
-    let response = client.post(url).json(&body).timeout(Duration::from_secs(8)).send().await.ok()?;
+async fn post_embed(
+    client: &reqwest::Client,
+    url: &str,
+    body: Value,
+    timeout: Duration,
+) -> Option<Vec<Vec<f32>>> {
+    let response = client.post(url).json(&body).timeout(timeout).send().await.ok()?;
     if !response.status().is_success() {
         return None;
     }

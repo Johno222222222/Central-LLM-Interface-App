@@ -42,6 +42,7 @@ pub struct AppState {
     pub bench_cancel: Arc<AtomicBool>,
     pub bench_running: Arc<AtomicBool>,
     pub bench_label: Mutex<String>,
+    pub create_cancel: Arc<AtomicBool>,
 }
 
 pub fn run() {
@@ -63,6 +64,14 @@ pub fn run() {
             );
             let store = Store::open(&data.join("studio.db"), &defaults)
                 .map_err(|error| -> Box<dyn std::error::Error> { error.to_string().into() })?;
+            if let Ok(mut saved) = store.get_settings() {
+                let _ = central_llm_core::organize_app_models_dir(std::path::Path::new(&saved.models_dir));
+                let cleaned = central_llm_core::clean_extra_model_dirs(&saved.extra_model_dirs);
+                if cleaned != saved.extra_model_dirs {
+                    saved.extra_model_dirs = cleaned;
+                    let _ = store.save_settings(&saved);
+                }
+            }
             let client = reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(15))
                 .build()
@@ -83,6 +92,7 @@ pub fn run() {
                 bench_cancel: Arc::new(AtomicBool::new(false)),
                 bench_running: Arc::new(AtomicBool::new(false)),
                 bench_label: Mutex::new(String::new()),
+                create_cancel: Arc::new(AtomicBool::new(false)),
             });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -181,11 +191,13 @@ pub fn run() {
             comfy_client::import_workflow,
             comfy_client::list_workflows,
             comfy_client::set_workflow_tags,
+            comfy_client::set_workflow_sub_mode,
             comfy_client::delete_workflow,
             comfy_client::import_workflow_folder,
             comfy_client::move_workflow,
             comfy_client::list_create_runs,
             comfy_client::run_workflow,
+            comfy_client::cancel_create_run,
             comfy_client::install_node_pack,
             comfy_client::preview_media,
             comfy_client::reveal_in_folder,

@@ -88,11 +88,20 @@ fn guard<T>(mutex: &std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>,
 pub fn get_settings(state: State<AppState>) -> Result<AppSettings, String> {
     let store = guard(&state.store)?;
     let mut settings = store.get_settings().map_err(|error| error.to_string())?;
+    let mut dirty = false;
     if settings.comfy_models_dir.trim().is_empty() {
         settings.comfy_models_dir = comfy_models_root(&settings);
         if !settings.comfy_models_dir.trim().is_empty() {
-            let _ = store.save_settings(&settings);
+            dirty = true;
         }
+    }
+    let cleaned = central_llm_core::clean_extra_model_dirs(&settings.extra_model_dirs);
+    if cleaned != settings.extra_model_dirs {
+        settings.extra_model_dirs = cleaned;
+        dirty = true;
+    }
+    if dirty {
+        let _ = store.save_settings(&settings);
     }
     Ok(settings)
 }
@@ -246,6 +255,7 @@ pub async fn list_models(state: State<'_, AppState>) -> Result<Vec<CatalogModel>
     let settings = guard(&state.store)?
         .get_settings()
         .map_err(|error| error.to_string())?;
+    let _ = central_llm_core::organize_app_models_dir(Path::new(&settings.models_dir));
     let overrides = guard(&state.store)?
         .model_context_overrides()
         .unwrap_or_default();
@@ -879,7 +889,7 @@ async fn run_stream(
             }
         }
     }
-    for note in crate::helpers::studio_notes(&app, &request) {
+    for note in crate::helpers::studio_notes(&app, &client, &settings, &request).await {
         request.messages.insert(0, OutgoingMessage::text("system", note));
     }
     if request.settings.code {

@@ -315,7 +315,8 @@ pub fn download_destination(models_dir: &Path, filename: &str) -> Result<PathBuf
     if !name.to_ascii_lowercase().ends_with(".gguf") {
         return Err("Only GGUF files download into the chat models folder.".into());
     }
-    Ok(models_dir.join(name))
+    let kind = crate::gguf_kind(name);
+    Ok(models_dir.join(kind).join(name))
 }
 
 fn path_encode(value: &str) -> String {
@@ -395,6 +396,11 @@ mod tests {
     fn hf_download_stays_inside_the_app_models_folder() {
         let dest = download_destination(Path::new(r"C:\models"), "Qwen/Qwen2.5-7B-Q4_K_M.gguf").unwrap();
         assert_eq!(dest.file_name().unwrap(), "Qwen2.5-7B-Q4_K_M.gguf");
+        assert!(dest.parent().unwrap().ends_with("chat"));
+        let mm = download_destination(Path::new(r"C:\models"), "mmproj-qwen.gguf").unwrap();
+        assert!(mm.parent().unwrap().ends_with("vision"));
+        let emb = download_destination(Path::new(r"C:\models"), "nemotron-3-embed-1b-q4_k_m.gguf").unwrap();
+        assert!(emb.parent().unwrap().ends_with("embedding"));
         assert!(download_destination(Path::new(r"C:\models"), "../secret.txt").is_err());
         let url = hf_resolve_url("Qwen/Qwen2.5-7B-Instruct-GGUF", "qwen2.5-7b-instruct-q4_k_m.gguf").unwrap();
         assert!(url.starts_with("https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/main/"));

@@ -244,7 +244,7 @@ pub async fn index_knowledge(app: AppHandle, collection_id: String, paths: Vec<S
         chunks
     };
     let texts: Vec<String> = chunks.iter().map(|chunk| chunk.text.clone()).collect();
-    if let Some(vectors) = embed_texts(&app.state::<AppState>().client, &settings, &texts).await {
+    if let Some(vectors) = embed_texts(&app, &app.state::<AppState>().client, &settings, &texts).await {
         if vectors.len() == chunks.len() {
             for (chunk, vector) in chunks.iter_mut().zip(vectors) {
                 chunk.embedding = vector;

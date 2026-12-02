@@ -128,8 +128,10 @@ export const api = {
   listWorkflows,
   deleteWorkflow,
   setWorkflowTags,
+  setWorkflowSubMode,
   listCreateRuns,
   runWorkflow,
+  cancelCreateRun,
   installNodePack,
   previewFile,
   previewMedia,
@@ -594,6 +596,20 @@ async function setWorkflowTags(id: string, tags: string[]): Promise<void> {
     return;
   }
   await invoke("set_workflow_tags", { id, tags });
+}
+
+async function setWorkflowSubMode(id: string, subMode: string): Promise<void> {
+  if (!isTauri()) {
+    const workflow = previewWorkflows.find((item) => item.id === id);
+    if (workflow) workflow.subMode = subMode;
+    return;
+  }
+  await invoke("set_workflow_sub_mode", { id, subMode });
+}
+
+async function cancelCreateRun(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("cancel_create_run");
 }
 
 async function listCreateRuns(workflowId: string): Promise<CreateRun[]> {

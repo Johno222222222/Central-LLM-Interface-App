@@ -541,3 +541,170 @@ pub fn validate_origin(value: &str) -> Result<(), String> {
 pub fn attachment_root(data_dir: &Path) -> PathBuf {
     data_dir.join("attachments")
 }
+
+struct TempChildGuard(Option<Child>);
+
+impl Drop for TempChildGuard {
+    fn drop(&mut self) {
+        stop_child(&mut self.0);
+    }
+}
+
+pub fn find_embedding_gguf(settings: &AppSettings) -> Option<PathBuf> {
+    let mut found = Vec::new();
+    collect_embedding_ggufs(Path::new(&settings.models_dir), 3, &mut found);
+    for extra in &settings.extra_model_dirs {
+        let dir = Path::new(extra.trim());
+        if !dir.as_os_str().is_empty() {
+            collect_embedding_ggufs(dir, 3, &mut found);
+        }
+    }
+    found.sort_by_key(|path| {
+        let lower = path
+            .file_name()
+            .and_then(|item| item.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let rank = if lower.contains("nemotron") { 0u8 } else { 1u8 };
+        (rank, lower)
+    });
+    found.into_iter().next()
+}
+
+fn collect_embedding_ggufs(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && depth > 0 {
+            collect_embedding_ggufs(&path, depth - 1, out);
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|item| item.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".gguf") && central_llm_core::embedding_filename(&lower) {
+            out.push(path);
+        }
+    }
+}
+
+pub async fn embed_with_local_gguf(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    model_path: &Path,
+    texts: &[String],
+) -> Option<Vec<Vec<f32>>> {
+    let binary = find_binary(app)?;
+    embed_with_binary_and_model(&binary, client, model_path, texts).await
+}
+
+pub async fn embed_with_binary_and_model(
+    binary: &Path,
+    client: &reqwest::Client,
+    model_path: &Path,
+    texts: &[String],
+) -> Option<Vec<Vec<f32>>> {
+    if texts.is_empty() || !binary.is_file() || !model_path.is_file() {
+        return None;
+    }
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        listener.local_addr().ok()?.port()
+    };
+    let mut command = Command::new(binary);
+    command.env("CUDA_VISIBLE_DEVICES", "");
+    command.args([
+        "-m",
+        &model_path.display().to_string(),
+        "--embedding",
+        "-ngl",
+        "0",
+        "--device",
+        "none",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port.to_string(),
+        "-c",
+        "2048",
+        "-ub",
+        "2048",
+    ]);
+    if let Some(dir) = binary.parent() {
+        command.current_dir(dir);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = spawn_hidden(command).ok()?;
+    let mut guard = TempChildGuard(Some(child));
+    let origin = format!("http://127.0.0.1:{port}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+    let mut ready = false;
+    while std::time::Instant::now() < deadline {
+        if let Some(child) = guard.0.as_mut() {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return None;
+            }
+        }
+        if health_ready(client, &origin).await {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if !ready {
+        return None;
+    }
+    let url = format!("{origin}/v1/embeddings");
+    let mut all = Vec::with_capacity(texts.len());
+    for batch in texts.chunks(16) {
+        let response = client
+            .post(&url)
+            .json(&serde_json::json!({ "input": batch }))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let body: serde_json::Value = response.json().await.ok()?;
+        let rows = body.get("data")?.as_array()?;
+        let mut indexed: Vec<(usize, Vec<f32>)> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(fallback_idx, row)| {
+                let idx = row
+                    .get("index")
+                    .and_then(|item| item.as_u64())
+                    .map(|item| item as usize)
+                    .unwrap_or(fallback_idx);
+                let vec: Vec<f32> = row
+                    .get("embedding")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|item| item.as_f64().map(|n| n as f32))
+                    .collect();
+                if vec.is_empty() {
+                    None
+                } else {
+                    Some((idx, vec))
+                }
+            })
+            .collect();
+        indexed.sort_by_key(|(idx, _)| *idx);
+        if indexed.len() != batch.len() {
+            return None;
+        }
+        for (_, vec) in indexed {
+            all.push(vec);
+        }
+    }
+    drop(guard);
+    Some(all)
+}

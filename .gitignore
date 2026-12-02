@@ -5,5 +5,11 @@ src-tauri/target/
 src-tauri/gen/
 src-tauri/resources/llama/*
 !src-tauri/resources/llama/.gitkeep
+src-tauri/resources/whisper/*
+!src-tauri/resources/whisper/.gitkeep
+src-tauri/resources/piper/*
+!src-tauri/resources/piper/.gitkeep
+src-tauri/resources/audiocpp/*
+!src-tauri/resources/audiocpp/.gitkeep
 *.log
 .DS_Store

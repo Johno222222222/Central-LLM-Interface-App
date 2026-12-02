@@ -97,9 +97,11 @@ pub async fn run_tool(
         "forget" => forget(app, chat_id, &args),
         "search_knowledge" => search_knowledge(
             app,
+            settings,
             chat_id,
             args.get("query").and_then(|item| item.as_str()).unwrap_or(""),
-        ),
+        )
+        .await,
         "files" => files(
             settings,
             args.get("action")
@@ -773,21 +775,37 @@ fn save_fact(app: &AppHandle, agent_id: &str, text: &str) -> String {
     }
 }
 
-fn search_knowledge(app: &AppHandle, chat_id: &str, query: &str) -> String {
-    let state = app.state::<AppState>();
-    let Ok(store) = state.store.lock() else {
-        return "The database is busy.".into();
+async fn search_knowledge(
+    app: &AppHandle,
+    settings: &AppSettings,
+    chat_id: &str,
+    query: &str,
+) -> String {
+    let chunks = {
+        let state = app.state::<AppState>();
+        let Ok(store) = state.store.lock() else {
+            return "The database is busy.".into();
+        };
+        let Ok(chat) = store.get_chat(chat_id) else {
+            return "No knowledge collection is attached.".into();
+        };
+        if chat.settings.kb_collection_id.is_empty() {
+            return "No knowledge collection is attached.".into();
+        }
+        match store.list_chunks(&chat.settings.kb_collection_id) {
+            Ok(chunks) => chunks,
+            Err(_) => return "That collection could not be read.".into(),
+        }
     };
-    let Ok(chat) = store.get_chat(chat_id) else {
-        return "No knowledge collection is attached.".into();
+    let query_vec = if chunks.iter().any(|chunk| !chunk.embedding.is_empty()) && !query.trim().is_empty() {
+        let client = app.state::<AppState>().client.clone();
+        crate::helpers::embed_texts(app, &client, settings, &[query.to_string()])
+            .await
+            .and_then(|mut vectors| vectors.pop())
+    } else {
+        None
     };
-    if chat.settings.kb_collection_id.is_empty() {
-        return "No knowledge collection is attached.".into();
-    }
-    let Ok(chunks) = store.list_chunks(&chat.settings.kb_collection_id) else {
-        return "That collection could not be read.".into();
-    };
-    let hits = rank_chunks(query, None, &chunks, 4);
+    let hits = rank_chunks(query, query_vec.as_deref(), &chunks, 4);
     if hits.is_empty() {
         "Nothing in the collection matched.".into()
     } else {

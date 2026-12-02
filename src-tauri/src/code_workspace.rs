@@ -204,15 +204,50 @@ pub fn project_brief(root: &Path, budget_chars: usize) -> String {
 }
 
 fn project_rank(root: &Path, path: &Path) -> (u8, String) {
-    let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-    let rank = if relative.ends_with(".uproject") {
+    let relative = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let file_name = relative.rsplit('/').next().unwrap_or(&relative);
+    let rank = if relative.ends_with(".uproject")
+        || relative.ends_with(".uplugin")
+        || matches!(
+            file_name,
+            "cargo.toml" | "package.json" | "pyproject.toml" | "tauri.conf.json" | "readme.md"
+        )
+    {
         0
-    } else if relative.ends_with(".build.cs") || relative.ends_with(".target.cs") {
+    } else if relative.ends_with(".build.cs")
+        || relative.ends_with(".target.cs")
+        || matches!(file_name, "tsconfig.json" | "vite.config.ts" | "vite.config.js")
+    {
         1
-    } else if relative.ends_with(".h") || relative.ends_with(".hpp") {
+    } else if relative.ends_with(".h")
+        || relative.ends_with(".hpp")
+        || matches!(
+            file_name,
+            "lib.rs" | "main.rs" | "types.rs" | "types.ts" | "app.tsx" | "main.tsx"
+        )
+    {
         2
-    } else {
+    } else if relative.ends_with(".rs")
+        || relative.ends_with(".ts")
+        || relative.ends_with(".tsx")
+        || relative.ends_with(".py")
+        || relative.ends_with(".cpp")
+        || relative.ends_with(".cc")
+        || relative.ends_with(".c")
+        || relative.ends_with(".cs")
+        || relative.ends_with(".js")
+        || relative.ends_with(".jsx")
+        || relative.ends_with(".ps1")
+        || relative.ends_with(".sql")
+    {
         3
+    } else {
+        4
     };
     (rank, relative)
 }
@@ -236,13 +271,43 @@ fn collect_project_files(root: &Path, dir: &Path, depth: u32, out: &mut Vec<Path
             continue;
         }
         let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "cargo.lock"
+        ) {
+            continue;
+        }
         let wanted = lower.ends_with(".uproject")
+            || lower.ends_with(".uplugin")
             || lower.ends_with(".build.cs")
             || lower.ends_with(".target.cs")
             || lower.ends_with(".h")
+            || lower.ends_with(".hh")
             || lower.ends_with(".hpp")
+            || lower.ends_with(".c")
+            || lower.ends_with(".cc")
             || lower.ends_with(".cpp")
-            || lower.ends_with(".cs");
+            || lower.ends_with(".cs")
+            || lower.ends_with(".usf")
+            || lower.ends_with(".ush")
+            || lower.ends_with(".rs")
+            || lower.ends_with(".toml")
+            || lower.ends_with(".ts")
+            || lower.ends_with(".tsx")
+            || lower.ends_with(".js")
+            || lower.ends_with(".jsx")
+            || lower.ends_with(".mjs")
+            || lower.ends_with(".cjs")
+            || lower.ends_with(".py")
+            || lower.ends_with(".json")
+            || lower.ends_with(".md")
+            || lower.ends_with(".yaml")
+            || lower.ends_with(".yml")
+            || lower.ends_with(".ps1")
+            || lower.ends_with(".sh")
+            || lower.ends_with(".sql")
+            || lower.ends_with(".html")
+            || lower.ends_with(".css");
         if wanted {
             out.push(path);
         }
@@ -553,6 +618,30 @@ mod tests {
         assert!(!brief.contains("should be skipped"));
         assert!(!brief.contains("Hero.uasset"));
     }
+
+    #[test]
+    fn a_polyglot_rust_and_ts_project_brief_lists_manifests_and_sources() {
+        let dir = std::env::temp_dir().join(format!("cllm-poly-brief-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(dir.join("package.json"), "{\"name\":\"demo\"}\n").unwrap();
+        fs::write(dir.join("package-lock.json"), "{\"lockfileVersion\":3}\n").unwrap();
+        fs::write(dir.join("src").join("main.rs"), "fn main() { println!(\"ok\"); }\n").unwrap();
+        fs::write(dir.join("src").join("App.tsx"), "export function App() { return null; }\n").unwrap();
+        fs::write(dir.join("scripts").join("run.py"), "def run_task():\n    return 42\n").unwrap();
+        fs::write(dir.join("scripts").join("deploy.ps1"), "Write-Host 'hi'\n").unwrap();
+        let brief = project_brief(&dir, 20_000);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(brief.contains("Cargo.toml"));
+        assert!(brief.contains("package.json"));
+        assert!(brief.contains("src/main.rs"));
+        assert!(brief.contains("src/App.tsx"));
+        assert!(brief.contains("scripts/run.py"));
+        assert!(brief.contains("scripts/deploy.ps1"));
+        assert!(!brief.contains("package-lock.json"));
+    }
 }
 
 fn is_text_name(name: &str) -> bool {
@@ -569,4 +658,21 @@ fn is_text_name(name: &str) -> bool {
         && !lower.ends_with(".zip")
         && !lower.ends_with(".mp4")
         && !lower.ends_with(".wasm")
+        && !lower.ends_with(".uasset")
+        && !lower.ends_with(".umap")
+        && !lower.ends_with(".glb")
+        && !lower.ends_with(".spz")
+        && !lower.ends_with(".ply")
+        && !lower.ends_with(".mp3")
+        && !lower.ends_with(".wav")
+        && !lower.ends_with(".flac")
+        && !lower.ends_with(".safetensors")
+        && !lower.ends_with(".pt")
+        && !lower.ends_with(".pth")
+        && !lower.ends_with(".onnx")
+        && !lower.ends_with(".db")
+        && !lower.ends_with(".sqlite")
+        && !lower.ends_with(".pdb")
+        && !lower.ends_with(".obj")
+        && !lower.ends_with(".pch")
 }

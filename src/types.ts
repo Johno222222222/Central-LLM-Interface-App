@@ -294,6 +294,7 @@ export interface StoredWorkflow {
   name: string;
   format: string;
   kind: CreateKind | string;
+  subMode?: string;
   tags: string[];
   inputs: WorkflowInput[];
   outputs: WorkflowOutput[];
@@ -334,6 +335,8 @@ export interface ComfyStatus {
   connected: boolean;
   detail: string;
   nodeCount: number;
+  inputDir?: string;
+  outputDir?: string;
 }
 
 export interface CreateProgress {

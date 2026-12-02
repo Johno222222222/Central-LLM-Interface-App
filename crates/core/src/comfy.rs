@@ -52,6 +52,8 @@ pub struct StoredWorkflow {
     pub name: String,
     pub format: String,
     pub kind: String,
+    #[serde(default)]
+    pub sub_mode: String,
     pub tags: Vec<String>,
     pub inputs: Vec<WorkflowInput>,
     pub outputs: Vec<WorkflowOutput>,
@@ -62,6 +64,65 @@ pub struct StoredWorkflow {
     pub created_at: String,
     #[serde(default)]
     pub sort_order: i64,
+}
+
+pub fn infer_workflow_sub_mode(kind: &str, name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    match kind {
+        "image" => {
+            if lower.contains("upscale") || lower.contains("seedvr") {
+                "upscale"
+            } else if lower.contains("background remove")
+                || lower.contains("rembg")
+                || lower.contains("cutout")
+                || lower.contains("segment")
+            {
+                "cutout"
+            } else if lower.contains("pose")
+                || lower.contains("sdpose")
+                || lower.contains("depth")
+                || lower.contains("moge")
+                || lower.contains("geometry")
+            {
+                "pose"
+            } else if lower.contains("edit") || lower.contains("inpaint") {
+                "edit"
+            } else {
+                "generate"
+            }
+        }
+        "video" => {
+            if lower.contains("upscale")
+                || lower.contains("seedvr")
+                || lower.contains("interpolat")
+                || lower.contains("frame net")
+            {
+                "upscale"
+            } else if lower.contains("inpaint")
+                || lower.contains("segment")
+                || lower.contains("sam3")
+            {
+                "inpaint"
+            } else if lower.contains("motion transfer")
+                || lower.contains("control")
+                || lower.contains("pose")
+                || lower.contains("sdpose")
+            {
+                "control"
+            } else {
+                "generate"
+            }
+        }
+        "music" => "generate",
+        "3d" => {
+            if lower.contains("splat") || lower.contains("spz") || lower.contains("gaussian") {
+                "splat"
+            } else {
+                "mesh"
+            }
+        }
+        _ => "generate",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -553,6 +614,8 @@ fn output_kind(class_type: &str) -> Option<&'static str> {
     let name = class_type.to_ascii_lowercase();
     if name.contains("glb")
         || name.contains("gltf")
+        || name.contains("splat")
+        || name.contains("spz")
         || name.contains("save3d")
         || name.contains("savemesh")
         || (name.contains("mesh") && name.contains("save"))

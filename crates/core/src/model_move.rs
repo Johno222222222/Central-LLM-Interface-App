@@ -25,13 +25,68 @@ pub fn gguf_kind(name: &str) -> &'static str {
     let lower = name.to_ascii_lowercase();
     if lower.contains("mmproj") || lower.contains("clip") {
         "vision"
-    } else if lower.contains("embed") || lower.contains("nomic") {
+    } else if crate::embedding_filename(&lower) || lower.contains("nomic") {
         "embedding"
     } else if lower.contains("chatterbox") || lower.contains("tts") || lower.contains("whisper") {
         "voice"
     } else {
         "chat"
     }
+}
+
+/// Idempotently sort loose `.gguf` files in the root of `models_dir` into
+/// `chat/`, `vision/`, `embedding/`, and `voice/` subfolders using same-drive `fs::rename`.
+pub fn organize_app_models_dir(models_dir: &Path) -> Result<Vec<PlannedFile>, String> {
+    let Ok(entries) = fs::read_dir(models_dir) else {
+        return Ok(Vec::new());
+    };
+    let mut moved = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|item| item.to_str()) else {
+            continue;
+        };
+        if !name.to_ascii_lowercase().ends_with(".gguf") {
+            continue;
+        }
+        let kind = gguf_kind(name);
+        let dest_dir = models_dir.join(kind);
+        let dest = dest_dir.join(name);
+        if dest.exists() {
+            continue;
+        }
+        fs::create_dir_all(&dest_dir).map_err(|error| error.to_string())?;
+        let bytes = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+        if fs::rename(&path, &dest).is_err() {
+            fs::copy(&path, &dest).map_err(|error| error.to_string())?;
+            fs::remove_file(&path).map_err(|error| error.to_string())?;
+        }
+        moved.push(PlannedFile {
+            from: path.display().to_string(),
+            to: dest.display().to_string(),
+            bytes,
+            kind: kind.into(),
+        });
+    }
+    Ok(moved)
+}
+
+/// Remove non-GGUF Ollama blob store directories from `extra_model_dirs`
+/// since Ollama models are already read directly via `/api/tags`.
+pub fn clean_extra_model_dirs(extra: &[String]) -> Vec<String> {
+    extra
+        .iter()
+        .filter(|dir| {
+            let n = norm(dir);
+            !n.ends_with("/appdata/local/ollama")
+                && !n.ends_with("/.ollama/models")
+                && !n.ends_with("/ollama/models")
+        })
+        .cloned()
+        .collect()
 }
 
 pub fn inventory(root: &Path) -> Vec<(PathBuf, u64)> {
@@ -205,6 +260,32 @@ mod tests {
         assert_eq!(left[0].bytes, 0);
         delete_folders(&[lu.clone()]).unwrap();
         assert!(!lu.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn organize_app_models_dir_sorts_root_ggufs_idempotently_and_cleans_ollama_dir() {
+        let root = std::env::temp_dir().join(format!("app-sort-{}", uuid::Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("Qwen3.5-9B.Q4_K_M.gguf"), b"chat").unwrap();
+        fs::write(root.join("Agents-A1-4B-mmproj.gguf"), b"vision").unwrap();
+        fs::write(root.join("nemotron-3-embed-1b-q4_k_m.gguf"), b"embed").unwrap();
+
+        let first = organize_app_models_dir(&root).unwrap();
+        assert_eq!(first.len(), 3);
+        assert!(root.join("chat").join("Qwen3.5-9B.Q4_K_M.gguf").is_file());
+        assert!(root.join("vision").join("Agents-A1-4B-mmproj.gguf").is_file());
+        assert!(root.join("embedding").join("nemotron-3-embed-1b-q4_k_m.gguf").is_file());
+
+        let second = organize_app_models_dir(&root).unwrap();
+        assert!(second.is_empty());
+
+        let cleaned = clean_extra_model_dirs(&[
+            r"C:\Users\borna\AppData\Local\Ollama".into(),
+            r"D:\CustomGGUFs".into(),
+        ]);
+        assert_eq!(cleaned, vec![r"D:\CustomGGUFs".to_string()]);
         let _ = fs::remove_dir_all(&root);
     }
 }

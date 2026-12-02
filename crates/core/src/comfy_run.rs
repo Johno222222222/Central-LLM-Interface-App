@@ -50,6 +50,7 @@ pub struct OutputPick {
 /// Choose what Create should show from a `/history/{prompt_id}` entry.
 pub fn pick_outputs(entry: &Value) -> OutputPick {
     let outputs = entry.get("outputs").unwrap_or(entry);
+    let input_names = prompt_input_basenames(entry);
     let mut found = Vec::new();
     if let Some(map) = outputs.as_object() {
         for (node_id, node_out) in map {
@@ -57,7 +58,16 @@ pub fn pick_outputs(entry: &Value) -> OutputPick {
             collect_node_files(node_id, &class_type, node_out, &mut found);
         }
     }
-    found.retain(|file| !file.folder_type.eq_ignore_ascii_case("input"));
+    found.retain(|file| {
+        if file.folder_type.eq_ignore_ascii_case("input") {
+            return false;
+        }
+        let is_save_node = node_rank(&file.class_type) <= 3;
+        if !is_save_node && input_names.contains(&file.filename.to_ascii_lowercase()) {
+            return false;
+        }
+        true
+    });
     found.sort_by(|a, b| {
         (a.node_id.as_str(), a.filename.as_str(), a.subfolder.as_str(), a.folder_type.as_str())
             .cmp(&(b.node_id.as_str(), b.filename.as_str(), b.subfolder.as_str(), b.folder_type.as_str()))
@@ -66,12 +76,76 @@ pub fn pick_outputs(entry: &Value) -> OutputPick {
     let (mut saved, temps): (Vec<_>, Vec<_>) = found
         .into_iter()
         .partition(|file| !file.folder_type.eq_ignore_ascii_case("temp"));
-    if saved.is_empty() {
-        saved = temps.clone();
+    let promoted_temps = saved.is_empty();
+    if promoted_temps {
+        let has_rich = temps
+            .iter()
+            .any(|file| matches!(file.kind.as_str(), "3d" | "video" | "audio"));
+        saved = if has_rich {
+            temps
+                .iter()
+                .filter(|file| file.kind != "image")
+                .cloned()
+                .collect()
+        } else {
+            temps.clone()
+        };
     }
-    let finals = order_finals(saved);
+    let mut finals = order_finals(saved);
+    if promoted_temps && finals.iter().all(|file| file.kind == "image") && finals.len() > 12 {
+        finals.truncate(12);
+    }
     let progress = temps.into_iter().min_by_key(|file| (node_rank(&file.class_type), kind_rank(&file.kind)));
     OutputPick { finals, progress }
+}
+
+fn prompt_input_basenames(entry: &Value) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    let prompt = entry
+        .get("prompt")
+        .and_then(|item| item.get(2))
+        .or_else(|| entry.get("prompt"));
+    let Some(nodes) = prompt.and_then(|item| item.as_object()) else {
+        return names;
+    };
+    for node in nodes.values() {
+        let Some(inputs) = node.get("inputs").and_then(|item| item.as_object()) else {
+            continue;
+        };
+        for value in inputs.values() {
+            collect_input_media_names(value, &mut names);
+        }
+    }
+    names
+}
+
+fn collect_input_media_names(value: &Value, out: &mut std::collections::HashSet<String>) {
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if known_extension(trimmed) {
+                let base = trimmed
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(trimmed)
+                    .to_ascii_lowercase();
+                if !base.is_empty() {
+                    out.insert(base);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_input_media_names(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                collect_input_media_names(item, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn order_finals(mut files: Vec<PickedOutput>) -> Vec<PickedOutput> {
@@ -322,6 +396,57 @@ pub fn folders_from_system_stats(body: &str) -> ComfyFolders {
         })
         .unwrap_or_default();
     let (input_dir, output_dir) = folders_from_argv(&argv);
+    ComfyFolders { input_dir, output_dir }
+}
+
+/// Resolve ComfyUI Desktop `ComfyUI-Shared/input` and `ComfyUI-Shared/output`
+/// whenever `/system_stats` did not supply them (e.g. while Desktop is offline).
+pub fn detect_comfy_shared_dirs(comfy_path: &std::path::Path, stats: &ComfyFolders) -> ComfyFolders {
+    let mut input_dir = stats.input_dir.trim().to_string();
+    let mut output_dir = stats.output_dir.trim().to_string();
+    let mut shared_roots = Vec::new();
+    for ancestor in comfy_path.ancestors() {
+        let candidate = ancestor.join("ComfyUI-Shared");
+        if candidate.is_dir() && !shared_roots.iter().any(|item| item == &candidate) {
+            shared_roots.push(candidate);
+        }
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let candidate = std::path::PathBuf::from(local_app_data)
+            .join("Comfy-Desktop")
+            .join("ComfyUI-Shared");
+        if candidate.is_dir() && !shared_roots.iter().any(|item| item == &candidate) {
+            shared_roots.push(candidate);
+        }
+    }
+    if input_dir.is_empty() {
+        if let Some(found) = shared_roots
+            .iter()
+            .map(|root| root.join("input"))
+            .find(|dir| dir.is_dir())
+        {
+            input_dir = found.display().to_string();
+        } else {
+            let local = comfy_path.join("input");
+            if local.is_dir() {
+                input_dir = local.display().to_string();
+            }
+        }
+    }
+    if output_dir.is_empty() {
+        if let Some(found) = shared_roots
+            .iter()
+            .map(|root| root.join("output"))
+            .find(|dir| dir.is_dir())
+        {
+            output_dir = found.display().to_string();
+        } else {
+            let local = comfy_path.join("output");
+            if local.is_dir() {
+                output_dir = local.display().to_string();
+            }
+        }
+    }
     ComfyFolders { input_dir, output_dir }
 }
 
@@ -645,5 +770,64 @@ mod tests {
     fn sentences_split_on_punctuation() {
         let lines = speech_sentences("Hello there. How are you? Fine!");
         assert_eq!(lines, vec!["Hello there.", "How are you?", "Fine!"]);
+    }
+
+    #[test]
+    fn subgraph_input_video_is_excluded_and_temp_video_wins_over_frame_dumps() {
+        let mut frame_images = Vec::new();
+        for index in 1..=25 {
+            frame_images.push(json!({
+                "filename": format!("ComfyUI_temp_pose_{index:05}_.png"),
+                "subfolder": "",
+                "type": "temp"
+            }));
+        }
+        let entry = prompt(
+            json!({
+                "167:10": {"class_type": "SubgraphVideoReader", "inputs": {"file": "snowboarder.mp4"}},
+                "167:49": {"class_type": "PreviewVideo"}
+            }),
+            json!({
+                "167:10": {"videos": ["snowboarder.mp4"]},
+                "167:48": {"images": frame_images},
+                "167:49": {"gifs": [{"filename": "sam3_result.mp4", "subfolder": "", "type": "temp"}]}
+            }),
+        );
+        let pick = pick_outputs(&entry);
+        assert_eq!(pick.finals.len(), 1);
+        assert_eq!(pick.finals[0].filename, "sam3_result.mp4");
+        assert_eq!(pick.finals[0].folder_type, "temp");
+        assert!(pick.finals.iter().all(|file| file.filename != "snowboarder.mp4"));
+
+        let mut many_frames = Vec::new();
+        for index in 1..=20 {
+            many_frames.push(json!({
+                "filename": format!("frame_{index:05}.png"),
+                "subfolder": "",
+                "type": "temp"
+            }));
+        }
+        let frames_only = prompt(
+            json!({"3": {"class_type": "PreviewImage"}}),
+            json!({"3": {"images": many_frames}}),
+        );
+        let pick_frames = pick_outputs(&frames_only);
+        assert_eq!(pick_frames.finals.len(), 12);
+    }
+
+    #[test]
+    fn detect_comfy_shared_dirs_finds_desktop_shared_folders() {
+        let root = std::env::temp_dir().join(format!("cllm-comfy-shared-{}", uuid::Uuid::new_v4()));
+        let install = root.join("Comfy-Desktop").join("ComfyUI-Installs").join("ComfyUI").join("ComfyUI");
+        let shared_in = root.join("Comfy-Desktop").join("ComfyUI-Shared").join("input");
+        let shared_out = root.join("Comfy-Desktop").join("ComfyUI-Shared").join("output");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&shared_in).unwrap();
+        std::fs::create_dir_all(&shared_out).unwrap();
+        let empty = ComfyFolders { input_dir: String::new(), output_dir: String::new() };
+        let resolved = detect_comfy_shared_dirs(&install, &empty);
+        assert_eq!(resolved.input_dir, shared_in.display().to_string());
+        assert_eq!(resolved.output_dir, shared_out.display().to_string());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

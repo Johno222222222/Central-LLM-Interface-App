@@ -44,9 +44,9 @@ pub use benchmark::{
     BENCH_TASKS,
 };
 pub use comfy::{
-    batch_warning, build_prompt, kind_from_class_types, missing_class_types, parse_workflow,
-    parse_workflow_with_info, CreateOutput, CreateRun, InputTarget, InputValue, ParsedWorkflow,
-    StoredWorkflow, WorkflowInput, WorkflowOutput,
+    batch_warning, build_prompt, infer_workflow_sub_mode, kind_from_class_types,
+    missing_class_types, parse_workflow, parse_workflow_with_info, CreateOutput, CreateRun,
+    InputTarget, InputValue, ParsedWorkflow, StoredWorkflow, WorkflowInput, WorkflowOutput,
 };
 pub use comfy_convert::{
     apply_prompt_overrides, class_types_of_prompt, explain_queue_error, form_from_api_prompt,
@@ -58,9 +58,10 @@ pub use comfy_models::{
 };
 pub use code_edit::{apply_hunks, unified_diff, workspace_file, DiffHunk, DiffLine};
 pub use comfy_run::{
-    failure_from_history, folders_from_argv, folders_from_system_stats, friendly_execution_error,
-    history_failed, history_finished, media_kind, pick_outputs, speech_sentences, view_ref_from_source,
-    view_url, ComfyFolders, OutputPick, PickedOutput, RunFailure, ViewRef,
+    detect_comfy_shared_dirs, failure_from_history, folders_from_argv, folders_from_system_stats,
+    friendly_execution_error, history_failed, history_finished, media_kind, pick_outputs,
+    speech_sentences, view_ref_from_source, view_url, ComfyFolders, OutputPick, PickedOutput,
+    RunFailure, ViewRef,
 };
 pub use db::{new_id, new_message, now_stamp, Store};
 pub use desktop::{
@@ -80,8 +81,8 @@ pub use memory::{
     ChatSearchHit, MemoryFact, Persona, RememberChoice,
 };
 pub use model_move::{
-    apply_move, delete_folders, folder_bytes, gguf_kind, inventory, leftovers, plan_move,
-    without_sources, FolderSize, PlannedFile,
+    apply_move, clean_extra_model_dirs, delete_folders, folder_bytes, gguf_kind, inventory,
+    leftovers, organize_app_models_dir, plan_move, without_sources, FolderSize, PlannedFile,
 };
 pub use plugins::{
     approval_label, approval_of, chat_addons, eval_math, format_weather, needs_each_call, plugin_rows,
@@ -90,11 +91,12 @@ pub use plugins::{
 pub use llama::{bundled_origin, llama_command_args, LlamaLaunch, DEFAULT_PORT, VRAM_MARGIN_MIB};
 pub use models::{
     catalog_from_ids, clamp_context_step, collect_projectors, context_ceiling,
-    default_context_limit, detect_lu_model_folder, family_for_model_id, family_from_filename,
-    fit_local_models, hosted_catalog, incomplete_model_error, is_chat_gguf, loaded_ids, looks_like_vision,
-    model_error_summary, model_error_text, model_tags, INCOMPLETE_MODEL,
-    pair_mmproj, parse_model_list, parse_router_models, scan_all_model_dirs, scan_gguf_dir,
-    select_model_ids, suggest_context, write_models_preset, CONTEXT_STEPS, DEFAULT_VRAM_BYTES,
+    default_context_limit, detect_lu_model_folder, embedding_filename, family_for_model_id,
+    family_from_filename, fit_local_models, hosted_catalog, incomplete_model_error, is_chat_gguf,
+    loaded_ids, looks_like_vision, model_error_summary, model_error_text, model_tags,
+    INCOMPLETE_MODEL, pair_mmproj, parse_model_list, parse_router_models, scan_all_model_dirs,
+    scan_gguf_dir, select_model_ids, suggest_context, write_models_preset, CONTEXT_STEPS,
+    DEFAULT_VRAM_BYTES,
 };
 pub use providers::{
     build_body, build_headers, completion_url, default_origin, friendly_http_error,

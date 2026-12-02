@@ -97,13 +97,14 @@ pub fn model_tags(
 
 /// A filename that is an embedding model. `e5-` must be its own token, so
 /// `fable5-composer` is not an embedding.
-fn embedding_filename(name: &str) -> bool {
-    let padded = format!("-{name}-").replace(['_', '.'], "-");
+pub fn embedding_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let padded = format!("-{lower}-").replace(['_', '.'], "-");
     padded.contains("-e5-")
         || padded.contains("-bge-")
         || padded.contains("-embed-")
         || padded.contains("-embedding-")
-        || name.contains("nomic-embed")
+        || lower.contains("nomic-embed")
 }
 
 /// Chat GGUFs can be loaded by llama-server. TTS, projectors, and embedding files cannot.
@@ -114,6 +115,9 @@ pub fn is_chat_gguf(architecture: Option<&str>, name: &str, has_chat_template: b
     }
     let arch = architecture.unwrap_or("").to_ascii_lowercase();
     let name_l = name.to_ascii_lowercase();
+    if embedding_filename(&name_l) {
+        return false;
+    }
     const NON_CHAT: &[&str] = &[
         "chatterbox",
         "whisper",
@@ -138,7 +142,7 @@ pub fn is_chat_gguf(architecture: Option<&str>, name: &str, has_chat_template: b
     if CHAT_ARCH.iter().any(|token| arch.contains(token)) || has_chat_template {
         return true;
     }
-    !embedding_filename(&name_l)
+    true
 }
 
 pub fn is_projector_name(name: &str, architecture: Option<&str>) -> bool {
@@ -188,6 +192,7 @@ pub fn family_from_filename(name: &str) -> String {
         ("smollm", "SmolLM"),
         ("stablelm", "StableLM"),
         ("kimi", "Kimi"),
+        ("nemotron", "Nemotron"),
     ];
     for (needle, label) in FAMILIES {
         if n.contains(needle) {
@@ -900,15 +905,17 @@ pub fn pair_mmproj(model_path: &str, projectors: &[String]) -> Option<String> {
             && key.len() >= 8
             && (key.contains(&model_key) || model_key.contains(&key));
         let prefix = shared_prefix(&model_key, &key);
-        let same_dir = path.parent() == model_dir;
-        if !same_family && !(prefix >= 12 && same_dir) {
+        let same_root = path.parent() == model_dir
+            || (path.parent().and_then(Path::parent).is_some()
+                && path.parent().and_then(Path::parent) == model_dir.and_then(Path::parent));
+        if !same_family && !(prefix >= 12 && same_root) {
             continue;
         }
         let mut score = prefix as i32;
         if same_family {
             score += 40;
         }
-        if same_dir {
+        if same_root {
             score += 15;
         }
         if model_size.is_some() && model_size == projector_size {
@@ -1299,5 +1306,29 @@ mod tests {
         assert!(text.contains("Qwen3.5-9B.Q4_K_M.gguf"));
         assert!(!text.contains("chatterbox"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nemotron_embed_is_not_chat_even_with_mistral_arch_and_mmproj_pairs_across_subfolders() {
+        assert!(!is_chat_gguf(
+            Some("mistral3"),
+            "nemotron-3-embed-1b-q4_k_m.gguf",
+            false
+        ));
+        assert!(!is_chat_gguf(
+            Some("nemotron"),
+            "nemotron-3-embed-1b-q4_k_m.gguf",
+            true
+        ));
+        assert_eq!(family_from_filename("nemotron-3-embed-1b-q4_k_m.gguf"), "Nemotron");
+        let tags = model_tags("nemotron-3-embed-1b-q4_k_m.gguf", 750_000_000, &[], false);
+        assert!(tags.iter().any(|tag| tag == "Embedding"));
+
+        let chat_model = r"C:\models\chat\Agents-A1-4B-Q4_K_M.gguf";
+        let vision_mmproj = r"C:\models\vision\Agents-A1-4B-mmproj.gguf";
+        assert_eq!(
+            pair_mmproj(chat_model, &[vision_mmproj.into()]).as_deref(),
+            Some(vision_mmproj)
+        );
     }
 }
