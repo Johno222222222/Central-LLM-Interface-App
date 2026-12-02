@@ -1,9 +1,32 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { previewAgents, previewHash } from "../lib/studioPreview";
+import { usePopoverDismiss } from "../lib/usePopoverDismiss";
 import type { AgentProfile } from "../types";
 
-const TOOL_NAMES = ["web_search", "files", "shell", "calculator", "weather", "search_knowledge"];
+const TOOL_NAMES = [
+  "comfy",
+  "code",
+  "mcp",
+  "web_search",
+  "web_fetch",
+  "files",
+  "shell",
+  "calculator",
+  "weather",
+  "search_knowledge",
+];
+
+function emptyDraft(): AgentProfile {
+  return {
+    id: "",
+    name: "",
+    modelId: "",
+    provider: "local",
+    prompt: "",
+    tools: [],
+  };
+}
 
 export function AgentMenu({
   agentId,
@@ -16,14 +39,12 @@ export function AgentMenu({
 }) {
   const [open, setOpen] = useState(previewHash() === "agent-preview");
   const [agents, setAgents] = useState<AgentProfile[]>(() => (previewHash() === "agent-preview" ? previewAgents : []));
-  const [draft, setDraft] = useState<AgentProfile>({
-    id: "",
-    name: "",
-    modelId: "",
-    provider: "local",
-    prompt: "",
-    tools: ["calculator"],
-  });
+  const [draft, setDraft] = useState<AgentProfile>(emptyDraft);
+  const [notice, setNotice] = useState("");
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+
+  usePopoverDismiss([btnRef, popRef], open, () => setOpen(false));
 
   useEffect(() => {
     void api.listAgents().then(setAgents).catch(() => setAgents([]));
@@ -32,30 +53,77 @@ export function AgentMenu({
   const selected = agents.find((agent) => agent.id === agentId);
 
   async function save() {
-    if (!draft.name.trim()) return;
-    const saved = await api.saveAgent({ ...draft, name: draft.name.trim() });
-    setAgents(await api.listAgents());
-    onChange(saved.id);
-    setDraft({ id: "", name: "", modelId: "", provider: "local", prompt: "", tools: ["calculator"] });
+    setNotice("");
+    if (!draft.name.trim()) {
+      if (agentId) {
+        setOpen(false);
+        return;
+      }
+      setNotice("Enter an agent name first, or click Close.");
+      return;
+    }
+    try {
+      const saved = await api.saveAgent({ ...draft, name: draft.name.trim() });
+      setAgents(await api.listAgents());
+      onChange(saved.id);
+      setDraft(emptyDraft());
+      setOpen(false);
+    } catch (reason) {
+      setNotice(typeof reason === "string" ? reason : reason instanceof Error ? reason.message : "Could not save agent.");
+    }
+  }
+
+  async function remove() {
+    if (!agentId) return;
+    setNotice("");
+    try {
+      await api.deleteAgent(agentId);
+      setAgents(await api.listAgents());
+      onChange("");
+      setDraft(emptyDraft());
+      setOpen(false);
+    } catch (reason) {
+      setNotice(typeof reason === "string" ? reason : reason instanceof Error ? reason.message : "Could not delete agent.");
+    }
   }
 
   return (
     <>
-      <button type="button" className={agentId ? "chip on" : "chip"} disabled={disabled} onClick={() => setOpen((value) => !value)}>
+      <button
+        ref={btnRef}
+        type="button"
+        className={agentId ? "chip on" : "chip"}
+        disabled={disabled}
+        onClick={() => setOpen((value) => !value)}
+      >
         {selected ? selected.name : "Agent"}
       </button>
       {open ? (
-        <div className="popover tools-menu" role="dialog" aria-label="Agents">
+        <div ref={popRef} className="popover tools-menu" role="dialog" aria-label="Agents">
           {agents.map((agent) => (
-            <button
-              key={agent.id}
-              type="button"
-              className={agent.id === agentId ? "choice on" : "choice"}
-              onClick={() => onChange(agent.id === agentId ? "" : agent.id)}
-            >
-              {agent.name}
-              <small>{agent.modelId || "Current model"}</small>
-            </button>
+            <div key={agent.id} className="choice-row">
+              <button
+                type="button"
+                className={agent.id === agentId ? "choice on" : "choice"}
+                onClick={() => {
+                  onChange(agent.id === agentId ? "" : agent.id);
+                  setOpen(false);
+                }}
+              >
+                {agent.name}
+                <small>{agent.modelId || "Current model"}</small>
+              </button>
+              <button
+                type="button"
+                className="secondary row-btn"
+                onClick={() => {
+                  setDraft({ ...agent });
+                  setNotice("");
+                }}
+              >
+                Edit
+              </button>
+            </div>
           ))}
           <label className="field">
             Name
@@ -69,6 +137,7 @@ export function AgentMenu({
             System prompt
             <textarea aria-label="Agent prompt" rows={3} value={draft.prompt} onChange={(event) => setDraft({ ...draft, prompt: event.target.value })} />
           </label>
+          <p className="hint">Leave tools unchecked to allow every tool enabled in the chat, or check specific tools to restrict this agent.</p>
           <div className="choice-row">
             {TOOL_NAMES.map((name) => (
               <label key={name} className="check">
@@ -86,6 +155,7 @@ export function AgentMenu({
               </label>
             ))}
           </div>
+          {notice ? <p className="hint">{notice}</p> : null}
           <div className="choice-row">
             <button type="button" className="primary" onClick={() => void save()}>
               Save
@@ -94,12 +164,12 @@ export function AgentMenu({
               type="button"
               className="secondary"
               disabled={!agentId}
-              onClick={() => {
-                void api.deleteAgent(agentId).then(() => api.listAgents().then(setAgents));
-                onChange("");
-              }}
+              onClick={() => void remove()}
             >
               Delete
+            </button>
+            <button type="button" className="secondary" onClick={() => setOpen(false)}>
+              Close
             </button>
           </div>
         </div>

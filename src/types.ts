@@ -514,7 +514,7 @@ export function defaultChatSettings(): ChatSettings {
   return {
     temperature: 0.7,
     topP: 0.95,
-    maxTokens: 1024,
+    maxTokens: 4096,
     customParams: {},
     agent: false,
     sandbox: false,

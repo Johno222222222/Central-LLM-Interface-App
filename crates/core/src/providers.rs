@@ -152,10 +152,18 @@ fn openai_body(request: &CompletionRequest) -> Value {
         "temperature": request.settings.temperature,
         "top_p": request.settings.top_p,
     });
-    if request.provider == ProviderId::Openai {
-        body["max_completion_tokens"] = json!(request.settings.max_tokens);
+    let effective_max_tokens = if request.provider == ProviderId::Local
+        && (!request.tools.is_empty() || request.settings.think)
+        && request.settings.max_tokens <= 1_024
+    {
+        4_096
     } else {
-        body["max_tokens"] = json!(request.settings.max_tokens);
+        request.settings.max_tokens
+    };
+    if request.provider == ProviderId::Openai {
+        body["max_completion_tokens"] = json!(effective_max_tokens);
+    } else {
+        body["max_tokens"] = json!(effective_max_tokens);
     }
     if request.provider == ProviderId::Local {
         let enabled = request.settings.think;

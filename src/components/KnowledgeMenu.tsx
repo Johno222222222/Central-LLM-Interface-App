@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, isTauri } from "../api";
 import { previewCollections, previewHash } from "../lib/studioPreview";
+import { usePopoverDismiss } from "../lib/usePopoverDismiss";
 import type { KbCollection } from "../types";
 
 export function KnowledgeMenu({
@@ -16,6 +17,10 @@ export function KnowledgeMenu({
   const [collections, setCollections] = useState<KbCollection[]>(() => (previewHash() === "kb-preview" ? previewCollections : []));
   const [name, setName] = useState("");
   const [notice, setNotice] = useState("");
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+
+  usePopoverDismiss([btnRef, popRef], open, () => setOpen(false));
 
   useEffect(() => {
     void api.listCollections().then(setCollections).catch(() => setCollections([]));
@@ -47,17 +52,20 @@ export function KnowledgeMenu({
 
   return (
     <>
-      <button type="button" className={collectionId ? "chip on" : "chip"} disabled={disabled} onClick={() => setOpen((value) => !value)}>
+      <button ref={btnRef} type="button" className={collectionId ? "chip on" : "chip"} disabled={disabled} onClick={() => setOpen((value) => !value)}>
         {selected ? selected.name : "Knowledge"}
       </button>
       {open ? (
-        <div className="popover tools-menu" role="dialog" aria-label="Knowledge">
+        <div ref={popRef} className="popover tools-menu" role="dialog" aria-label="Knowledge">
           {collections.map((collection) => (
             <button
               key={collection.id}
               type="button"
               className={collection.id === collectionId ? "choice on" : "choice"}
-              onClick={() => onChange(collection.id === collectionId ? "" : collection.id)}
+              onClick={() => {
+                onChange(collection.id === collectionId ? "" : collection.id);
+                setOpen(false);
+              }}
             >
               {collection.name}
             </button>
@@ -80,6 +88,9 @@ export function KnowledgeMenu({
               onClick={() => void api.indexKnowledge(collectionId, []).then((count) => setNotice(`Re-indexed ${count} sections.`))}
             >
               Re-index
+            </button>
+            <button type="button" className="secondary" onClick={() => setOpen(false)}>
+              Close
             </button>
           </div>
           {notice ? <p className="hint">{notice}</p> : null}

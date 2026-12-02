@@ -559,9 +559,15 @@ pub fn list_chats(state: State<AppState>) -> Result<Vec<ChatSummary>, String> {
 
 #[tauri::command]
 pub fn get_chat(state: State<AppState>, id: String) -> Result<Chat, String> {
-    guard(&state.store)?
-        .get_chat(&id)
-        .map_err(|error| error.to_string())
+    let store = guard(&state.store)?;
+    let mut chat = store.get_chat(&id).map_err(|error| error.to_string())?;
+    if !chat.settings.agent_id.trim().is_empty()
+        && store.get_agent(&chat.settings.agent_id).ok().flatten().is_none()
+    {
+        chat.settings.agent_id.clear();
+        let _ = store.update_chat_settings(&chat.id, &chat.settings);
+    }
+    Ok(chat)
 }
 
 #[tauri::command]
@@ -1018,7 +1024,7 @@ async fn run_stream(
             OutgoingMessage::text("system", central_llm_core::plan_mode_instructions()),
         );
     }
-    if request.settings.code {
+    if request.settings.code || !request.settings.workspace.trim().is_empty() {
         let folder = request.settings.workspace.trim();
         let note = if folder.is_empty() {
             "Code mode is on, but no workspace folder is chosen yet.".to_string()
@@ -1026,7 +1032,7 @@ async fn run_stream(
             let budget = (limit as usize).saturating_mul(4).saturating_mul(60) / 100;
             let brief = crate::code_workspace::project_brief(std::path::Path::new(folder), budget.max(8_000));
             format!(
-                "Workspace: {folder}. Cite paths from the project files below. Do not say a listed file likely exists. Use a tool only for a file that is not included. code_edit only when the user asked for a change.\n\n{brief}"
+                "Workspace: {folder}. Cite paths from the project files below. Do not say a listed file likely exists. Use code_read or code_list only for workspace files not already excerpted below; other enabled tools (such as list_comfy_workflows and run_comfy_workflow) remain available whenever relevant. code_edit only when the user asked for a change.\n\n{brief}"
             )
         };
         request
@@ -1034,6 +1040,20 @@ async fn run_stream(
             .insert(0, OutgoingMessage::text("system", note));
     }
     if !request.tools.is_empty() {
+        if request
+            .tools
+            .iter()
+            .any(|tool| tool.name == "list_comfy_workflows")
+        {
+            let has_run = request
+                .tools
+                .iter()
+                .any(|tool| tool.name == "run_comfy_workflow");
+            request.messages.insert(
+                0,
+                OutgoingMessage::text("system", central_llm_core::comfy_tool_guidance(has_run)),
+            );
+        }
         request.messages.insert(
             0,
             OutgoingMessage::text(
@@ -1159,7 +1179,7 @@ async fn run_stream(
         let save_id = assistant_id.clone();
         let chat_for_delta = chat_id.clone();
         let message_for_delta = assistant_id.clone();
-        let result = stream_until_loaded(&client, &request, &key, &flag, &halt, |piece| {
+        let mut result = stream_until_loaded(&client, &request, &key, &flag, &halt, |piece| {
             match piece {
                 StreamPiece::Text(chunk) => {
                     text.push_str(chunk);
@@ -1203,6 +1223,80 @@ async fn run_stream(
             }
         })
         .await;
+
+        let tool_json_parse_err = match &result {
+            Err(failure) => {
+                let msg = failure.to_string();
+                msg.contains("Failed to parse tool call arguments as JSON")
+                    || msg.contains("json.exception.parse_error")
+            }
+            Ok(outcome) => outcome
+                .error
+                .as_deref()
+                .is_some_and(|msg| {
+                    msg.contains("Failed to parse tool call arguments as JSON")
+                        || msg.contains("json.exception.parse_error")
+                }),
+        };
+        if tool_json_parse_err && !request.tools.is_empty() && !flag.load(Ordering::Relaxed) {
+            let tool_names: Vec<String> = request.tools.iter().map(|t| t.name.clone()).collect();
+            let mut fallback_req = request.clone();
+            fallback_req.tools.clear();
+            fallback_req.messages.push(OutgoingMessage::text(
+                "system",
+                format!(
+                    "Native tool-call JSON failed to parse. Reply cleanly in plain text, OR if you need to call one tool ({}), output ONLY a single valid JSON object like {{\"name\":\"list_comfy_workflows\",\"arguments\":{{}}}} with properly escaped quotes.",
+                    tool_names.join(", ")
+                ),
+            ));
+            text.clear();
+            thinking.clear();
+            halt.store(false, Ordering::Relaxed);
+            result = stream_until_loaded(&client, &fallback_req, &key, &flag, &halt, |piece| {
+                match piece {
+                    StreamPiece::Text(chunk) => {
+                        text.push_str(chunk);
+                        if central_llm_core::is_repetition_loop(&text) {
+                            halt.store(true, Ordering::Relaxed);
+                        }
+                        let _ = app.emit(
+                            "chat-delta",
+                            ChatDelta {
+                                chat_id: chat_for_delta.clone(),
+                                message_id: message_for_delta.clone(),
+                                text: chunk.clone(),
+                                thinking: String::new(),
+                            },
+                        );
+                    }
+                    StreamPiece::Thinking(chunk) => {
+                        if thinking_started_at.is_empty() {
+                            thinking_started_at = central_llm_core::now_stamp();
+                        }
+                        thinking_open = true;
+                        thinking.push_str(chunk);
+                        let _ = app.emit(
+                            "chat-delta",
+                            ChatDelta {
+                                chat_id: chat_for_delta.clone(),
+                                message_id: message_for_delta.clone(),
+                                text: String::new(),
+                                thinking: chunk.clone(),
+                            },
+                        );
+                    }
+                    StreamPiece::Usage { .. }
+                    | StreamPiece::Error(_)
+                    | StreamPiece::Finish(_)
+                    | StreamPiece::ToolDelta { .. } => {}
+                }
+                if last_save.elapsed() > Duration::from_millis(700) {
+                    persist_partial(&save_app, &save_id, &text, &thinking);
+                    last_save = Instant::now();
+                }
+            })
+            .await;
+        }
 
         let outcome = match result {
             Ok(outcome) => outcome,

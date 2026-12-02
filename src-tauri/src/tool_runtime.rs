@@ -35,6 +35,12 @@ pub fn collect_tools(chat: &ChatSettings, settings: &AppSettings) -> Vec<ToolSpe
                 tools.push(shell);
             }
         }
+    } else if !chat.workspace.trim().is_empty() {
+        for tool in code_tools() {
+            if tool.name != "code_edit" && !tools.iter().any(|item| item.name == tool.name) {
+                tools.push(tool);
+            }
+        }
     }
     if chat.tools.comfy {
         for tool in comfy_tools() {

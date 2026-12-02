@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { previewHash, previewPersonas } from "../lib/studioPreview";
+import { usePopoverDismiss } from "../lib/usePopoverDismiss";
 import type { Persona } from "../types";
 
 export function PersonaMenu({
@@ -17,6 +18,10 @@ export function PersonaMenu({
   const [name, setName] = useState("");
   const [prompt, setPrompt] = useState("");
   const [editing, setEditing] = useState("");
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+
+  usePopoverDismiss([btnRef, popRef], open, () => setOpen(false));
 
   useEffect(() => {
     void api.listPersonas().then(setPersonas).catch(() => setPersonas([]));
@@ -25,28 +30,35 @@ export function PersonaMenu({
   const selected = personas.find((persona) => persona.id === personaId);
 
   async function save() {
-    if (!name.trim()) return;
+    if (!name.trim()) {
+      if (personaId) setOpen(false);
+      return;
+    }
     const saved = await api.savePersona({ id: editing, name: name.trim(), prompt });
     setPersonas(await api.listPersonas());
     onChange(saved.id);
     setName("");
     setPrompt("");
     setEditing("");
+    setOpen(false);
   }
 
   return (
     <>
-      <button type="button" className={personaId ? "chip on" : "chip"} disabled={disabled} onClick={() => setOpen((value) => !value)}>
+      <button ref={btnRef} type="button" className={personaId ? "chip on" : "chip"} disabled={disabled} onClick={() => setOpen((value) => !value)}>
         {selected ? selected.name : "Persona"}
       </button>
       {open ? (
-        <div className="popover tools-menu" role="dialog" aria-label="Personas">
+        <div ref={popRef} className="popover tools-menu" role="dialog" aria-label="Personas">
           {personas.map((persona) => (
             <button
               key={persona.id}
               type="button"
               className={persona.id === personaId ? "choice on" : "choice"}
-              onClick={() => onChange(persona.id === personaId ? "" : persona.id)}
+              onClick={() => {
+                onChange(persona.id === personaId ? "" : persona.id);
+                setOpen(false);
+              }}
             >
               {persona.name}
             </button>
@@ -84,9 +96,13 @@ export function PersonaMenu({
               onClick={() => {
                 void api.deletePersona(personaId).then(() => api.listPersonas().then(setPersonas));
                 onChange("");
+                setOpen(false);
               }}
             >
               Delete
+            </button>
+            <button type="button" className="secondary" onClick={() => setOpen(false)}>
+              Close
             </button>
           </div>
         </div>

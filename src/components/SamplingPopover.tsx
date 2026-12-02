@@ -1,14 +1,20 @@
+import { useRef, type RefObject } from "react";
+import { usePopoverDismiss } from "../lib/usePopoverDismiss";
 import type { ChatSettings } from "../types";
 
 export function SamplingPopover({
   settings,
   onChange,
   onClose,
+  triggerRef,
 }: {
   settings: ChatSettings;
   onChange: (settings: ChatSettings) => void;
   onClose: () => void;
+  triggerRef?: RefObject<HTMLElement | null>;
 }) {
+  const popRef = useRef<HTMLDivElement>(null);
+  usePopoverDismiss(triggerRef ? [triggerRef, popRef] : [popRef], true, onClose);
   const entries = Object.entries(settings.customParams);
   function update(patch: Partial<ChatSettings>) {
     onChange({ ...settings, ...patch });
@@ -22,7 +28,7 @@ export function SamplingPopover({
   }
 
   return (
-    <div className="popover" role="dialog" aria-label="Sampling">
+    <div ref={popRef} className="popover" role="dialog" aria-label="Sampling">
       <div className="field">
         <label htmlFor="temperature">Temperature</label>
         <input

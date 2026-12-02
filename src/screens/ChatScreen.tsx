@@ -55,6 +55,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
   const [desktopActive, setDesktopActive] = useState(desktopPreview);
   const buffers = useRef(new Map<string, { text: string; thinking: string }>());
   const fileRef = useRef<HTMLInputElement>(null);
+  const samplingBtnRef = useRef<HTMLButtonElement>(null);
   const chatId = chat?.id;
   const now = useTicker(Boolean(streamingId));
 
@@ -1006,7 +1007,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
                 Stop
               </button>
             ) : null}
-            <button type="button" className="chip" disabled={!chat} onClick={() => setSampling((value) => !value)}>
+            <button ref={samplingBtnRef} type="button" className="chip" disabled={!chat} onClick={() => setSampling((value) => !value)}>
               Sampling
             </button>
           </div>
@@ -1042,6 +1043,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
               settings={chat.settings}
               onChange={(settings) => void saveSettings(settings)}
               onClose={() => setSampling(false)}
+              triggerRef={samplingBtnRef}
             />
           ) : null}
           <div className="composer-row">
@@ -1219,6 +1221,7 @@ async function attachImage(
 }
 
 function messageOf(reason: unknown): string {
+  if (typeof reason === "string" && reason.trim()) return reason;
   return reason instanceof Error ? reason.message : "Something went wrong.";
 }
 

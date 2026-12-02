@@ -10,7 +10,7 @@ use central_llm_core::{
     KbCollection, McpServerConfig, MemoryFact, Persona, PlannedFile, PluginRow, Project,
 };
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::helpers::embed_texts;
 use crate::AppState;
@@ -222,7 +222,22 @@ pub fn save_agent(app: AppHandle, agent: AgentProfile) -> Result<AgentProfile, S
 
 #[tauri::command]
 pub fn delete_agent(app: AppHandle, id: String) -> Result<(), String> {
-    with_store(&app, |store| store.delete_agent(&id).map_err(|error| error.to_string()))
+    with_store(&app, |store| {
+        store.delete_agent(&id).map_err(|error| error.to_string())?;
+        if let Ok(chats) = store.list_chats() {
+            for summary in chats {
+                if let Ok(mut chat) = store.get_chat(&summary.id) {
+                    if chat.settings.agent_id == id {
+                        chat.settings.agent_id.clear();
+                        let _ = store.update_chat_settings(&chat.id, &chat.settings);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+    let _ = app.emit("settings-changed", ());
+    Ok(())
 }
 
 #[tauri::command]

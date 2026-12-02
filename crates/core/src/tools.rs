@@ -244,7 +244,7 @@ pub fn plan_read_only_tools(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
 }
 
 pub fn plan_mode_instructions() -> &'static str {
-    "PLAN MODE (READ-ONLY): Investigate using read-only tools only. Do NOT propose file edits, run shell commands, or mutate state. Produce a clear, concrete step-by-step plan listing exact files, commands, or workflows to run once the user clicks Approve & Execute."
+    "PLAN MODE (READ-ONLY): Investigate using read-only tools only (such as code_list, code_read, code_search, list_comfy_workflows, search_knowledge). Do NOT propose file edits, run shell commands, write scripts to search for ComfyUI workflows, or mutate state. Produce a clear step-by-step plan naming the exact files or built-in tools (such as run_comfy_workflow with a real workflow id from list_comfy_workflows) to execute once the user clicks Approve & Execute."
 }
 
 pub fn enabled_builtin(toggles: &ToolToggles) -> Vec<ToolSpec> {
@@ -643,7 +643,21 @@ fn parse_tool_object(raw: &str) -> Option<ParsedToolCall> {
         }
     } else {
         let mut object = serde_json::Map::new();
-        for key in ["path", "query", "command", "url", "action_input"] {
+        for key in [
+            "path",
+            "query",
+            "command",
+            "url",
+            "action_input",
+            "workflow",
+            "prompt",
+            "negative_prompt",
+            "input_file",
+            "inputs",
+            "subfolder",
+            "expression",
+            "place",
+        ] {
             if let Some(item) = value.get(key) {
                 let name = if key == "action_input" { "path" } else { key };
                 object.insert(name.to_string(), item.clone());
@@ -698,6 +712,14 @@ pub fn tool_guidance(approved_folders: &[String], include_app: bool) -> String {
         text.push_str(" App tools: get_app_state, list_settings, list_models, list_threads, get_server_status.");
     }
     text
+}
+
+pub fn comfy_tool_guidance(has_run: bool) -> &'static str {
+    if has_run {
+        "ComfyUI workflows are already imported inside this app. When asked to list or run a ComfyUI workflow (image, video, music, or 3D), call list_comfy_workflows first and then call run_comfy_workflow with a real workflow id or name from that list. Never use shell or PowerShell to search disk for workflow JSON files."
+    } else {
+        "ComfyUI workflows are already imported inside this app. Call list_comfy_workflows to inspect real workflow ids and inputs; do not use shell or scripts to search disk for workflow files."
+    }
 }
 
 pub fn mcp_tool_name(server: &str, tool: &str) -> String {
@@ -978,5 +1000,15 @@ mod tests {
         let messages = buffer.push(frame.as_bytes());
         assert_eq!(messages.len(), 1);
         assert!(messages[0].contains("tools/list"));
+    }
+
+    #[test]
+    fn extract_text_tool_calls_preserves_top_level_comfy_fields() {
+        let text = "Running now.\n```json\n{\"name\":\"run_comfy_workflow\",\"workflow\":\"Image-Qwen\",\"prompt\":\"a golden dragon\"}\n```";
+        let extracted = extract_text_tool_calls(text);
+        assert_eq!(extracted.calls.len(), 1);
+        assert_eq!(extracted.calls[0].name, "run_comfy_workflow");
+        assert!(extracted.calls[0].arguments.contains("Image-Qwen"));
+        assert!(extracted.calls[0].arguments.contains("golden dragon"));
     }
 }

@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { usePopoverDismiss } from "../lib/usePopoverDismiss";
 import { TOOL_TOGGLES, type ChatSettings } from "../types";
 
 export function ToolsMenu({
@@ -11,10 +12,14 @@ export function ToolsMenu({
   onChange: (settings: ChatSettings) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+  usePopoverDismiss([btnRef, popRef], open, () => setOpen(false));
   const enabled = TOOL_TOGGLES.filter((tool) => settings.tools[tool.key]).length;
   return (
     <>
       <button
+        ref={btnRef}
         type="button"
         className={enabled > 0 ? "chip on" : "chip"}
         disabled={disabled}
@@ -23,7 +28,7 @@ export function ToolsMenu({
         Tools{enabled > 0 ? ` ${enabled}` : ""}
       </button>
       {open ? (
-        <div className="popover tools-menu" role="dialog" aria-label="Tools">
+        <div ref={popRef} className="popover tools-menu" role="dialog" aria-label="Tools">
           {TOOL_TOGGLES.map((tool) => {
             const on = settings.tools[tool.key];
             return (

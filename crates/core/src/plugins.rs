@@ -431,15 +431,71 @@ fn weather_sky(code: i64) -> &'static str {
 }
 
 /// Keep an agent's chosen tools, and always leave spawn plus memory available.
+/// Supports group aliases ("comfy", "code", "mcp", "app") and preserves ComfyUI/Code tools
+/// for legacy pre-v0.9.1 agent profiles that only listed the original 6 checkboxes.
 pub fn restrict_tools(tools: Vec<ToolSpec>, allow: &[String]) -> Vec<ToolSpec> {
     if allow.is_empty() {
         return tools;
     }
+    let has_modern_group = allow.iter().any(|name| {
+        matches!(
+            name.as_str(),
+            "comfy"
+                | "code"
+                | "mcp"
+                | "list_comfy_workflows"
+                | "run_comfy_workflow"
+                | "code_list"
+                | "code_read"
+                | "code_search"
+                | "code_edit"
+        ) || name.starts_with("mcp_")
+    });
+    let legacy_only = !has_modern_group
+        && allow.iter().all(|name| {
+            matches!(
+                name.as_str(),
+                "web_search" | "files" | "shell" | "calculator" | "weather" | "search_knowledge"
+            )
+        });
     tools
         .into_iter()
         .filter(|tool| {
-            matches!(tool.name.as_str(), "spawn_subagent" | "remember" | "forget")
-                || allow.iter().any(|name| name == &tool.name)
+            if matches!(tool.name.as_str(), "spawn_subagent" | "remember" | "forget") {
+                return true;
+            }
+            if allow.iter().any(|name| name == &tool.name) {
+                return true;
+            }
+            if matches!(tool.name.as_str(), "list_comfy_workflows" | "run_comfy_workflow")
+                && (legacy_only || allow.iter().any(|name| name == "comfy"))
+            {
+                return true;
+            }
+            if matches!(
+                tool.name.as_str(),
+                "code_list" | "code_read" | "code_search" | "code_edit"
+            ) && (legacy_only || allow.iter().any(|name| name == "code"))
+            {
+                return true;
+            }
+            if tool.name.starts_with("mcp_") && allow.iter().any(|name| name == "mcp") {
+                return true;
+            }
+            if matches!(
+                tool.name.as_str(),
+                "get_app_state"
+                    | "list_settings"
+                    | "list_models"
+                    | "list_threads"
+                    | "get_server_status"
+                    | "update_settings"
+                    | "open_tab"
+            ) && (legacy_only || allow.iter().any(|name| name == "app"))
+            {
+                return true;
+            }
+            false
         })
         .collect()
 }
@@ -602,5 +658,26 @@ mod tests {
         };
         assert!(mcp_needs_approval(Some(&always), "mcp_unreal_get_actors"));
         assert!(!mcp_needs_approval(Some(&never), "mcp_unreal_delete_actor"));
+    }
+
+    #[test]
+    fn restrict_tools_supports_group_aliases_and_legacy_profiles() {
+        let mut all = crate::tools::comfy_tools();
+        all.extend(crate::tools::code_tools());
+        all.push(calculator_spec());
+
+        // Group aliases allow ComfyUI and Code tools cleanly.
+        let grouped = restrict_tools(all.clone(), &["comfy".into(), "code".into()]);
+        assert!(grouped.iter().any(|t| t.name == "list_comfy_workflows"));
+        assert!(grouped.iter().any(|t| t.name == "run_comfy_workflow"));
+        assert!(grouped.iter().any(|t| t.name == "code_read"));
+        assert!(!grouped.iter().any(|t| t.name == "calculator"));
+
+        // Legacy 6-tool profiles do not silently strip ComfyUI or Code tools.
+        let legacy = restrict_tools(all, &["files".into(), "shell".into(), "calculator".into()]);
+        assert!(legacy.iter().any(|t| t.name == "list_comfy_workflows"));
+        assert!(legacy.iter().any(|t| t.name == "run_comfy_workflow"));
+        assert!(legacy.iter().any(|t| t.name == "code_read"));
+        assert!(legacy.iter().any(|t| t.name == "calculator"));
     }
 }

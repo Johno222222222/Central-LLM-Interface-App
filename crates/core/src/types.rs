@@ -285,7 +285,7 @@ impl Default for ChatSettings {
         Self {
             temperature: 0.7,
             top_p: 0.95,
-            max_tokens: 1_024,
+            max_tokens: 4_096,
             think_budget: None,
             custom_params: Map::new(),
             agent: false,

@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { PillSelect } from "./PillSelect";
 import { chatPickerModels, groupModels, providerLabel } from "../lib/chatText";
+import { usePopoverDismiss } from "../lib/usePopoverDismiss";
 import type { CatalogModel, ProviderId } from "../types";
 
 export function ModelPicker({
@@ -18,6 +19,9 @@ export function ModelPicker({
   onModels: (models: CatalogModel[]) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+  usePopoverDismiss([btnRef, popRef], open, () => setOpen(false));
   const [query, setQuery] = useState("");
   const [customProvider, setCustomProvider] = useState<ProviderId>("openai");
   const [customId, setCustomId] = useState("");
@@ -64,6 +68,7 @@ export function ModelPicker({
   return (
     <>
       <button
+        ref={btnRef}
         type="button"
         className="model-button"
         disabled={disabled}
@@ -73,7 +78,7 @@ export function ModelPicker({
         {selected ? `${providerLabel(selected.provider)} · ${selected.name}` : selectedId || "Pick a model"}
       </button>
       {open ? (
-        <div className="picker" role="dialog" aria-label="Models">
+        <div ref={popRef} className="picker" role="dialog" aria-label="Models">
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}

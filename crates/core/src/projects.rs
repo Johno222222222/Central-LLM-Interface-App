@@ -78,6 +78,7 @@ pub fn project_prompt_block(project: &Project) -> String {
 pub fn apply_project_defaults(settings: &mut ChatSettings, project: &Project) {
     if settings.workspace.trim().is_empty() && !project.workspace.trim().is_empty() {
         settings.workspace = project.workspace.trim().to_string();
+        settings.code = true;
     }
     if settings.kb_collection_id.trim().is_empty() && !project.kb_collection_id.trim().is_empty() {
         settings.kb_collection_id = project.kb_collection_id.trim().to_string();
@@ -111,6 +112,7 @@ mod tests {
         let mut settings = ChatSettings::default();
         apply_project_defaults(&mut settings, &project);
         assert_eq!(settings.workspace, r"C:\Unreal Projects\FantasyRPG");
+        assert!(settings.code);
         assert_eq!(settings.kb_collection_id, "kb-lore");
 
         let block = project_prompt_block(&project);
