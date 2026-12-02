@@ -10,7 +10,7 @@ export function PillSelect({
 }: {
   label: string;
   value: string;
-  options: { id: string; label: string; disabled?: boolean }[];
+  options: { id: string; label: string; short?: string; disabled?: boolean }[];
   disabled?: boolean;
   placement?: "up" | "down";
   onChange: (id: string) => void;
@@ -32,11 +32,12 @@ export function PillSelect({
         type="button"
         className={open ? "chip on" : "chip"}
         disabled={disabled}
+        title={current?.label || label}
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
       >
-        {current?.label || label}
+        {current?.short || current?.label || label}
       </button>
       {open ? (
         <ul className={placement === "up" ? "pill-menu up" : "pill-menu"} role="listbox" aria-label={label}>

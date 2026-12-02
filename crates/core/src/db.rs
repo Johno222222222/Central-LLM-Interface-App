@@ -6,12 +6,17 @@ use uuid::Uuid;
 use std::collections::HashMap;
 
 use crate::{
-    AppSettings, Attachment, BenchResult, Chat, ChatMessage, ChatSettings, ChatSummary, CoreError,
-    CreateOutput, CreateRun, FeedbackEntry, ProviderId, StoredWorkflow,
+    search_chats, AgentProfile, AppSettings, Attachment, BenchResult, Chat, ChatMessage, ChatSearchHit,
+    ChatSettings, ChatSummary, CoreError, CreateOutput, CreateRun, FeedbackEntry, KbChunk, KbCollection,
+    MemoryFact, Persona, ProviderId, StoredWorkflow,
 };
 
 pub fn now_stamp() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub fn new_id() -> String {
+    Uuid::new_v4().to_string()
 }
 
 pub struct Store {
@@ -180,6 +185,26 @@ impl Store {
             "desktop_step_cap",
             "desktop_step_cap INTEGER NOT NULL DEFAULT 25",
         )?;
+        self.ensure_column(
+            "settings",
+            "calculator_enabled",
+            "calculator_enabled INTEGER NOT NULL DEFAULT 1",
+        )?;
+        self.ensure_column(
+            "settings",
+            "weather_enabled",
+            "weather_enabled INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.ensure_column(
+            "settings",
+            "memory_auto",
+            "memory_auto INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.ensure_column(
+            "settings",
+            "agent_step_cap",
+            "agent_step_cap INTEGER NOT NULL DEFAULT 25",
+        )?;
         self.conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS model_prefs (
@@ -234,6 +259,37 @@ impl Store {
                 model_id TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS personas (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                prompt TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS agents (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                tools_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS memories (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS kb_collections (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS kb_chunks (
+                id TEXT PRIMARY KEY,
+                collection_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                section TEXT NOT NULL,
+                body TEXT NOT NULL,
+                embedding_json TEXT NOT NULL
+            );
             ",
         )?;
         let count: i64 = self
@@ -261,7 +317,7 @@ impl Store {
 
     pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
         self.conn.query_row(
-            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap FROM settings WHERE id = 1",
+            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap FROM settings WHERE id = 1",
             [],
             |row| {
                 let appearance: String = row.get(6)?;
@@ -271,6 +327,9 @@ impl Store {
                 let enabled: i64 = row.get(13)?;
                 let speak: i64 = row.get(18)?;
                 let auto_send: i64 = row.get(19)?;
+                let calculator: i64 = row.get(24)?;
+                let weather: i64 = row.get(25)?;
+                let memory_auto: i64 = row.get(26)?;
                 Ok(AppSettings {
                     llama_server_url: row.get(0)?,
                     comfy_host: row.get(1)?,
@@ -296,6 +355,10 @@ impl Store {
                     tts_voice: row.get(21)?,
                     mic_device: row.get(22)?,
                     desktop_step_cap: row.get::<_, u32>(23)?.clamp(1, 100),
+                    calculator_enabled: calculator != 0,
+                    weather_enabled: weather != 0,
+                    memory_auto: memory_auto != 0,
+                    agent_step_cap: row.get::<_, u32>(27)?.clamp(1, 100),
                 })
             },
         ).map_err(CoreError::from)
@@ -303,8 +366,8 @@ impl Store {
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
         self.conn.execute(
-            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
              ON CONFLICT(id) DO UPDATE SET
                 llama_server_url = excluded.llama_server_url,
                 comfy_host = excluded.comfy_host,
@@ -329,7 +392,11 @@ impl Store {
                 stt_model = excluded.stt_model,
                 tts_voice = excluded.tts_voice,
                 mic_device = excluded.mic_device,
-                desktop_step_cap = excluded.desktop_step_cap",
+                desktop_step_cap = excluded.desktop_step_cap,
+                calculator_enabled = excluded.calculator_enabled,
+                weather_enabled = excluded.weather_enabled,
+                memory_auto = excluded.memory_auto,
+                agent_step_cap = excluded.agent_step_cap",
             params![
                 settings.llama_server_url,
                 settings.comfy_host,
@@ -355,6 +422,10 @@ impl Store {
                 settings.tts_voice,
                 settings.mic_device,
                 settings.desktop_step_cap.clamp(1, 100),
+                if settings.calculator_enabled { 1 } else { 0 },
+                if settings.weather_enabled { 1 } else { 0 },
+                if settings.memory_auto { 1 } else { 0 },
+                settings.agent_step_cap.clamp(1, 100),
             ],
         )?;
         Ok(())
@@ -681,6 +752,187 @@ impl Store {
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn list_personas(&self) -> Result<Vec<Persona>, CoreError> {
+        let mut stmt = self.conn.prepare("SELECT id, name, prompt FROM personas ORDER BY name")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Persona {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                prompt: row.get(2)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn save_persona(&self, persona: &Persona) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO personas (id, name, prompt) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, prompt = excluded.prompt",
+            params![persona.id, persona.name, persona.prompt],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_persona(&self, id: &str) -> Result<(), CoreError> {
+        self.conn.execute("DELETE FROM personas WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_agents(&self) -> Result<Vec<AgentProfile>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, model_id, provider, prompt, tools_json FROM agents ORDER BY name")?;
+        let rows = stmt.query_map([], |row| {
+            let tools: String = row.get(5)?;
+            Ok(AgentProfile {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                model_id: row.get(2)?,
+                provider: row.get(3)?,
+                prompt: row.get(4)?,
+                tools: serde_json::from_str(&tools).unwrap_or_default(),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn get_agent(&self, id: &str) -> Result<Option<AgentProfile>, CoreError> {
+        Ok(self.list_agents()?.into_iter().find(|agent| agent.id == id))
+    }
+
+    pub fn save_agent(&self, agent: &AgentProfile) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO agents (id, name, model_id, provider, prompt, tools_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, model_id = excluded.model_id, provider = excluded.provider, prompt = excluded.prompt, tools_json = excluded.tools_json",
+            params![
+                agent.id,
+                agent.name,
+                agent.model_id,
+                agent.provider,
+                agent.prompt,
+                serde_json::to_string(&agent.tools).unwrap_or_else(|_| "[]".into())
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_agent(&self, id: &str) -> Result<(), CoreError> {
+        self.conn.execute("DELETE FROM agents WHERE id = ?1", params![id])?;
+        self.conn.execute("DELETE FROM memories WHERE agent_id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_memories(&self, agent_id: &str) -> Result<Vec<MemoryFact>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, agent_id, text, created_at FROM memories WHERE agent_id = ?1 ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map(params![agent_id], |row| {
+            Ok(MemoryFact {
+                id: row.get(0)?,
+                agent_id: row.get(1)?,
+                text: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn save_memory(&self, fact: &MemoryFact) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO memories (id, agent_id, text, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET text = excluded.text",
+            params![fact.id, fact.agent_id, fact.text, fact.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_memory(&self, id: &str) -> Result<(), CoreError> {
+        self.conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn search_messages(&self, query: &str) -> Result<Vec<ChatSearchHit>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.title, m.content FROM messages m JOIN chats c ON c.id = m.chat_id ORDER BY c.updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })?;
+        let mut grouped: Vec<(String, String, String)> = Vec::new();
+        for row in rows {
+            let (id, title, content) = row?;
+            if let Some(existing) = grouped.iter_mut().find(|item| item.0 == id) {
+                existing.2.push('\n');
+                existing.2.push_str(&content);
+            } else {
+                grouped.push((id, title, content));
+            }
+        }
+        Ok(search_chats(&grouped, query))
+    }
+
+    pub fn list_collections(&self) -> Result<Vec<KbCollection>, CoreError> {
+        let mut stmt = self.conn.prepare("SELECT id, name FROM kb_collections ORDER BY name")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(KbCollection {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn save_collection(&self, collection: &KbCollection) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO kb_collections (id, name) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+            params![collection.id, collection.name],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_collection(&self, id: &str) -> Result<(), CoreError> {
+        self.conn.execute("DELETE FROM kb_chunks WHERE collection_id = ?1", params![id])?;
+        self.conn.execute("DELETE FROM kb_collections WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_chunks(&self, collection_id: &str) -> Result<Vec<KbChunk>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, collection_id, path, section, body, embedding_json FROM kb_chunks WHERE collection_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![collection_id], |row| {
+            let embedding: String = row.get(5)?;
+            Ok(KbChunk {
+                id: row.get(0)?,
+                collection_id: row.get(1)?,
+                path: row.get(2)?,
+                section: row.get(3)?,
+                text: row.get(4)?,
+                embedding: serde_json::from_str(&embedding).unwrap_or_default(),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn replace_chunks(&self, collection_id: &str, chunks: &[KbChunk]) -> Result<(), CoreError> {
+        self.conn.execute("DELETE FROM kb_chunks WHERE collection_id = ?1", params![collection_id])?;
+        for chunk in chunks {
+            self.conn.execute(
+                "INSERT INTO kb_chunks (id, collection_id, path, section, body, embedding_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    chunk.id,
+                    collection_id,
+                    chunk.path,
+                    chunk.section,
+                    chunk.text,
+                    serde_json::to_string(&chunk.embedding).unwrap_or_else(|_| "[]".into())
+                ],
+            )?;
+        }
+        Ok(())
     }
 }
 

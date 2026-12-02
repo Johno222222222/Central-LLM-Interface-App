@@ -441,11 +441,15 @@ Import skips frontend-only nodes (`MarkdownNote`, `Note`, `Reroute`, and groups)
 
 **0.7.1 See and act, with a yes.** The Desktop toggle in Chat lets the selected model see the primary monitor and take one action at a time: click, double-click, right-click, type, a key combination, scroll, or open an app or file. The screenshot is about 1280 pixels wide. Coordinates map back onto that monitor, including its place on a multi-monitor desktop. Each action is a card with the target marked. Allow runs that step. Allow all for this task runs the rest of this message only, and the next message asks again. Stop, and Ctrl+Alt+Esc, end the task. There is no hands-off mode. The app hides itself while it acts, then comes back, and it will not click its own window. A small always-on-top banner stays up while a task is running. Screenshots and the action log go to `%APPDATA%\app.central-llm-interface\desktop-log`. A local model without a vision add-on is told plainly. The step cap defaults to 25 and is in Settings. Done when a vision model can open Notepad and type after each action is allowed.
 
+### v0.8 Agents, plugins, memory, and knowledge
+
+**0.8.1 Chat add-ons and helpers.** The desktop approval card is shown once, pinned under the stop banner. The chat row for that step is status text. Plugins add calculator, weather, and MCP servers the user installs, each with an on/off switch and its approval rule. Shell, file writes, and desktop actions keep the existing approval. Personas and agents are picked from the chat bar. A persona is a saved system prompt. An agent is a name, model, prompt, tools, and its own memory. `spawn_subagent` runs helpers one at a time so a second local model is not loaded. Each helper is a collapsible card. The main reply merges the results. Helpers cannot spawn. The whole reply, including helpers, stops at the agent step cap in Settings (default 25) or at the one Stop button. `remember` asks with a small chip unless automatic memory is on. `forget` removes a matching fact. Settings has a Memory page. The chat sidebar searches every chat. A knowledge collection takes PDF, text, Markdown, Word, and code, including Unreal `.h` and `.cpp` files. Search uses a local embedding model when one is available and keyword search otherwise. Answers cite the file and section. Re-index rebuilds the collection. A one-time Move models from LU action lists Locally Uncensored GGUF folders with sizes, moves those files into the app models folder by type, and stops scanning the old folders. A separate button deletes the leftover folders only after confirmation. ComfyUI models stay where they are.
+
 ### Later
 
 - Agent tools: Web, Files, Shell, Screenshot, and the rest of the Locally Uncensored tools row, with clear permission prompts.
 - Docs side panel for PDF, DOCX, and TXT.
-- Plugins: Persona, group chat, Caveman, Neurons, and reverse engineering.
+- Plugins still later: group chat, Caveman, Neurons, and reverse engineering. Personas and add-on tools shipped in v0.8.
 - Think, reasoning effort, Phone, and Small-Model.
 - Built-in Create recipes, once import is reliable: Image tools, Video and 3D Generate modes (text, image, and multiview), plus Animate, Extend, and the rest of the agreed sub-options.
 - macOS and Linux, near the end, not right after v0.1.

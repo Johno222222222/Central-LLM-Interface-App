@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { api, isTauri } from "../api";
+import { MoveModelsDialog } from "../components/MoveModelsDialog";
 import { PillSelect } from "../components/PillSelect";
+import { previewHash } from "../lib/studioPreview";
 import type { AppSettings, BenchBoard, CatalogModel, HfCacheView, HfFile, HfRepo, WeightFile } from "../types";
 
 const CATEGORIES = ["Agent/tools", "Sees images", "Coding", "Reasoning", "Small and fast"];
@@ -58,6 +60,7 @@ export function ModelsScreen() {
   const [cache, setCache] = useState<HfCacheView | null>(null);
   const [board, setBoard] = useState<BenchBoard>({ winners: [], summaries: [] });
   const [hubLimit, setHubLimit] = useState(50);
+  const [moveOpen, setMoveOpen] = useState(previewHash() === "move-preview");
 
   async function reload() {
     try {
@@ -228,10 +231,16 @@ export function ModelsScreen() {
           {settings ? ` (${settings.modelsDir})` : ""}.
         </p>
         {settings ? (
-          <button type="button" className="secondary" onClick={() => void openPath(settings.modelsDir)}>
-            Open folder
-          </button>
+          <div className="choice-row">
+            <button type="button" className="secondary" onClick={() => void openPath(settings.modelsDir)}>
+              Open folder
+            </button>
+            <button type="button" className="secondary" onClick={() => setMoveOpen(true)}>
+              Move models from LU
+            </button>
+          </div>
         ) : null}
+        {moveOpen ? <MoveModelsDialog onClose={() => setMoveOpen(false)} /> : null}
         {!loaded ? (
           <p className="muted">Checking the models folder…</p>
         ) : local.length === 0 ? (
@@ -341,13 +350,13 @@ export function ModelsScreen() {
           Search Hugging Face for GGUF files. A download goes into the app models folder
           {settings ? ` (${settings.modelsDir})` : ""}, not into ComfyUI. IQ2 is listed, but the picker starts at Q4_K_M or the next higher quant.
         </p>
-        <div className="button-row">
+        <div className="hub-search">
           <input aria-label="Search Hugging Face" value={query} onChange={(event) => setQuery(event.target.value)} />
           <button type="button" className="primary" disabled={busy} onClick={() => void search()}>
             Search
           </button>
         </div>
-        <div className="chip-row">
+        <div className="chip-row hub-filters">
           {CATEGORIES.map((item) => (
             <button
               key={item}

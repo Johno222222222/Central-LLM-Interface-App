@@ -872,6 +872,16 @@ async fn run_stream(
         }
     }
     request.tools = collect_tools(&request.settings, &settings);
+    if !request.settings.code && !request.settings.agent_id.is_empty() {
+        if let Ok(store) = app.state::<AppState>().store.lock() {
+            if let Ok(Some(agent)) = store.get_agent(&request.settings.agent_id) {
+                request.tools = central_llm_core::restrict_tools(request.tools, &agent.tools);
+            }
+        }
+    }
+    for note in crate::helpers::studio_notes(&app, &request) {
+        request.messages.insert(0, OutgoingMessage::text("system", note));
+    }
     if request.settings.code {
         let folder = request.settings.workspace.trim();
         let note = if folder.is_empty() {
@@ -989,7 +999,12 @@ async fn run_stream(
     let mut steps_used = 0usize;
     let mut force_answer = false;
     let halt = Arc::new(AtomicBool::new(false));
-    for _ in 0..MAX_TOOL_STEPS {
+    let step_cap = if request.settings.code {
+        MAX_TOOL_STEPS
+    } else {
+        settings.agent_step_cap.clamp(1, 100) as usize
+    };
+    for _ in 0..step_cap {
         if flag.load(Ordering::Relaxed) {
             cancelled = true;
             break;
@@ -1119,6 +1134,7 @@ async fn run_stream(
                 started_at: Some(central_llm_core::now_stamp()),
                 finished_at: None,
                 preview: None,
+                children: Vec::new(),
             };
             if central_llm_core::needs_command_approval(&call.name) {
                 if call.name == "update_settings" {
@@ -1158,20 +1174,77 @@ async fn run_stream(
                     continue;
                 }
             }
+            if call.name == "remember" && !settings.memory_auto {
+                if let Ok(fact) = central_llm_core::fact_text(&call.arguments) {
+                    step.arguments = format!("Remember \"{fact}\"");
+                }
+                step.status = "approval".into();
+                emit_step(&app, &chat_id, &assistant_id, &step);
+                let approved = matches!(
+                    wait_approval(&app, &call.id).await,
+                    ApprovalReply::Allow | ApprovalReply::AllowAll
+                );
+                if !approved {
+                    step.finished_at = Some(central_llm_core::now_stamp());
+                    step.status = "denied".into();
+                    step.result = Some("You skipped this fact.".into());
+                    steps.push(step.clone());
+                    emit_step(&app, &chat_id, &assistant_id, &step);
+                    let mut denied = OutgoingMessage::text("tool", "The user did not keep that fact.");
+                    denied.tool_call_id = Some(call.id);
+                    denied.tool_name = Some(call.name);
+                    request.messages.push(denied);
+                    continue;
+                }
+            }
+            if call.name == "spawn_subagent" {
+                let room = step_cap.saturating_sub(steps_used);
+                let output = crate::helpers::run_helper(
+                    &app,
+                    &client,
+                    &request,
+                    &key,
+                    flag.as_ref(),
+                    &settings,
+                    &call.arguments,
+                    room,
+                    |children| {
+                        step.children = children.to_vec();
+                        emit_step(&app, &chat_id, &assistant_id, &step);
+                    },
+                )
+                .await;
+                steps_used += output.steps_used.max(1);
+                step.children = output.children;
+                step.arguments = output.title.clone();
+                step.finished_at = Some(central_llm_core::now_stamp());
+                step.status = "done".into();
+                step.result = Some(output.text.clone());
+                steps.push(step.clone());
+                emit_step(&app, &chat_id, &assistant_id, &step);
+                let mut tool_message = OutgoingMessage::text("tool", output.text);
+                tool_message.tool_call_id = Some(call.id.clone());
+                tool_message.tool_name = Some(call.name.clone());
+                request.messages.push(tool_message);
+                if steps_used >= step_cap {
+                    force_answer = true;
+                }
+                continue;
+            }
             steps_used += 1;
-            let decision = if steps_used > MAX_TOOL_STEPS {
+            let decision = if steps_used > step_cap {
                 RepeatDecision::StopTools
             } else {
                 repeats.decide(&call.name, &call.arguments)
             };
-            if matches!(decision, RepeatDecision::StopTools) || steps_used >= MAX_TOOL_STEPS {
+            if matches!(decision, RepeatDecision::StopTools) || steps_used >= step_cap {
                 force_answer = true;
             }
             let result_text = match decision {
                 RepeatDecision::Run => run_tool(&app, &call.name, &call.arguments, &settings, &chat_id).await,
                 RepeatDecision::AlreadySeen => ALREADY_READ.to_string(),
                 RepeatDecision::StopTools => {
-                    if steps_used > MAX_TOOL_STEPS {
+                    if steps_used > step_cap {
                         STEP_LIMIT_REACHED.to_string()
                     } else {
                         ALREADY_READ.to_string()
@@ -1293,7 +1366,7 @@ async fn run_stream(
     );
 }
 
-fn calls_from_outcome(native: &[ToolCall], text: &str) -> (Vec<ToolCall>, String) {
+pub(crate) fn calls_from_outcome(native: &[ToolCall], text: &str) -> (Vec<ToolCall>, String) {
     if !native.is_empty() {
         return (native.to_vec(), text.to_string());
     }

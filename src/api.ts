@@ -2,6 +2,16 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { estimateTokens } from "./lib/chatText";
 import {
+  previewAgents,
+  previewCollections,
+  previewMemories,
+  previewMove,
+  previewPersonas,
+  previewPlugins,
+  previewSearch,
+  viewChat,
+} from "./lib/studioPreview";
+import {
   defaultChatSettings,
   type AppSettings,
   type Attachment,
@@ -29,6 +39,13 @@ import {
   type BenchBoard,
   type BenchResult,
   type BenchStatus,
+  type Persona,
+  type AgentProfile,
+  type MemoryFact,
+  type KbCollection,
+  type PluginRow,
+  type LuPreview,
+  type ChatSearchHit,
 } from "./types";
 
 export function isTauri(): boolean {
@@ -143,7 +160,184 @@ export const api = {
   readCodeFile,
   listCodeEdits,
   resolveCodeEdit,
+  listPlugins,
+  listPersonas,
+  savePersona,
+  deletePersona,
+  listAgents,
+  saveAgent,
+  deleteAgent,
+  listMemories,
+  saveMemory,
+  deleteMemory,
+  searchChats,
+  listCollections,
+  saveCollection,
+  deleteCollection,
+  indexKnowledge,
+  previewLuMove,
+  moveLuModels,
+  deleteLuFolders,
 };
+
+const studioMemory = previewMemories.map((fact) => ({ ...fact }));
+const studioPersonas = previewPersonas.map((persona) => ({ ...persona }));
+const studioAgents = previewAgents.map((agent) => ({ ...agent }));
+const studioCollections = previewCollections.map((collection) => ({ ...collection }));
+
+async function listPlugins(): Promise<PluginRow[]> {
+  if (!isTauri()) {
+    const saved = preview.settings.mcpServers.map((server) => ({
+      id: server.id,
+      name: server.name,
+      kind: "mcp",
+      enabled: server.enabled,
+      approval: "Each call when a tool writes, deletes, or runs a command",
+      detail: `${server.command} ${server.args.join(" ")}`.trim(),
+    }));
+    const builtin = previewPlugins
+      .filter((row) => row.kind !== "mcp")
+      .map((row) => {
+        if (row.id === "calculator") return { ...row, enabled: preview.settings.calculatorEnabled };
+        if (row.id === "weather") return { ...row, enabled: preview.settings.weatherEnabled };
+        return row;
+      });
+    const extra = preview.settings.mcpServers.length > 0 ? saved : previewPlugins.filter((row) => row.kind === "mcp");
+    return [...builtin, ...extra];
+  }
+  return invoke("list_plugins");
+}
+
+async function listPersonas(): Promise<Persona[]> {
+  if (!isTauri()) return studioPersonas.map((persona) => ({ ...persona }));
+  return invoke("list_personas");
+}
+
+async function savePersona(persona: Persona): Promise<Persona> {
+  if (!isTauri()) {
+    const next = { ...persona, id: persona.id || crypto.randomUUID() };
+    const index = studioPersonas.findIndex((item) => item.id === next.id);
+    if (index >= 0) studioPersonas[index] = next;
+    else studioPersonas.push(next);
+    return next;
+  }
+  return invoke("save_persona", { persona });
+}
+
+async function deletePersona(id: string): Promise<void> {
+  if (!isTauri()) {
+    const index = studioPersonas.findIndex((item) => item.id === id);
+    if (index >= 0) studioPersonas.splice(index, 1);
+    return;
+  }
+  await invoke("delete_persona", { id });
+}
+
+async function listAgents(): Promise<AgentProfile[]> {
+  if (!isTauri()) return studioAgents.map((agent) => ({ ...agent, tools: [...agent.tools] }));
+  return invoke("list_agents");
+}
+
+async function saveAgent(agent: AgentProfile): Promise<AgentProfile> {
+  if (!isTauri()) {
+    const next = { ...agent, id: agent.id || crypto.randomUUID(), tools: [...agent.tools] };
+    const index = studioAgents.findIndex((item) => item.id === next.id);
+    if (index >= 0) studioAgents[index] = next;
+    else studioAgents.push(next);
+    return next;
+  }
+  return invoke("save_agent", { agent });
+}
+
+async function deleteAgent(id: string): Promise<void> {
+  if (!isTauri()) {
+    const index = studioAgents.findIndex((item) => item.id === id);
+    if (index >= 0) studioAgents.splice(index, 1);
+    return;
+  }
+  await invoke("delete_agent", { id });
+}
+
+async function listMemories(agentId = ""): Promise<MemoryFact[]> {
+  if (!isTauri()) return studioMemory.filter((fact) => fact.agentId === agentId).map((fact) => ({ ...fact }));
+  return invoke("list_memories", { agentId });
+}
+
+async function saveMemory(fact: MemoryFact): Promise<MemoryFact> {
+  if (!isTauri()) {
+    const next = { ...fact, id: fact.id || crypto.randomUUID(), createdAt: fact.createdAt || new Date().toISOString() };
+    const index = studioMemory.findIndex((item) => item.id === next.id);
+    if (index >= 0) studioMemory[index] = next;
+    else studioMemory.push(next);
+    return next;
+  }
+  return invoke("save_memory", { fact });
+}
+
+async function deleteMemory(id: string): Promise<void> {
+  if (!isTauri()) {
+    const index = studioMemory.findIndex((item) => item.id === id);
+    if (index >= 0) studioMemory.splice(index, 1);
+    return;
+  }
+  await invoke("delete_memory", { id });
+}
+
+async function searchChats(query: string): Promise<ChatSearchHit[]> {
+  if (!isTauri()) {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return [];
+    return previewSearch.filter((hit) => `${hit.title} ${hit.snippet}`.toLowerCase().includes(needle) || needle.includes("salmon"));
+  }
+  return invoke("search_chats", { query });
+}
+
+async function listCollections(): Promise<KbCollection[]> {
+  if (!isTauri()) return studioCollections.map((collection) => ({ ...collection }));
+  return invoke("list_collections");
+}
+
+async function saveCollection(collection: KbCollection): Promise<KbCollection> {
+  if (!isTauri()) {
+    const next = { ...collection, id: collection.id || crypto.randomUUID() };
+    const index = studioCollections.findIndex((item) => item.id === next.id);
+    if (index >= 0) studioCollections[index] = next;
+    else studioCollections.push(next);
+    return next;
+  }
+  return invoke("save_collection", { collection });
+}
+
+async function deleteCollection(id: string): Promise<void> {
+  if (!isTauri()) {
+    const index = studioCollections.findIndex((item) => item.id === id);
+    if (index >= 0) studioCollections.splice(index, 1);
+    return;
+  }
+  await invoke("delete_collection", { id });
+}
+
+async function indexKnowledge(collectionId: string, paths: string[]): Promise<number> {
+  if (!isTauri()) return paths.length || 2;
+  return invoke("index_knowledge", { collectionId, paths });
+}
+
+async function previewLuMove(): Promise<LuPreview> {
+  if (!isTauri()) return structuredClone(previewMove);
+  return invoke("preview_lu_move");
+}
+
+async function moveLuModels(): Promise<LuPreview> {
+  if (!isTauri()) {
+    return { files: [], folders: previewMove.folders.map((folder) => ({ ...folder, bytes: 0 })) };
+  }
+  return invoke("move_lu_models");
+}
+
+async function deleteLuFolders(paths: string[]): Promise<LuPreview> {
+  if (!isTauri()) return { files: [], folders: [] };
+  return invoke("delete_lu_folders", { paths });
+}
 
 async function getSettings(): Promise<AppSettings> {
   if (!isTauri()) return structuredClone(preview.settings);
@@ -237,7 +431,7 @@ async function unloadAll(): Promise<string> {
 }
 
 async function listChats(): Promise<ChatSummary[]> {
-  if (!isTauri()) return preview.chats.map(summarize);
+  if (!isTauri()) return preview.chats.map((chat) => summarize(viewChat(chat)));
   return invoke("list_chats");
 }
 
@@ -245,7 +439,7 @@ async function getChat(id: string): Promise<Chat> {
   if (!isTauri()) {
     const chat = preview.chats.find((item) => item.id === id);
     if (!chat) throw new Error("That chat is not on this computer.");
-    return structuredClone(chat);
+    return viewChat(chat);
   }
   return invoke("get_chat", { id });
 }
@@ -1057,6 +1251,10 @@ const preview = {
     ttsVoice: "en_US-lessac-medium",
     micDevice: "",
     desktopStepCap: 25,
+    calculatorEnabled: true,
+    weatherEnabled: false,
+    memoryAuto: false,
+    agentStepCap: 25,
   } as AppSettings,
   runtime: {
     mode: "bundled",

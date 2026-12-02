@@ -231,11 +231,10 @@ pub enum Approval {
 }
 
 pub fn approval_for(name: &str) -> Approval {
-    match name {
-        "shell" | "update_settings" | "desktop_click" | "desktop_type" | "desktop_key" => {
-            Approval::EachCall
-        }
-        _ => Approval::None,
+    if crate::plugins::needs_each_call(name) {
+        Approval::EachCall
+    } else {
+        Approval::None
     }
 }
 

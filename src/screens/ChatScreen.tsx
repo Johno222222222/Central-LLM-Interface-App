@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState, type Dispatch, type PointerEvent, type RefObject, type SetStateAction } from "react";
 import { api, isTauri, onDesktopSession, onSettingsChanged, subscribe } from "../api";
+import { AgentMenu } from "../components/AgentMenu";
 import { DESKTOP_PREVIEW_SHOT, DesktopApproval, DesktopBanner } from "../components/DesktopApproval";
+import { KnowledgeMenu } from "../components/KnowledgeMenu";
+import { PersonaMenu } from "../components/PersonaMenu";
 import { contextSteps, MessageView } from "../components/MessageView";
 import { ToolsMenu } from "../components/ToolsMenu";
 import { CodePanel } from "../components/CodePanel";
@@ -8,9 +11,10 @@ import { ModelPicker } from "../components/ModelPicker";
 import { PillSelect } from "../components/PillSelect";
 import { SamplingPopover } from "../components/SamplingPopover";
 import { askDelete, deleteAfterYes } from "../lib/confirm";
+import { previewHash, previewSearch } from "../lib/studioPreview";
 import { assistantErrorText, chatPickerModels, cycleEffort, effortLabel, estimateTokens, formatContext } from "../lib/chatText";
 import { encodeWav, wavBase64 } from "../lib/wav";
-import type { AppSettings, Attachment, CatalogModel, Chat, ChatMessage, ChatSummary } from "../types";
+import type { AppSettings, Attachment, CatalogModel, Chat, ChatMessage, ChatSearchHit, ChatSummary } from "../types";
 
 export function ChatScreen() {
   const [chats, setChats] = useState<ChatSummary[]>([]);
@@ -22,6 +26,8 @@ export function ChatScreen() {
   const [error, setError] = useState<string | null>(null);
   const [sampling, setSampling] = useState(false);
   const [pendingApproval, setPendingApproval] = useState<string | null>(null);
+  const [chatQuery, setChatQuery] = useState(() => (previewHash() === "chat-bar" ? "salmon" : ""));
+  const [chatHits, setChatHits] = useState<ChatSearchHit[]>(() => (previewHash() === "chat-bar" ? previewSearch : []));
   const [editingId, setEditingId] = useState<string | null>(null);
   const [listening, setListening] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
@@ -82,9 +88,16 @@ export function ChatScreen() {
             }),
           };
         });
+        const pendingChild = event.step.children?.find((child) => child.status === "approval");
         if (event.step.status === "approval") setPendingApproval(event.step.id);
-        if (event.step.status === "done" || event.step.status === "denied") {
-          setPendingApproval((current) => (current === event.step.id ? null : current));
+        else if (pendingChild) setPendingApproval(pendingChild.id);
+        if (event.step.status === "done" || event.step.status === "denied" || event.step.status === "running") {
+          setPendingApproval((current) => {
+            if (!current) return current;
+            if (current === event.step.id && event.step.status !== "approval") return null;
+            if (event.step.children?.some((child) => child.id === current && child.status !== "approval")) return null;
+            return current;
+          });
         }
       },
       onDone: (event) => {
@@ -501,6 +514,16 @@ export function ChatScreen() {
   const limit = (selected?.provider === "local" ? selected.contextLimit : chat?.contextLimit) || chat?.contextLimit || 8192;
 
   const approvalStep = pendingApproval ? pendingStep(chat, pendingApproval) : undefined;
+  useEffect(() => {
+    if (!chatQuery.trim()) {
+      setChatHits([]);
+      return;
+    }
+    const handle = window.setTimeout(() => {
+      void api.searchChats(chatQuery).then(setChatHits).catch(() => setChatHits([]));
+    }, 200);
+    return () => window.clearTimeout(handle);
+  }, [chatQuery]);
   return (
     <div className="chat-shell">
       {desktopActive ? <DesktopBanner onStop={() => void api.stopDesktop()} /> : null}
@@ -508,6 +531,23 @@ export function ChatScreen() {
         <button type="button" className="new-chat" onClick={() => void newChat()}>
           New chat
         </button>
+        <input
+          className="chat-search"
+          aria-label="Search chats"
+          placeholder="Search chats"
+          value={chatQuery}
+          onChange={(event) => setChatQuery(event.target.value)}
+        />
+        {chatHits.length > 0 ? (
+          <div className="chat-list">
+            {chatHits.map((hit) => (
+              <button key={hit.chatId} type="button" className="chat-open" onClick={() => void openChat(hit.chatId)}>
+                <strong>{hit.title}</strong>
+                <span>{hit.snippet}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
         <div className="chat-list">
           {chats.map((item) => (
             <div key={item.id} className={item.id === chatId ? "chat-row active" : "chat-row"}>
@@ -572,7 +612,7 @@ export function ChatScreen() {
             void send();
           }}
         >
-          <div className="composer-tools">
+          <div className="composer-line">
             <ModelPicker
               models={models}
               selectedId={chat?.modelId ?? ""}
@@ -627,6 +667,8 @@ export function ChatScreen() {
             >
               Effort: {effortLabel(chat?.settings.effort ?? "default")}
             </button>
+          </div>
+          <div className="composer-line">
             <button
               type="button"
               className={chat?.settings.code ? "chip on" : "chip"}
@@ -643,6 +685,27 @@ export function ChatScreen() {
             >
               Desktop
             </button>
+            {chat ? (
+              <PersonaMenu
+                personaId={chat.settings.personaId || ""}
+                disabled={Boolean(streamingId)}
+                onChange={(personaId) => void saveSettings({ ...chat.settings, personaId })}
+              />
+            ) : null}
+            {chat ? (
+              <AgentMenu
+                agentId={chat.settings.agentId || ""}
+                disabled={Boolean(streamingId)}
+                onChange={(agentId) => void saveSettings({ ...chat.settings, agentId })}
+              />
+            ) : null}
+            {chat ? (
+              <KnowledgeMenu
+                collectionId={chat.settings.kbCollectionId || ""}
+                disabled={Boolean(streamingId)}
+                onChange={(kbCollectionId) => void saveSettings({ ...chat.settings, kbCollectionId })}
+              />
+            ) : null}
             <button
               type="button"
               className={listening ? "chip on listening" : "chip"}
@@ -671,6 +734,7 @@ export function ChatScreen() {
               ).map((voice) => ({
                 id: voice.id,
                 label: voice.available ? voice.label : `${voice.label} — not installed`,
+                short: shortVoice(voice.label),
                 disabled: !voice.available,
               }))}
               onChange={(id) => {
@@ -758,7 +822,7 @@ export function ChatScreen() {
             <div className="desktop-approval-dock">
               <DesktopApproval callId={pendingApproval} label={approvalStep.arguments} preview={approvalStep.preview} />
             </div>
-          ) : pendingApproval ? (
+          ) : pendingApproval && approvalStep && approvalStep.name !== "remember" ? (
             <div className="approval-card">
               <strong>{approvalStep?.name === "update_settings" ? "Change setting" : "Allow this action?"}</strong>
               <p>{approvalStep?.arguments}</p>
@@ -790,7 +854,13 @@ function useTicker(active: boolean) {
 }
 
 function pendingStep(chat: Chat | null, id: string) {
-  return chat?.messages.flatMap((message) => message.toolSteps ?? []).find((step) => step.id === id);
+  const steps = chat?.messages.flatMap((message) => message.toolSteps ?? []) ?? [];
+  for (const step of steps) {
+    if (step.id === id) return step;
+    const child = step.children?.find((item) => item.id === id);
+    if (child) return child;
+  }
+  return undefined;
 }
 
 function paint(
@@ -855,6 +925,13 @@ function takeSentences(spoken: { current: string }, full: string, done: boolean)
     sentences.push(rest.trim());
   }
   return sentences;
+}
+
+function shortVoice(label: string): string {
+  if (label.toLowerCase().includes("chatterbox")) return "Chatterbox";
+  if (label.startsWith("Piper")) return "Piper · Lessac";
+  const cut = label.split(" (")[0];
+  return cut.length > 18 ? `${cut.slice(0, 16)}…` : cut;
 }
 
 async function blobToTranscript(blob: Blob): Promise<string> {
