@@ -658,36 +658,20 @@ fn launch_target(target: &str) -> Result<(), String> {
 
 #[cfg(windows)]
 fn type_text(text: &str) -> Result<(), String> {
-    if text.chars().count() > 10 {
-        paste_text(text)
-    } else {
-        type_unicode(text)
+    if text.is_empty() {
+        return Ok(());
     }
-}
-
-#[cfg(windows)]
-fn type_unicode(text: &str) -> Result<(), String> {
-    for ch in text.chars() {
-        if ch == '\n' {
-            tap_vk(0x0D);
-        } else if ch != '\r' {
-            let mut buffer = [0u16; 2];
-            for unit in ch.encode_utf16(&mut buffer) {
-                send_unicode(*unit);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    Ok(())
+    // Win11 Notepad drops keystrokes from SendInput. Paste the whole string.
+    paste_text(text)
 }
 
 #[cfg(windows)]
 fn paste_text(text: &str) -> Result<(), String> {
     let previous = clipboard_text();
     set_clipboard(text)?;
-    std::thread::sleep(Duration::from_millis(40));
+    std::thread::sleep(Duration::from_millis(80));
     chord_ctrl_v();
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(400));
     if let Some(saved) = previous {
         let _ = set_clipboard(&saved);
     }
@@ -715,20 +699,13 @@ fn release_vk(vk: u16) {
 fn chord_ctrl_v() {
     let ctrl = 0x11u16;
     let key_v = u16::from(b'V');
-    send_inputs(&[
-        key_event(ctrl, 0, false),
-        key_event(key_v, 0, false),
-        key_event(key_v, 0, true),
-        key_event(ctrl, 0, true),
-    ]);
-}
-
-#[cfg(windows)]
-fn send_unicode(unit: u16) {
-    send_inputs(&[
-        key_event(0, unit, false),
-        key_event(0, unit, true),
-    ]);
+    send_inputs(&[key_event(ctrl, 0, false)]);
+    std::thread::sleep(Duration::from_millis(30));
+    send_inputs(&[key_event(key_v, 0, false)]);
+    std::thread::sleep(Duration::from_millis(30));
+    send_inputs(&[key_event(key_v, 0, true)]);
+    std::thread::sleep(Duration::from_millis(30));
+    send_inputs(&[key_event(ctrl, 0, true)]);
 }
 
 #[cfg(windows)]
@@ -1001,21 +978,32 @@ mod e2e {
             origin_x: 0,
             origin_y: 0,
         };
+        let eggs = "Eggs";
         let list = "Shopping list:\n1. Eggs\n2. Butter, milk & bread\n3. Salmon $12.99";
         let mut task = DesktopTask::new(25);
         let open = parse_desktop_action(r#"{"action":"open","target":"notepad"}"#).unwrap();
+        let short = DesktopAction::Type { text: eggs.to_string() };
         let typed = DesktopAction::Type { text: list.to_string() };
         let done = parse_desktop_action(r#"{"action":"done","summary":"List written"}"#).unwrap();
         let mut rows = 0u32;
-        for action in [&open, &typed, &done] {
+        for action in [&open, &short, &typed, &done] {
             if let central_llm_core::ActionOutcome::Finish { .. } =
                 central_llm_core::on_model_action(rows, action)
             {
-                assert_eq!(rows, 2, "done must stop after open and the one type action");
+                assert_eq!(rows, 3, "done must stop after open and the two paste actions");
                 break;
             }
             assert_eq!(task.gate(), StepPermit::NeedsApproval);
             assert!(task.apply(ApprovalChoice::Allow));
+            if rows == 2 {
+                let hwnd = find_notepad().expect("notepad window");
+                focus_window(hwnd);
+                click_window(hwnd);
+                std::thread::sleep(Duration::from_millis(150));
+                let select_all = parse_desktop_action(r#"{"action":"key","keys":["ctrl","a"]}"#).unwrap();
+                perform_action(&select_all, &geo).expect("select eggs");
+                std::thread::sleep(Duration::from_millis(100));
+            }
             perform_action(action, &geo).expect("action");
             task.record_executed();
             rows += 1;
@@ -1025,29 +1013,40 @@ mod e2e {
                 click_window(hwnd);
                 std::thread::sleep(Duration::from_millis(400));
             }
+            if rows == 2 {
+                let shot = capture_primary().expect("eggs screenshot");
+                std::fs::write(dir.join("notepad-eggs.png"), &shot.png).expect("write eggs shot");
+                let got = read_notepad(&geo);
+                assert_eq!(got.trim(), eggs, "short paste was {got:?}");
+            }
         }
-        assert_eq!(rows, 2);
-        let hwnd = find_notepad().expect("notepad window");
-        focus_window(hwnd);
-        click_window(hwnd);
-        std::thread::sleep(Duration::from_millis(200));
-        let select_all = parse_desktop_action(r#"{"action":"key","keys":["ctrl","a"]}"#).unwrap();
-        let copy = parse_desktop_action(r#"{"action":"key","keys":["ctrl","c"]}"#).unwrap();
-        perform_action(&select_all, &geo).expect("select");
-        std::thread::sleep(Duration::from_millis(80));
-        perform_action(&copy, &geo).expect("copy");
-        std::thread::sleep(Duration::from_millis(200));
-        let copied = clipboard_text().unwrap_or_default().replace("\r\n", "\n");
-        let text = notepad_text(hwnd).unwrap_or_default().replace("\r\n", "\n");
+        assert_eq!(rows, 3);
+        let got = read_notepad(&geo);
         let shot = capture_primary().expect("screenshot");
         let file = dir.join("notepad-hello.png");
         std::fs::write(&file, &shot.png).expect("write screenshot");
-        let found = copied.contains(list) || text.contains(list);
-        assert!(
-            found,
-            "notepad text was {text:?}, clipboard was {copied:?}; screenshot {}",
+        assert_eq!(
+            got.trim(),
+            list,
+            "notepad text was {got:?}; screenshot {}",
             file.display()
         );
+    }
+
+    fn read_notepad(geo: &CaptureGeometry) -> String {
+        let hwnd = find_notepad().expect("notepad window");
+        focus_window(hwnd);
+        click_window(hwnd);
+        std::thread::sleep(Duration::from_millis(150));
+        let select_all = parse_desktop_action(r#"{"action":"key","keys":["ctrl","a"]}"#).unwrap();
+        let copy = parse_desktop_action(r#"{"action":"key","keys":["ctrl","c"]}"#).unwrap();
+        perform_action(&select_all, geo).expect("select");
+        std::thread::sleep(Duration::from_millis(80));
+        perform_action(&copy, geo).expect("copy");
+        std::thread::sleep(Duration::from_millis(200));
+        let copied = clipboard_text().unwrap_or_default().replace("\r\n", "\n");
+        let direct = notepad_text(hwnd).unwrap_or_default().replace("\r\n", "\n");
+        if copied.trim().is_empty() { direct } else { copied }
     }
 
     fn wait_notepad() -> windows_sys::Win32::Foundation::HWND {
