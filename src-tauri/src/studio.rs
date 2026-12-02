@@ -103,6 +103,12 @@ pub fn import_local_mcp_servers(
             existing.command = incoming.command;
             existing.args = incoming.args;
             existing.url = incoming.url;
+            if !incoming.headers.is_empty() {
+                existing.headers = incoming.headers;
+            }
+            if !incoming.env.is_empty() {
+                existing.env = incoming.env;
+            }
             existing.approval = incoming.approval;
             existing.enabled = incoming.enabled;
         } else {

@@ -57,6 +57,10 @@ async fn tick(app: &AppHandle) {
         ) {
             continue;
         }
+        let provider = ProviderId::from_slug(&task.provider).unwrap_or(ProviderId::Local);
+        if provider == ProviderId::Local && crate::is_local_gpu_busy(&app.state::<AppState>()) {
+            continue;
+        }
         let _ = execute_task(app, &task).await;
     }
 }
@@ -138,6 +142,13 @@ pub async fn run_schedule_now(app: AppHandle, id: String) -> Result<ScheduledTas
             .find(|item| item.id == id)
             .ok_or("That scheduled task no longer exists.")?
     };
+    let provider = ProviderId::from_slug(&task.provider).unwrap_or(ProviderId::Local);
+    if provider == ProviderId::Local && crate::is_local_gpu_busy(&app.state::<AppState>()) {
+        return Err(
+            "Finish or stop the active local chat, benchmark, or ComfyUI run before starting a local scheduled task."
+                .into(),
+        );
+    }
     execute_task(&app, &task).await?;
     let state = app.state::<AppState>();
     let store = state

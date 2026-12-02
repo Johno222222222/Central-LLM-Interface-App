@@ -311,8 +311,13 @@ pub async fn run_workflow(
     app: AppHandle,
     workflow_id: String,
     values: Vec<InputValue>,
+    subfolder: Option<String>,
 ) -> Result<CreateRun, String> {
-    execute_workflow_with_vram_swap(&app, &workflow_id, values, None, false).await
+    let clean = subfolder
+        .as_deref()
+        .map(central_llm_core::sanitize_subfolder)
+        .filter(|s| !s.is_empty());
+    execute_workflow_with_vram_swap(&app, &workflow_id, values, clean.as_deref(), false).await
 }
 
 pub async fn execute_workflow_with_vram_swap(
@@ -371,6 +376,15 @@ pub async fn execute_workflow_with_vram_swap(
     let mut prompt =
         crate::comfy_frontend::convert_with_frontend(app, &origin, &graph, &values).await?;
     apply_prompt_overrides(&mut prompt, &values);
+    struct BusyGuard<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for BusyGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
+    state.create_running.store(true, Ordering::Relaxed);
+    let _create_busy = BusyGuard(&state.create_running);
+
     let swapped_llama_model = free_gpu_for_comfy(app, &state, &origin).await;
     state.create_cancel.store(false, Ordering::Relaxed);
     let client_id = new_id();

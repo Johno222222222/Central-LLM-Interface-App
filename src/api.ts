@@ -817,9 +817,13 @@ async function listCreateRuns(workflowId: string): Promise<CreateRun[]> {
   return invoke("list_create_runs", { workflowId });
 }
 
-async function runWorkflow(workflowId: string, values: { nodeId: string; name: string; value: unknown }[]): Promise<CreateRun> {
+async function runWorkflow(
+  workflowId: string,
+  values: { nodeId: string; name: string; value: unknown }[],
+  subfolder?: string,
+): Promise<CreateRun> {
   if (!isTauri()) throw new Error("ComfyUI Desktop is not running. Start it, then try Create again.");
-  return invoke("run_workflow", { workflowId, values });
+  return invoke("run_workflow", { workflowId, values, subfolder: subfolder || null });
 }
 
 async function installNodePack(gitUrl: string): Promise<string> {

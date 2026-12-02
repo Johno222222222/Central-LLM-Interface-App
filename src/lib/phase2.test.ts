@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { api } from "../api";
+import { dequeueApproval, enqueueApproval } from "./chatText";
 import { defaultChatSettings, TOOL_TOGGLES } from "../types";
 
 describe("Phase 2 v0.9.0 settings & studio API", () => {
@@ -76,5 +77,19 @@ describe("Phase 2 v0.9.0 settings & studio API", () => {
     await api.deleteSchedule(task.id);
     const list = await api.listSchedules();
     expect(list.some((item) => item.id === task.id)).toBe(false);
+  });
+
+  it("queues and dequeues concurrent cloud subagent tool approvals in FIFO order", () => {
+    let queue: string[] = [];
+    queue = enqueueApproval(queue, "helper-1-shell");
+    queue = enqueueApproval(queue, "helper-2-mcp");
+    queue = enqueueApproval(queue, "helper-1-shell"); // duplicate ignored
+    expect(queue).toEqual(["helper-1-shell", "helper-2-mcp"]);
+
+    queue = dequeueApproval(queue, "helper-1-shell");
+    expect(queue).toEqual(["helper-2-mcp"]);
+
+    queue = dequeueApproval(queue, "helper-2-mcp");
+    expect(queue).toEqual([]);
   });
 });

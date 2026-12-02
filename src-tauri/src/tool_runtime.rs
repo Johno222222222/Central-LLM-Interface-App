@@ -873,6 +873,9 @@ fn mcp_exchange(server: &McpServerConfig, outbound: &[Value]) -> Result<Vec<Valu
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if !server.env.is_empty() {
+        command.envs(&server.env);
+    }
     hide_console(&mut command);
     let mut child = command
         .spawn()
@@ -942,6 +945,7 @@ fn mcp_exchange(server: &McpServerConfig, outbound: &[Value]) -> Result<Vec<Valu
 fn mcp_http_exchange(server: &McpServerConfig, outbound: &[Value]) -> Result<Vec<Value>, String> {
     let url = server.url.trim().to_string();
     let name = server.name.clone();
+    let headers = server.headers.clone();
     let payloads = outbound.to_vec();
     std::thread::spawn(move || -> Result<Vec<Value>, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -962,6 +966,11 @@ fn mcp_http_exchange(server: &McpServerConfig, outbound: &[Value]) -> Result<Vec
                     .header("Accept", "application/json, text/event-stream")
                     .header("Content-Type", "application/json")
                     .json(payload);
+                for (k, v) in &headers {
+                    if !k.trim().is_empty() {
+                        req = req.header(k.trim(), v);
+                    }
+                }
                 if let Some(sid) = session_id.as_deref() {
                     req = req.header("Mcp-Session-Id", sid);
                 }

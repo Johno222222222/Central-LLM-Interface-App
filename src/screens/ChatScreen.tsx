@@ -13,11 +13,11 @@ import { PillSelect } from "../components/PillSelect";
 import { SamplingPopover } from "../components/SamplingPopover";
 import { askDelete, deleteAfterYes } from "../lib/confirm";
 import { previewHash, previewSearch } from "../lib/studioPreview";
-import { assistantErrorText, chatPickerModels, cycleEffort, effortLabel, estimateTokens, formatContext } from "../lib/chatText";
+import { assistantErrorText, chatPickerModels, cycleEffort, dequeueApproval, effortLabel, enqueueApproval, estimateTokens, formatContext } from "../lib/chatText";
 import { encodeWav, wavBase64 } from "../lib/wav";
 import type { AppSettings, Attachment, CatalogModel, Chat, ChatMessage, ChatSearchHit, ChatSummary, Project } from "../types";
 
-export function ChatScreen() {
+export function ChatScreen({ active = true }: { active?: boolean } = {}) {
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState("");
@@ -26,11 +26,13 @@ export function ChatScreen() {
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState<Attachment[]>([]);
   const [dragging, setDragging] = useState(false);
+  const activeRef = useRef(active);
   const [lightbox, setLightbox] = useState<{ src: string; name: string } | null>(null);
   const [streamingId, setStreamingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sampling, setSampling] = useState(false);
-  const [pendingApproval, setPendingApproval] = useState<string | null>(null);
+  const [pendingApprovals, setPendingApprovals] = useState<string[]>([]);
+  const pendingApproval = pendingApprovals[0] ?? null;
   const [chatQuery, setChatQuery] = useState(() => (previewHash() === "chat-bar" ? "salmon" : ""));
   const [chatHits, setChatHits] = useState<ChatSearchHit[]>(() => (previewHash() === "chat-bar" ? previewSearch : []));
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -93,20 +95,29 @@ export function ChatScreen() {
             }),
           };
         });
-        const pendingChild = event.step.children?.find((child) => child.status === "approval");
-        if (event.step.status === "approval") setPendingApproval(event.step.id);
-        else if (pendingChild) setPendingApproval(pendingChild.id);
-        if (event.step.status === "done" || event.step.status === "denied" || event.step.status === "running") {
-          setPendingApproval((current) => {
-            if (!current) return current;
-            if (current === event.step.id && event.step.status !== "approval") return null;
-            if (event.step.children?.some((child) => child.id === current && child.status !== "approval")) return null;
-            return current;
-          });
-        }
+        setPendingApprovals((queue) => {
+          let next = queue;
+          if (event.step.status === "approval") {
+            next = enqueueApproval(next, event.step.id);
+          } else {
+            next = dequeueApproval(next, event.step.id);
+          }
+          for (const child of event.step.children ?? []) {
+            if (child.status === "approval") {
+              next = enqueueApproval(next, child.id);
+            } else {
+              next = dequeueApproval(next, child.id);
+            }
+          }
+          return next;
+        });
+      },
+      onApproval: (event) => {
+        setPendingApprovals((queue) => enqueueApproval(queue, event.callId));
       },
       onDone: (event) => {
         setStreamingId((id) => (id === event.messageId ? null : id));
+        setPendingApprovals([]);
         setChat((existing) => {
           if (!existing || existing.id !== event.chatId) return existing;
           const painted = paint(existing, event.messageId, buffers.current) ?? existing;
@@ -189,7 +200,7 @@ export function ChatScreen() {
         ],
       };
     });
-    setPendingApproval("desktop-preview");
+    setPendingApprovals((queue) => enqueueApproval(queue, "desktop-preview"));
   }, [desktopPreview, chat]);
 
   useEffect(() => {
@@ -215,13 +226,18 @@ export function ChatScreen() {
   }, [lightbox]);
 
   useEffect(() => {
+    activeRef.current = active;
+    if (!active) setDragging(false);
+  }, [active]);
+
+  useEffect(() => {
     if (!isTauri()) return;
     let alive = true;
     let stop = () => {};
     void import("@tauri-apps/api/webview")
       .then(({ getCurrentWebview }) =>
         getCurrentWebview().onDragDropEvent((event) => {
-          if (!alive) return;
+          if (!alive || !activeRef.current) return;
           if (event.payload.type === "over") {
             setDragging(true);
           } else if (event.payload.type === "leave") {
@@ -1077,10 +1093,26 @@ export function ChatScreen() {
               <strong>{approvalStep?.name === "update_settings" ? "Change setting" : "Allow this action?"}</strong>
               <p>{approvalStep?.arguments}</p>
               <div className="choice-row">
-                <button type="button" className="primary" onClick={() => void api.resolveToolApproval(pendingApproval, true)}>
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => {
+                    const id = pendingApproval;
+                    setPendingApprovals((queue) => dequeueApproval(queue, id));
+                    void api.resolveToolApproval(id, true);
+                  }}
+                >
                   {approvalStep?.name === "update_settings" ? "Approve" : "Allow"}
                 </button>
-                <button type="button" className="secondary" onClick={() => void api.resolveToolApproval(pendingApproval, false)}>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => {
+                    const id = pendingApproval;
+                    setPendingApprovals((queue) => dequeueApproval(queue, id));
+                    void api.resolveToolApproval(id, false);
+                  }}
+                >
                   Deny
                 </button>
               </div>

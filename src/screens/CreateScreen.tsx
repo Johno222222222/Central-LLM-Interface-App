@@ -6,7 +6,7 @@ import { SplatView } from "../components/SplatView";
 import { PillSelect } from "../components/PillSelect";
 import { askConfirm, deleteAfterYes } from "../lib/confirm";
 import { isSourceField, resolveSource, type SourceKind } from "../lib/mediaSource";
-import type { ComfyStatus, CreateKind, CreateOutput, CreateRun, LibraryItem, StoredWorkflow, WorkflowInput } from "../types";
+import type { ComfyStatus, CreateKind, CreateOutput, CreateRun, LibraryItem, Project, StoredWorkflow, WorkflowInput } from "../types";
 
 const HEADERS: { id: CreateKind; label: string }[] = [
   { id: "image", label: "Image" },
@@ -95,6 +95,8 @@ export function CreateScreen() {
   const [inputDir, setInputDir] = useState("");
   const [comfyOrigin, setComfyOrigin] = useState("http://127.0.0.1:8188");
   const [compare, setCompare] = useState(false);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [projectId, setProjectId] = useState("");
   const selected = workflows.find((item) => item.id === selectedId) ?? null;
   const header = HEADERS.find((item) => item.id === kind) ?? HEADERS[0];
   const subModeOptions = SUB_MODES[kind];
@@ -122,13 +124,15 @@ export function CreateScreen() {
   }, []);
 
   async function refresh() {
-    const [nextStatus, nextWorkflows, settings] = await Promise.all([
+    const [nextStatus, nextWorkflows, settings, nextProjects] = await Promise.all([
       api.comfyStatus(),
       api.listWorkflows(),
       api.getSettings(),
+      api.listProjects().catch(() => [] as Project[]),
     ]);
     setStatus(nextStatus);
     setWorkflows(nextWorkflows);
+    setProjects(nextProjects);
     const root = settings.comfyPath.replace(/[\\/]+$/, "");
     setInputDir(nextStatus.inputDir || (root ? `${root}\\input` : ""));
     const host = settings.comfyHost.trim() || "127.0.0.1";
@@ -203,7 +207,8 @@ export function CreateScreen() {
         const targets = input.targets?.length ? input.targets : [{ nodeId: input.nodeId, name: input.name }];
         return targets.map((target) => ({ nodeId: target.nodeId, name: target.name, value }));
       });
-      const result = await api.runWorkflow(selected.id, payload);
+      const activeProject = projects.find((project) => project.id === projectId);
+      const result = await api.runWorkflow(selected.id, payload, activeProject?.comfySubfolder || undefined);
       setRuns((list) => [result, ...list]);
       setOutputs(result.outputs);
       setShown(0);
@@ -448,6 +453,23 @@ export function CreateScreen() {
                   onChange={(value) => void saveSubMode(value)}
                 />
               </label>
+              {projects.length > 0 ? (
+                <label className="field">
+                  Output project
+                  <PillSelect
+                    label="Output project"
+                    value={projectId}
+                    options={[
+                      { id: "", label: "Default Create folder" },
+                      ...projects.map((p) => ({
+                        id: p.id,
+                        label: p.comfySubfolder ? `${p.name} (outputs/create/${p.comfySubfolder})` : p.name,
+                      })),
+                    ]}
+                    onChange={setProjectId}
+                  />
+                </label>
+              ) : null}
               <label className="field">
                 Tags
                 <input value={tags} onChange={(event) => setTags(event.target.value)} onBlur={() => void saveTags()} />

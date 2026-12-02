@@ -923,6 +923,31 @@ async fn run_stream(
     limit: u32,
     prior_tokens: u32,
 ) {
+    struct StreamCancelGuard<'a> {
+        app: &'a AppHandle,
+        chat_id: String,
+        flag: &'a Arc<AtomicBool>,
+    }
+    impl Drop for StreamCancelGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(state) = self.app.try_state::<AppState>() {
+                if let Ok(mut cancels) = state.cancels.lock() {
+                    let should_remove = cancels
+                        .get(&self.chat_id)
+                        .is_some_and(|existing| Arc::ptr_eq(existing, self.flag));
+                    if should_remove {
+                        cancels.remove(&self.chat_id);
+                    }
+                }
+            }
+        }
+    }
+    let _cancel_guard = StreamCancelGuard {
+        app: &app,
+        chat_id: chat_id.clone(),
+        flag: &flag,
+    };
+
     let settings = app
         .state::<AppState>()
         .store

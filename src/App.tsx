@@ -77,7 +77,7 @@ function StudioApp() {
       </header>
       <div className="screen">
         <div hidden={screen !== "chat"}>
-          <ChatScreen />
+          <ChatScreen active={screen === "chat"} />
         </div>
         <div hidden={screen !== "create"}>
           <CreateScreen />

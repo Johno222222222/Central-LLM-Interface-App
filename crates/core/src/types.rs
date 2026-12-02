@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -253,6 +255,12 @@ pub struct McpServerConfig {
     /// HTTP / Streamable-HTTP MCP endpoint (e.g. http://127.0.0.1:8000/mcp). Empty for stdio servers.
     #[serde(default)]
     pub url: String,
+    /// Optional HTTP headers forwarded on HTTP MCP calls (never displayed in plain UI detail).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// Optional environment variables forwarded to stdio MCP processes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     /// "writes" (default: reads auto, writes/commands ask), "always", or "never".
     #[serde(default = "default_mcp_approval")]
     pub approval: String,

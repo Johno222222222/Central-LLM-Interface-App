@@ -47,8 +47,24 @@ pub struct AppState {
     pub bench_running: Arc<AtomicBool>,
     pub bench_label: Mutex<String>,
     pub create_cancel: Arc<AtomicBool>,
+    pub create_running: Arc<AtomicBool>,
     pub download_cancel: Arc<AtomicBool>,
     pub quitting: Arc<AtomicBool>,
+}
+
+/// True while an interactive local chat stream, benchmark, or ComfyUI run is active on this PC.
+pub fn is_local_gpu_busy(state: &AppState) -> bool {
+    if state.bench_running.load(Ordering::Relaxed)
+        || state.create_running.load(Ordering::Relaxed)
+    {
+        return true;
+    }
+    if let Ok(cancels) = state.cancels.lock() {
+        if cancels.values().any(|flag| !flag.load(Ordering::Relaxed)) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn run() {
@@ -99,6 +115,7 @@ pub fn run() {
                 bench_running: Arc::new(AtomicBool::new(false)),
                 bench_label: Mutex::new(String::new()),
                 create_cancel: Arc::new(AtomicBool::new(false)),
+                create_running: Arc::new(AtomicBool::new(false)),
                 download_cancel: Arc::new(AtomicBool::new(false)),
                 quitting: Arc::new(AtomicBool::new(false)),
             });

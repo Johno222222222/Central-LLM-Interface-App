@@ -378,7 +378,6 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
         <ExtraFolders settings={settings} onChange={setSettings} onNotice={setNotice} />
         <WebSearchCard />
         <ApprovedFolders settings={settings} onChange={setSettings} />
-        <McpServers settings={settings} onChange={setSettings} />
 
         <section className="card">
           <h2>Providers and keys</h2>
@@ -825,77 +824,6 @@ function ApprovedFolders({
       ))}
       <button type="button" className="secondary" onClick={() => void addFolder()}>
         Approve a folder
-      </button>
-    </section>
-  );
-}
-
-function McpServers({
-  settings,
-  onChange,
-}: {
-  settings: AppSettings;
-  onChange: (settings: AppSettings) => void;
-}) {
-  const [name, setName] = useState("");
-  const [command, setCommand] = useState("");
-  const [args, setArgs] = useState("");
-  async function addServer() {
-    if (!name.trim() || !command.trim()) return;
-    const next = await api.saveSettings({
-      ...settings,
-      mcpServers: [
-        ...settings.mcpServers,
-        {
-          id: crypto.randomUUID(),
-          name: name.trim(),
-          command: command.trim(),
-          args: args.split(" ").filter(Boolean),
-          enabled: true,
-        },
-      ],
-    });
-    onChange(next);
-    setName("");
-    setCommand("");
-    setArgs("");
-  }
-  return (
-    <section className="card">
-      <h2>MCP servers</h2>
-      <p className="hint">Turn MCP on in a chat to use tools from these local servers. Each server is a command the app starts.</p>
-      {settings.mcpServers.map((server) => (
-        <div key={server.id} className="folder-row">
-          <span>
-            {server.name} · {server.command} {server.args.join(" ")}
-          </span>
-          <button
-            type="button"
-            className="secondary"
-            onClick={() =>
-              void api
-                .saveSettings({ ...settings, mcpServers: settings.mcpServers.filter((item) => item.id !== server.id) })
-                .then(onChange)
-            }
-          >
-            Remove
-          </button>
-        </div>
-      ))}
-      <label className="field">
-        Name
-        <input value={name} onChange={(event) => setName(event.target.value)} />
-      </label>
-      <label className="field">
-        Command
-        <input value={command} onChange={(event) => setCommand(event.target.value)} placeholder="npx" />
-      </label>
-      <label className="field">
-        Arguments
-        <input value={args} onChange={(event) => setArgs(event.target.value)} placeholder="-y @modelcontextprotocol/server-filesystem" />
-      </label>
-      <button type="button" className="secondary" onClick={() => void addServer()}>
-        Add server
       </button>
     </section>
   );

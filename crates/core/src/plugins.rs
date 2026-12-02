@@ -1,5 +1,7 @@
 //! Chat add-ons beyond the built-in tool row: calculator, weather, and MCP servers.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
 use crate::tools::{Approval, ToolSpec};
@@ -29,9 +31,30 @@ pub struct DiscoveredMcpServer {
     pub command: String,
     pub args: Vec<String>,
     pub url: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     pub transport: String,
     pub source: String,
     pub already_imported: bool,
+}
+
+fn extract_string_map(value: Option<&serde_json::Value>) -> BTreeMap<String, String> {
+    let Some(obj) = value.and_then(|v| v.as_object()) else {
+        return BTreeMap::new();
+    };
+    let mut map = BTreeMap::new();
+    for (k, v) in obj {
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(s) = v.as_str() {
+            map.insert(key.to_string(), s.to_string());
+        }
+    }
+    map
 }
 
 /// Parse standard MCP config JSON (`{ "mcpServers": { ... } }`) used by Gemini/Antigravity,
@@ -75,12 +98,16 @@ pub fn parse_mcp_config_json(raw: &str, source: &str) -> Vec<DiscoveredMcpServer
         if command.is_empty() && url.is_empty() {
             continue;
         }
+        let headers = extract_string_map(spec.get("headers"));
+        let env = extract_string_map(spec.get("env"));
         let transport = if !url.is_empty() { "http" } else { "stdio" };
         out.push(DiscoveredMcpServer {
             name: name.clone(),
             command,
             args,
             url,
+            headers,
+            env,
             transport: transport.into(),
             source: source.to_string(),
             already_imported: false,
@@ -150,13 +177,23 @@ pub fn plugin_rows(calculator: bool, weather: bool, mcp: &[crate::McpServerConfi
         },
     ];
     for server in mcp {
-        let detail = if !server.url.trim().is_empty() {
+        let mut detail = if !server.url.trim().is_empty() {
             server.url.trim().to_string()
         } else {
             format!("{} {}", server.command, server.args.join(" "))
                 .trim()
                 .to_string()
         };
+        if !server.headers.is_empty() {
+            let count = server.headers.len();
+            detail.push_str(&format!(
+                " · {count} header{}",
+                if count == 1 { "" } else { "s" }
+            ));
+        }
+        if !server.env.is_empty() {
+            detail.push_str(&format!(" · {} env", server.env.len()));
+        }
         rows.push(PluginRow {
             id: server.id.clone(),
             name: server.name.clone(),
@@ -452,6 +489,8 @@ mod tests {
                 command: "npx".into(),
                 args: vec!["server".into()],
                 url: String::new(),
+                headers: BTreeMap::new(),
+                env: BTreeMap::new(),
                 approval: "writes".into(),
                 enabled: true,
             }],
@@ -486,6 +525,65 @@ mod tests {
     }
 
     #[test]
+    fn parses_mcp_headers_and_env_without_leaking_values_in_plugin_rows() {
+        let raw = r#"{
+          "mcpServers": {
+            "parallel-search": {
+              "url": "https://search.parallel.ai/mcp",
+              "headers": { "Authorization": "Bearer super-secret-token" }
+            },
+            "blender-mcp": {
+              "command": "uvx.exe",
+              "args": ["blender-mcp"],
+              "env": { "BLENDER_PORT": "9876", "SECRET_KEY": "do-not-leak" }
+            }
+          }
+        }"#;
+        let found = parse_mcp_config_json(raw, "mcp_config.json");
+        let blender = found.iter().find(|s| s.name == "blender-mcp").unwrap();
+        assert_eq!(blender.env.get("BLENDER_PORT").map(String::as_str), Some("9876"));
+        let parallel = found.iter().find(|s| s.name == "parallel-search").unwrap();
+        assert_eq!(
+            parallel.headers.get("Authorization").map(String::as_str),
+            Some("Bearer super-secret-token")
+        );
+        let rows = plugin_rows(
+            true,
+            false,
+            &[
+                crate::McpServerConfig {
+                    id: "1".into(),
+                    name: parallel.name.clone(),
+                    command: String::new(),
+                    args: Vec::new(),
+                    url: parallel.url.clone(),
+                    headers: parallel.headers.clone(),
+                    env: BTreeMap::new(),
+                    approval: "writes".into(),
+                    enabled: true,
+                },
+                crate::McpServerConfig {
+                    id: "2".into(),
+                    name: blender.name.clone(),
+                    command: blender.command.clone(),
+                    args: blender.args.clone(),
+                    url: String::new(),
+                    headers: BTreeMap::new(),
+                    env: blender.env.clone(),
+                    approval: "writes".into(),
+                    enabled: true,
+                },
+            ],
+        );
+        let p_row = rows.iter().find(|r| r.id == "1").unwrap();
+        assert!(p_row.detail.contains("1 header"));
+        assert!(!p_row.detail.contains("super-secret-token"));
+        let b_row = rows.iter().find(|r| r.id == "2").unwrap();
+        assert!(b_row.detail.contains("2 env"));
+        assert!(!b_row.detail.contains("do-not-leak"));
+    }
+
+    #[test]
     fn mcp_approval_modes_respect_server_override() {
         let always = crate::McpServerConfig {
             id: "1".into(),
@@ -493,6 +591,8 @@ mod tests {
             command: String::new(),
             args: Vec::new(),
             url: "http://127.0.0.1:8000/mcp".into(),
+            headers: BTreeMap::new(),
+            env: BTreeMap::new(),
             approval: "always".into(),
             enabled: true,
         };

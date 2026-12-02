@@ -178,3 +178,12 @@ export function providerLabel(provider: ProviderId): string {
       return "OpenRouter";
   }
 }
+
+export function enqueueApproval(queue: string[], id: string): string[] {
+  if (!id || queue.includes(id)) return queue;
+  return [...queue, id];
+}
+
+export function dequeueApproval(queue: string[], id: string): string[] {
+  return queue.filter((item) => item !== id);
+}

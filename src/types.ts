@@ -71,6 +71,8 @@ export interface McpServerConfig {
   command: string;
   args: string[];
   url?: string;
+  headers?: Record<string, string>;
+  env?: Record<string, string>;
   approval?: string;
   enabled: boolean;
 }
@@ -80,6 +82,8 @@ export interface DiscoveredMcpServer {
   command: string;
   args: string[];
   url: string;
+  headers?: Record<string, string>;
+  env?: Record<string, string>;
   transport: string;
   source: string;
   alreadyImported: boolean;

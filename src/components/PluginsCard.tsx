@@ -118,6 +118,8 @@ export function PluginsCard({
         command: srv.command,
         args: srv.args,
         url: srv.url,
+        headers: srv.headers,
+        env: srv.env,
         approval: importApproval[srv.name] || "writes",
         enabled: true,
       }));
