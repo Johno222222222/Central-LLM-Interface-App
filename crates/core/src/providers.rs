@@ -55,12 +55,14 @@ pub struct CompletionRequest {
     pub tools: Vec<ToolSpec>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StreamOutcome {
     pub text: String,
     pub thinking: String,
     pub prompt_tokens: Option<u32>,
     pub completion_tokens: Option<u32>,
+    pub ttft_ms: Option<u32>,
+    pub gen_tps: Option<f64>,
     pub cancelled: bool,
     pub error: Option<String>,
     pub finish_reason: Option<String>,
@@ -615,6 +617,7 @@ where
     for (key, value) in build_headers(request.provider, api_key) {
         builder = builder.header(key, value);
     }
+    let started = std::time::Instant::now();
     let response = builder.send().await.map_err(|error| {
         CoreError::Message(friendly_transport(request.provider, &error.to_string()))
     })?;
@@ -630,6 +633,7 @@ where
     let mut stream = response.bytes_stream();
     let mut parser = SseBuffer::default();
     let mut outcome = StreamOutcome::default();
+    let mut first_token_at: Option<std::time::Instant> = None;
     while let Some(item) = stream.next().await {
         if cancel.load(Ordering::Relaxed) {
             outcome.cancelled = true;
@@ -642,6 +646,16 @@ where
         let bytes = item.map_err(|error| CoreError::Message(error.to_string()))?;
         let text = String::from_utf8_lossy(&bytes);
         for piece in parser.push(&text, request.provider) {
+            if first_token_at.is_none()
+                && matches!(
+                    piece,
+                    StreamPiece::Text(_) | StreamPiece::Thinking(_) | StreamPiece::ToolDelta { .. }
+                )
+            {
+                let now = std::time::Instant::now();
+                first_token_at = Some(now);
+                outcome.ttft_ms = Some(now.duration_since(started).as_millis().min(u32::MAX as u128) as u32);
+            }
             on_piece(&piece);
             apply_piece(&mut outcome, piece);
         }
@@ -649,6 +663,18 @@ where
     for piece in parser.finish(request.provider) {
         on_piece(&piece);
         apply_piece(&mut outcome, piece);
+    }
+    if outcome.gen_tps.is_none() {
+        if let Some(first) = first_token_at {
+            let gen_secs = first.elapsed().as_secs_f64();
+            let approx_tokens = outcome.completion_tokens.unwrap_or_else(|| {
+                let chars = outcome.text.chars().count() + outcome.thinking.chars().count();
+                ((chars as f64) / 4.0).round() as u32
+            });
+            if approx_tokens > 0 && gen_secs > 0.05 {
+                outcome.gen_tps = Some((approx_tokens as f64) / gen_secs);
+            }
+        }
     }
     if outcome.text.is_empty() && outcome.thinking.is_empty() && outcome.tool_calls.is_empty() {
         if let Some(error) = outcome.error.clone() {
@@ -665,6 +691,21 @@ fn apply_piece(outcome: &mut StreamOutcome, piece: StreamPiece) {
         StreamPiece::Usage { prompt, completion } => {
             outcome.prompt_tokens = Some(prompt);
             outcome.completion_tokens = Some(completion);
+        }
+        StreamPiece::Timings {
+            prompt_ms,
+            predicted_per_second,
+        } => {
+            if let Some(ms) = prompt_ms {
+                if ms > 0.0 && outcome.ttft_ms.is_none() {
+                    outcome.ttft_ms = Some(ms.round() as u32);
+                }
+            }
+            if let Some(tps) = predicted_per_second {
+                if tps > 0.0 {
+                    outcome.gen_tps = Some(tps);
+                }
+            }
         }
         StreamPiece::Error(message) => outcome.error = Some(message),
         StreamPiece::Finish(reason) => {

@@ -297,6 +297,7 @@ pub fn sync_runtime(
         } else {
             None
         },
+        cache_reuse: 256,
     };
     let args = llama_command_args(&launch);
     let mut command = Command::new(&binary);

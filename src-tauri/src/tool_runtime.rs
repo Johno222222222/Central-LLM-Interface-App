@@ -4,12 +4,13 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use central_llm_core::{
-    brave_search_url, builtin_tools, chat_addons, code_tools, comfy_tools, enabled_builtin,
-    eval_math, fact_text, forget_matching, format_weather, html_to_text, mcp_initialize,
-    mcp_initialized_notification, mcp_needs_approval, mcp_tool_name, mcp_tools_call,
-    mcp_tools_list, parse_mcp_tool_list, path_is_inside, plan_read_only_tools, public_http_url,
-    rank_chunks, weather_query, AddonFlags, AppSettings, ChatSettings, InputValue, McpBuffer,
-    McpServerConfig, ToolSpec, BRAVE_SEARCH_ACCOUNT,
+    brave_search_url, builtin_tools, chat_addons, code_tools, comfy_tools, discover_skills,
+    enabled_builtin, eval_math, fact_text, forget_matching, format_weather, html_to_text,
+    mcp_initialize, mcp_initialized_notification, mcp_needs_approval, mcp_tool_name,
+    mcp_tools_call, mcp_tools_list, parse_mcp_tool_list, path_is_inside, plan_read_only_tools,
+    public_http_url, rank_chunks_hybrid, read_skill_by_name, skill_tools, weather_query,
+    AddonFlags, AppSettings, ChatSettings, InputValue, McpBuffer, McpServerConfig, ToolSpec,
+    BRAVE_SEARCH_ACCOUNT,
 };
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
@@ -37,7 +38,17 @@ pub fn collect_tools(chat: &ChatSettings, settings: &AppSettings) -> Vec<ToolSpe
         }
     } else if !chat.workspace.trim().is_empty() {
         for tool in code_tools() {
-            if tool.name != "code_edit" && !tools.iter().any(|item| item.name == tool.name) {
+            if tool.name != "code_edit"
+                && tool.name != "code_patch"
+                && !tools.iter().any(|item| item.name == tool.name)
+            {
+                tools.push(tool);
+            }
+        }
+    }
+    if chat.tools.app || chat.code || chat.agent {
+        for tool in skill_tools() {
+            if !tools.iter().any(|item| item.name == tool.name) {
                 tools.push(tool);
             }
         }
@@ -149,9 +160,15 @@ pub async fn run_tool_with_preview(
             )
             .await
         }
-        "code_list" | "code_read" | "code_search" | "code_edit" => {
+        "code_list" | "code_read" | "code_search" | "code_outline" | "code_patch" | "code_edit" => {
             code_tool(app, chat_id, name, &args)
         }
+        "list_skills" => list_skills_tool(app, chat_id),
+        "read_skill" => read_skill_tool(
+            app,
+            chat_id,
+            args.get("name").and_then(|item| item.as_str()).unwrap_or(""),
+        ),
         "calculator" => eval_math(args.get("expression").and_then(|item| item.as_str()).unwrap_or(""))
             .unwrap_or_else(|error| error),
         "weather" => {
@@ -531,6 +548,18 @@ fn code_tool(app: &AppHandle, chat_id: &str, name: &str, args: &Value) -> String
             &root,
             args.get("query").and_then(|item| item.as_str()).unwrap_or(""),
         ),
+        "code_outline" => crate::code_workspace::outline_workspace_file(
+            &root,
+            args.get("path").and_then(|item| item.as_str()).unwrap_or(""),
+        ),
+        "code_patch" => crate::code_workspace::propose_patch(
+            app,
+            chat_id,
+            &root,
+            args.get("path").and_then(|item| item.as_str()).unwrap_or(""),
+            args.get("target").and_then(|item| item.as_str()).unwrap_or(""),
+            args.get("replacement").and_then(|item| item.as_str()).unwrap_or(""),
+        ),
         "code_edit" => crate::code_workspace::propose_edit(
             app,
             chat_id,
@@ -540,6 +569,33 @@ fn code_tool(app: &AppHandle, chat_id: &str, name: &str, args: &Value) -> String
         ),
         _ => format!("Unknown tool {name}."),
     }
+}
+
+fn list_skills_tool(app: &AppHandle, chat_id: &str) -> String {
+    let ws = crate::code_workspace::chat_workspace(app, chat_id)
+        .ok()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let roots = crate::helpers::skill_roots_for(app, &ws);
+    let skills = discover_skills(&roots);
+    if skills.is_empty() {
+        return "No SKILL.md files found.".into();
+    }
+    skills
+        .into_iter()
+        .map(|s| format!("- {} [{}]: {}", s.name, s.source, s.description))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn read_skill_tool(app: &AppHandle, chat_id: &str, name: &str) -> String {
+    let ws = crate::code_workspace::chat_workspace(app, chat_id)
+        .ok()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let roots = crate::helpers::skill_roots_for(app, &ws);
+    let skills = discover_skills(&roots);
+    read_skill_by_name(&skills, name).unwrap_or_else(|err| err)
 }
 
 fn workspace_child(root: &std::path::Path, relative: &str) -> std::path::PathBuf {
@@ -1116,7 +1172,7 @@ async fn search_knowledge(
     chat_id: &str,
     query: &str,
 ) -> String {
-    let chunks = {
+    let (chunks, fts_ids) = {
         let state = app.state::<AppState>();
         let Ok(store) = state.store.lock() else {
             return "The database is busy.".into();
@@ -1127,8 +1183,9 @@ async fn search_knowledge(
         if chat.settings.kb_collection_id.is_empty() {
             return "No knowledge collection is attached.".into();
         }
+        let fts_ids = store.fts_search_chunk_ids(&chat.settings.kb_collection_id, query, 16);
         match store.list_chunks(&chat.settings.kb_collection_id) {
-            Ok(chunks) => chunks,
+            Ok(chunks) => (chunks, fts_ids),
             Err(_) => return "That collection could not be read.".into(),
         }
     };
@@ -1140,7 +1197,7 @@ async fn search_knowledge(
     } else {
         None
     };
-    let hits = rank_chunks(query, query_vec.as_deref(), &chunks, 4);
+    let hits = rank_chunks_hybrid(query, query_vec.as_deref(), &fts_ids, &chunks, 4);
     if hits.is_empty() {
         "Nothing in the collection matched.".into()
     } else {

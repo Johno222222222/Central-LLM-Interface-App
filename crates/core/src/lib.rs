@@ -23,6 +23,7 @@ mod plugins;
 mod projects;
 mod providers;
 mod reply;
+mod rules_skills;
 mod schedules;
 mod secrets;
 mod smart_context;
@@ -61,7 +62,10 @@ pub use comfy_models::{
     huggingface_cache_dir, is_placeholder_weight, read_hf_cache, resolve_comfy_models_root,
     HfCacheRepo, HfCacheView,
 };
-pub use code_edit::{apply_hunks, unified_diff, workspace_file, DiffHunk, DiffLine};
+pub use code_edit::{
+    apply_hunks, apply_search_replace, extract_code_outline, unified_diff, workspace_file,
+    DiffHunk, DiffLine,
+};
 pub use comfy_run::{
     detect_comfy_shared_dirs, failure_from_history, folders_from_argv, folders_from_system_stats,
     friendly_execution_error, history_failed, history_finished, media_kind, pick_outputs,
@@ -78,8 +82,8 @@ pub use desktop::{
 };
 pub use gguf::{gguf_file_is_truncated, gguf_is_truncated, read_gguf_meta, GgufMeta};
 pub use knowledge::{
-    chunk_document, citation, extract_text, file_name, knowledge_block, rank_chunks, search_spec,
-    KbChunk, KbCollection, RankedChunk,
+    chunk_document, citation, extract_text, file_name, is_indexable_name, knowledge_block,
+    rank_chunks, rank_chunks_hybrid, search_spec, KbChunk, KbCollection, RankedChunk,
 };
 pub use memory::{
     fact_text, forget_matching, forget_spec, memory_block, remember_choice, remember_spec, search_chats,
@@ -95,6 +99,10 @@ pub use plugins::{
     weather_query, AddonFlags, DiscoveredMcpServer, PluginRow,
 };
 pub use projects::{apply_project_defaults, project_prompt_block, sanitize_subfolder, Project};
+pub use rules_skills::{
+    active_rules_block, discover_skills, glob_match, load_workspace_rule_files, matches_any_glob,
+    parse_skill_frontmatter, read_skill_by_name, skills_index_block, RuleEntry, SkillSummary,
+};
 pub use schedules::{
     is_schedule_due, normalize_daily_time, schedule_cadence_label, schedule_safe_tools,
     ScheduledTask,
@@ -132,7 +140,8 @@ pub use tools::{
     enabled_builtin, encode_mcp_message, extract_text_tool_calls, gemini_tools, html_to_text,
     mcp_initialize, mcp_initialized_notification, mcp_tool_name, mcp_tools_call, mcp_tools_list,
     needs_command_approval, openai_tools, parse_mcp_tool_list, path_is_inside, paths_contain,
-    plan_mode_instructions, plan_read_only_tools, public_http_url, tool_enabled, tool_guidance,
+    plan_mode_instructions, plan_read_only_tools, public_http_url, skill_tools, tool_enabled,
+    tool_guidance,
     McpBuffer, ParsedToolCall, RepeatDecision, RepeatGuard, TextTools, ToolSpec, ALREADY_READ,
     BRAVE_SEARCH_ACCOUNT, MAX_TOOL_ROUNDS, MAX_TOOL_STEPS, STEP_LIMIT_REACHED,
 };

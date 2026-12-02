@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use crate::{
     search_chats, AgentProfile, AppSettings, Attachment, BenchResult, Chat, ChatMessage, ChatSearchHit,
     ChatSettings, ChatSummary, CoreError, CreateOutput, CreateRun, FeedbackEntry, KbChunk, KbCollection,
-    MemoryFact, Persona, Project, ProviderId, ScheduledTask, StoredWorkflow,
+    MemoryFact, Persona, Project, ProviderId, RuleEntry, ScheduledTask, StoredWorkflow,
 };
 
 pub fn now_stamp() -> String {
@@ -230,6 +230,16 @@ impl Store {
             "plan_state",
             "plan_state TEXT NOT NULL DEFAULT ''",
         )?;
+        self.ensure_column(
+            "messages",
+            "ttft_ms",
+            "ttft_ms INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.ensure_column(
+            "messages",
+            "gen_tps",
+            "gen_tps REAL NOT NULL DEFAULT 0",
+        )?;
         self.conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS model_prefs (
@@ -362,8 +372,60 @@ impl Store {
                 last_chat_id TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS chat_branches (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                parent_message_id TEXT NOT NULL,
+                head_id TEXT NOT NULL,
+                head_created_at TEXT NOT NULL,
+                tail_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS rules (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT 'global',
+                project_id TEXT NOT NULL DEFAULT '',
+                glob_pattern TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS kb_chunks_fts USING fts5(
+                chunk_id UNINDEXED,
+                collection_id UNINDEXED,
+                path,
+                section,
+                body
+            );
             ",
         )?;
+        self.ensure_column(
+            "kb_collections",
+            "watched_paths_json",
+            "watched_paths_json TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        self.ensure_column(
+            "kb_chunks",
+            "file_mtime",
+            "file_mtime INTEGER NOT NULL DEFAULT 0",
+        )?;
+        // Backfill FTS5 index if chunks already existed before v1.2.0
+        let fts_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM kb_chunks_fts", [], |r| r.get(0))
+            .unwrap_or(0);
+        let chunk_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM kb_chunks", [], |r| r.get(0))
+            .unwrap_or(0);
+        if fts_count == 0 && chunk_count > 0 {
+            let _ = self.conn.execute(
+                "INSERT INTO kb_chunks_fts (chunk_id, collection_id, path, section, body)
+                 SELECT id, collection_id, path, section, body FROM kb_chunks",
+                [],
+            );
+        }
         let count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM settings", [], |row| row.get(0))?;
@@ -562,10 +624,10 @@ impl Store {
         let summary = self.chat_summary(id)?;
         let settings = self.chat_settings(id)?;
         let mut stmt = self.conn.prepare(
-            "SELECT id, role, content, thinking, attachments_json, created_at, provider, model_id, tools_json, status, stop_reason, finished_at, thinking_started_at, thinking_finished_at, plan_mode, plan_state
+            "SELECT id, role, content, thinking, attachments_json, created_at, provider, model_id, tools_json, status, stop_reason, finished_at, thinking_started_at, thinking_finished_at, plan_mode, plan_state, ttft_ms, gen_tps
              FROM messages WHERE chat_id = ?1 ORDER BY created_at ASC, rowid ASC",
         )?;
-        let messages = stmt
+        let mut messages = stmt
             .query_map(params![id], |row| {
                 let attachments: String = row.get(4)?;
                 let provider: Option<String> = row.get(6)?;
@@ -588,9 +650,44 @@ impl Store {
                     thinking_finished_at: row.get(13)?,
                     plan_mode: plan_mode != 0,
                     plan_state: row.get(15)?,
+                    ttft_ms: row.get::<_, u32>(16).unwrap_or(0),
+                    gen_tps: row.get::<_, f64>(17).unwrap_or(0.0),
+                    branch_index: 0,
+                    branch_count: 0,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        // Populate inline branch_index / branch_count for messages with archived siblings.
+        let mut bstmt = self.conn.prepare(
+            "SELECT parent_message_id, head_id, head_created_at FROM chat_branches WHERE chat_id = ?1",
+        )?;
+        let mut by_parent: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for row in bstmt.query_map(params![id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })? {
+            let (parent, head_id, head_created) = row?;
+            by_parent.entry(parent).or_default().push((head_created, head_id));
+        }
+        for i in 0..messages.len() {
+            let parent = if i == 0 {
+                String::new()
+            } else {
+                messages[i - 1].id.clone()
+            };
+            if let Some(siblings) = by_parent.get(&parent) {
+                if !siblings.is_empty() {
+                    let mut all = siblings.clone();
+                    all.push((messages[i].created_at.clone(), messages[i].id.clone()));
+                    all.sort();
+                    let pos = all
+                        .iter()
+                        .position(|(_, hid)| hid == &messages[i].id)
+                        .unwrap_or(0);
+                    messages[i].branch_index = (pos + 1) as u32;
+                    messages[i].branch_count = all.len() as u32;
+                }
+            }
+        }
         Ok(Chat {
             id: summary.id,
             title: summary.title,
@@ -656,8 +753,8 @@ impl Store {
     pub fn insert_message(&self, chat_id: &str, message: &ChatMessage) -> Result<(), CoreError> {
         let attachments = serde_json::to_string(&message.attachments)?;
         self.conn.execute(
-            "INSERT INTO messages (id, chat_id, role, content, thinking, attachments_json, created_at, provider, model_id, tools_json, plan_mode, plan_state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO messages (id, chat_id, role, content, thinking, attachments_json, created_at, provider, model_id, tools_json, status, stop_reason, finished_at, thinking_started_at, thinking_finished_at, plan_mode, plan_state, ttft_ms, gen_tps)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 message.id,
                 chat_id,
@@ -669,8 +766,15 @@ impl Store {
                 message.provider.map(|provider| provider.slug().to_string()),
                 message.model_id,
                 serde_json::to_string(&message.tool_steps).unwrap_or_else(|_| "[]".into()),
+                message.status,
+                message.stop_reason,
+                message.finished_at,
+                message.thinking_started_at,
+                message.thinking_finished_at,
                 if message.plan_mode { 1 } else { 0 },
                 message.plan_state,
+                message.ttft_ms,
+                message.gen_tps,
             ],
         )?;
         Ok(())
@@ -744,6 +848,188 @@ impl Store {
                 id
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn save_reply_telemetry(&self, id: &str, ttft_ms: u32, gen_tps: f64) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE messages SET ttft_ms = ?1, gen_tps = ?2 WHERE id = ?3",
+            params![ttft_ms, gen_tps, id],
+        )?;
+        Ok(())
+    }
+
+    /// Archive `messages[idx..]` before regenerating or editing so inline `← 2/3 →` branch switching works losslessly.
+    pub fn archive_branch_from(&self, chat_id: &str, message_id: &str) -> Result<(), CoreError> {
+        let chat = self.get_chat(chat_id)?;
+        let Some(idx) = chat.messages.iter().position(|m| m.id == message_id) else {
+            return Ok(());
+        };
+        let tail = &chat.messages[idx..];
+        if tail.is_empty() {
+            return Ok(());
+        }
+        let head = &tail[0];
+        if head.content.trim().is_empty() && head.tool_steps.is_empty() {
+            return Ok(());
+        }
+        let parent_id = if idx == 0 {
+            String::new()
+        } else {
+            chat.messages[idx - 1].id.clone()
+        };
+        let tail_json = serde_json::to_string(tail)?;
+        self.conn.execute(
+            "INSERT INTO chat_branches (id, chat_id, parent_message_id, head_id, head_created_at, tail_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                new_id(),
+                chat_id,
+                parent_id,
+                head.id,
+                head.created_at,
+                tail_json,
+                now_stamp(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Switch an active message to its previous (`delta < 0`) or next (`delta > 0`) archived sibling branch.
+    pub fn switch_message_branch(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        delta: i32,
+    ) -> Result<Chat, CoreError> {
+        let chat = self.get_chat(chat_id)?;
+        let Some(idx) = chat.messages.iter().position(|m| m.id == message_id) else {
+            return Ok(chat);
+        };
+        let parent_id = if idx == 0 {
+            String::new()
+        } else {
+            chat.messages[idx - 1].id.clone()
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT id, head_id, head_created_at, tail_json FROM chat_branches
+             WHERE chat_id = ?1 AND parent_message_id = ?2",
+        )?;
+        let archived: Vec<(String, String, String, String)> = stmt
+            .query_map(params![chat_id, parent_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if archived.is_empty() {
+            return Ok(chat);
+        }
+        // Build sorted entries: (head_created_at, head_id, Option<branch_row_id>)
+        let mut entries: Vec<(String, String, Option<(String, String)>)> = archived
+            .into_iter()
+            .map(|(row_id, head_id, created, tail_json)| (created, head_id, Some((row_id, tail_json))))
+            .collect();
+        let active_head = &chat.messages[idx];
+        entries.push((active_head.created_at.clone(), active_head.id.clone(), None));
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+
+        let current_pos = entries
+            .iter()
+            .position(|(_, _, opt)| opt.is_none())
+            .unwrap_or(0);
+        let target_pos = (current_pos as i32 + delta).clamp(0, (entries.len() - 1) as i32) as usize;
+        if target_pos == current_pos {
+            return Ok(chat);
+        }
+        let Some((target_row_id, target_tail_json)) = entries[target_pos].2.clone() else {
+            return Ok(chat);
+        };
+        let target_messages: Vec<ChatMessage> = serde_json::from_str(&target_tail_json)?;
+
+        // Save current active tail, remove target archived row, swap messages in DB
+        let active_tail_json = serde_json::to_string(&chat.messages[idx..])?;
+        self.conn.execute(
+            "INSERT INTO chat_branches (id, chat_id, parent_message_id, head_id, head_created_at, tail_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                new_id(),
+                chat_id,
+                parent_id,
+                active_head.id,
+                active_head.created_at,
+                active_tail_json,
+                now_stamp(),
+            ],
+        )?;
+        self.conn.execute(
+            "DELETE FROM chat_branches WHERE id = ?1",
+            params![target_row_id],
+        )?;
+        self.delete_messages_from(chat_id, message_id, true)?;
+        for msg in &target_messages {
+            self.insert_message(chat_id, msg)?;
+        }
+        self.get_chat(chat_id)
+    }
+
+    pub fn list_rules(&self) -> Result<Vec<RuleEntry>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, scope, project_id, glob_pattern, content, enabled, created_at
+             FROM rules ORDER BY scope ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let enabled: i64 = row.get(6)?;
+            Ok(RuleEntry {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                scope: row.get(2)?,
+                project_id: row.get(3)?,
+                glob_pattern: row.get(4)?,
+                content: row.get(5)?,
+                enabled: enabled != 0,
+                created_at: row.get(7)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn save_rule(&self, rule: &RuleEntry) -> Result<(), CoreError> {
+        let created = if rule.created_at.trim().is_empty() {
+            now_stamp()
+        } else {
+            rule.created_at.clone()
+        };
+        let scope = match rule.scope.trim().to_ascii_lowercase().as_str() {
+            "project" => "project",
+            "glob" => "glob",
+            _ => "global",
+        };
+        self.conn.execute(
+            "INSERT INTO rules (id, name, scope, project_id, glob_pattern, content, enabled, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                scope = excluded.scope,
+                project_id = excluded.project_id,
+                glob_pattern = excluded.glob_pattern,
+                content = excluded.content,
+                enabled = excluded.enabled",
+            params![
+                rule.id,
+                rule.name,
+                scope,
+                rule.project_id,
+                rule.glob_pattern,
+                rule.content,
+                if rule.enabled { 1 } else { 0 },
+                created,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_rule(&self, id: &str) -> Result<(), CoreError> {
+        self.conn
+            .execute("DELETE FROM rules WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -1057,34 +1343,40 @@ impl Store {
     }
 
     pub fn list_collections(&self) -> Result<Vec<KbCollection>, CoreError> {
-        let mut stmt = self.conn.prepare("SELECT id, name FROM kb_collections ORDER BY name")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, watched_paths_json FROM kb_collections ORDER BY name")?;
         let rows = stmt.query_map([], |row| {
+            let watched: String = row.get(2).unwrap_or_else(|_| "[]".into());
             Ok(KbCollection {
                 id: row.get(0)?,
                 name: row.get(1)?,
+                watched_paths: serde_json::from_str(&watched).unwrap_or_default(),
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
     }
 
     pub fn save_collection(&self, collection: &KbCollection) -> Result<(), CoreError> {
+        let watched = serde_json::to_string(&collection.watched_paths).unwrap_or_else(|_| "[]".into());
         self.conn.execute(
-            "INSERT INTO kb_collections (id, name) VALUES (?1, ?2)
-             ON CONFLICT(id) DO UPDATE SET name = excluded.name",
-            params![collection.id, collection.name],
+            "INSERT INTO kb_collections (id, name, watched_paths_json) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, watched_paths_json = excluded.watched_paths_json",
+            params![collection.id, collection.name, watched],
         )?;
         Ok(())
     }
 
     pub fn delete_collection(&self, id: &str) -> Result<(), CoreError> {
         self.conn.execute("DELETE FROM kb_chunks WHERE collection_id = ?1", params![id])?;
+        let _ = self.conn.execute("DELETE FROM kb_chunks_fts WHERE collection_id = ?1", params![id]);
         self.conn.execute("DELETE FROM kb_collections WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn list_chunks(&self, collection_id: &str) -> Result<Vec<KbChunk>, CoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, collection_id, path, section, body, embedding_json FROM kb_chunks WHERE collection_id = ?1",
+            "SELECT id, collection_id, path, section, body, embedding_json, file_mtime FROM kb_chunks WHERE collection_id = ?1",
         )?;
         let rows = stmt.query_map(params![collection_id], |row| {
             let embedding: String = row.get(5)?;
@@ -1095,6 +1387,7 @@ impl Store {
                 section: row.get(3)?,
                 text: row.get(4)?,
                 embedding: serde_json::from_str(&embedding).unwrap_or_default(),
+                file_mtime: row.get::<_, i64>(6).unwrap_or(0).max(0) as u64,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
@@ -1102,20 +1395,54 @@ impl Store {
 
     pub fn replace_chunks(&self, collection_id: &str, chunks: &[KbChunk]) -> Result<(), CoreError> {
         self.conn.execute("DELETE FROM kb_chunks WHERE collection_id = ?1", params![collection_id])?;
+        let _ = self.conn.execute("DELETE FROM kb_chunks_fts WHERE collection_id = ?1", params![collection_id]);
         for chunk in chunks {
             self.conn.execute(
-                "INSERT INTO kb_chunks (id, collection_id, path, section, body, embedding_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO kb_chunks (id, collection_id, path, section, body, embedding_json, file_mtime) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     chunk.id,
                     collection_id,
                     chunk.path,
                     chunk.section,
                     chunk.text,
-                    serde_json::to_string(&chunk.embedding).unwrap_or_else(|_| "[]".into())
+                    serde_json::to_string(&chunk.embedding).unwrap_or_else(|_| "[]".into()),
+                    chunk.file_mtime as i64,
                 ],
             )?;
+            let _ = self.conn.execute(
+                "INSERT INTO kb_chunks_fts (chunk_id, collection_id, path, section, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![chunk.id, collection_id, chunk.path, chunk.section, chunk.text],
+            );
         }
         Ok(())
+    }
+
+    /// Safe SQLite FTS5 BM25 query returning ranked `chunk_id`s for a collection.
+    pub fn fts_search_chunk_ids(&self, collection_id: &str, query: &str, limit: usize) -> Vec<String> {
+        let terms: Vec<String> = query
+            .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+            .filter(|t| t.len() > 1)
+            .take(12)
+            .map(|t| format!("\"{}\"", t.replace('"', "")))
+            .collect();
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let fts_expr = terms.join(" OR ");
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT chunk_id FROM kb_chunks_fts
+             WHERE collection_id = ?1 AND kb_chunks_fts MATCH ?2
+             ORDER BY bm25(kb_chunks_fts) ASC
+             LIMIT ?3",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![collection_id, fts_expr, limit as i64], |r| {
+            r.get::<_, String>(0)
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
     }
 }
 
@@ -1143,6 +1470,10 @@ pub fn new_message(
         thinking_finished_at: String::new(),
         plan_mode: false,
         plan_state: String::new(),
+        ttft_ms: 0,
+        gen_tps: 0.0,
+        branch_index: 0,
+        branch_count: 0,
     }
 }
 
@@ -1848,6 +2179,113 @@ mod tests {
 
         restored.delete_project("proj-1").unwrap();
         assert_eq!(restored.get_chat(&chat.id).unwrap().project_id, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn branches_rules_and_fts5_hybrid_kb_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("cllm-v12-db-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let defaults = AppSettings::fresh(
+            dir.join("models").display().to_string(),
+            dir.join("out").display().to_string(),
+        );
+        let store = Store::open_memory(&defaults).unwrap();
+
+        let rule = RuleEntry {
+            id: "r1".into(),
+            name: "UE5 GAS".into(),
+            scope: "glob".into(),
+            project_id: String::new(),
+            glob_pattern: "*.cpp, *.h".into(),
+            content: "Always check AbilitySystemComponent for null.".into(),
+            enabled: true,
+            created_at: String::new(),
+        };
+        store.save_rule(&rule).unwrap();
+        assert_eq!(store.list_rules().unwrap().len(), 1);
+        store.delete_rule("r1").unwrap();
+        assert!(store.list_rules().unwrap().is_empty());
+
+        let chat = store.create_chat(ProviderId::Local, "qwen.gguf", 8192).unwrap();
+        let mut u1 = new_message("user", "Hello", Vec::new(), None, None);
+        u1.created_at = "2026-12-01T00:00:00.000Z".into();
+        let mut a1 = new_message("assistant", "First reply", Vec::new(), Some(ProviderId::Local), Some("qwen.gguf".into()));
+        a1.created_at = "2026-12-01T00:00:01.000Z".into();
+        store.insert_message(&chat.id, &u1).unwrap();
+        store.insert_message(&chat.id, &a1).unwrap();
+        store.save_reply_telemetry(&a1.id, 210, 68.5).unwrap();
+        store.archive_branch_from(&chat.id, &a1.id).unwrap();
+        store.delete_messages_from(&chat.id, &a1.id, true).unwrap();
+        let mut a2 = new_message("assistant", "Second reply", Vec::new(), Some(ProviderId::Local), Some("qwen.gguf".into()));
+        a2.created_at = "2026-12-01T00:00:02.000Z".into();
+        store.insert_message(&chat.id, &a2).unwrap();
+
+        let loaded = store.get_chat(&chat.id).unwrap();
+        assert_eq!(loaded.messages[1].content, "Second reply");
+        assert_eq!(loaded.messages[1].branch_index, 2);
+        assert_eq!(loaded.messages[1].branch_count, 2);
+
+        let prev = store.switch_message_branch(&chat.id, &a2.id, -1).unwrap();
+        assert_eq!(prev.messages[1].content, "First reply");
+        assert_eq!(prev.messages[1].branch_index, 1);
+        assert_eq!(prev.messages[1].branch_count, 2);
+        assert_eq!(prev.messages[1].ttft_ms, 210);
+        assert!((prev.messages[1].gen_tps - 68.5).abs() < 0.01);
+
+        let next = store.switch_message_branch(&chat.id, &a1.id, 1).unwrap();
+        assert_eq!(next.messages[1].content, "Second reply");
+        assert_eq!(next.messages[1].branch_index, 2);
+
+        let col = KbCollection {
+            id: "kb-fts".into(),
+            name: "Game Notes".into(),
+            watched_paths: vec![r"D:\JOHNO FPS VIDEO GAME PROJECT\GAME NOTES & PLANNING".into()],
+        };
+        store.save_collection(&col).unwrap();
+        let mut chunks = vec![
+            KbChunk {
+                id: "c1".into(),
+                collection_id: "kb-fts".into(),
+                path: "Player.cpp".into(),
+                section: "GAS".into(),
+                text: "UAbilitySystemComponent activates FGameplayAbilitySpec on jump.".into(),
+                embedding: vec![0.1, 0.9],
+                file_mtime: 100,
+            },
+            KbChunk {
+                id: "c2".into(),
+                collection_id: "kb-fts".into(),
+                path: "Notes.md".into(),
+                section: "Audio".into(),
+                text: "Use MetaSounds for footstep surfaces.".into(),
+                embedding: vec![0.9, 0.1],
+                file_mtime: 100,
+            },
+        ];
+        let real_note = Path::new(r"D:\JOHNO FPS VIDEO GAME PROJECT\GAME NOTES & PLANNING\Poly Count Guides.txt");
+        if real_note.is_file() {
+            if let Ok(bytes) = std::fs::read(real_note) {
+                if let Ok(text) = crate::extract_text("Poly Count Guides.txt", &bytes) {
+                    for (sec, body) in crate::chunk_document(&real_note.display().to_string(), &text).into_iter().take(4) {
+                        chunks.push(KbChunk {
+                            id: new_id(),
+                            collection_id: "kb-fts".into(),
+                            path: real_note.display().to_string(),
+                            section: sec,
+                            text: body,
+                            embedding: Vec::new(),
+                            file_mtime: 100,
+                        });
+                    }
+                }
+            }
+        }
+        store.replace_chunks("kb-fts", &chunks).unwrap();
+        let fts_hits = store.fts_search_chunk_ids("kb-fts", "UAbilitySystemComponent::jump()", 5);
+        assert_eq!(fts_hits.first().map(String::as_str), Some("c1"));
+        let hybrid = crate::rank_chunks_hybrid("UAbilitySystemComponent", Some(&[0.1, 0.9]), &fts_hits, &chunks, 2);
+        assert_eq!(hybrid[0].chunk.id, "c1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

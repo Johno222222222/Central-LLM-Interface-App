@@ -479,6 +479,18 @@ pub struct ChatMessage {
     /// "", "pending", "approved", or "revised".
     #[serde(default)]
     pub plan_state: String,
+    /// Time to first token in milliseconds (0 when unavailable).
+    #[serde(default)]
+    pub ttft_ms: u32,
+    /// Generation throughput in tokens/sec (0.0 when unavailable).
+    #[serde(default)]
+    pub gen_tps: f64,
+    /// 1-based sibling branch index when regenerated or edited (0/1 when unbranched).
+    #[serde(default)]
+    pub branch_index: u32,
+    /// Total sibling branches at this position (0/1 when unbranched).
+    #[serde(default)]
+    pub branch_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

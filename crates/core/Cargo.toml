@@ -1,6 +1,6 @@
 [package]
 name = "central-llm-core"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Chat, settings, and provider logic for Central LLM Interface App"
 license = "MIT"
@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = "1"
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

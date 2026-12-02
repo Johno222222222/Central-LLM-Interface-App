@@ -4,10 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use central_llm_core::{
-    apply_move, apply_project_defaults, chunk_document, delete_folders, extract_text, file_name,
-    inventory, leftovers, parse_mcp_config_json, plan_move, plugin_rows, without_sources,
-    AgentProfile, AppSettings, ChatSearchHit, DiscoveredMcpServer, FolderSize, KbChunk,
-    KbCollection, McpServerConfig, MemoryFact, Persona, PlannedFile, PluginRow, Project,
+    apply_move, apply_project_defaults, chunk_document, delete_folders, discover_skills,
+    extract_text, file_name, inventory, is_indexable_name, leftovers, parse_mcp_config_json,
+    plan_move, plugin_rows, without_sources, AgentProfile, AppSettings, ChatSearchHit,
+    DiscoveredMcpServer, FolderSize, KbChunk, KbCollection, McpServerConfig, MemoryFact, Persona,
+    PlannedFile, PluginRow, Project, RuleEntry, SkillSummary,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -419,13 +420,26 @@ pub async fn index_knowledge(app: AppHandle, collection_id: String, paths: Vec<S
     Ok(count)
 }
 
-fn read_chunks(collection_id: &str, paths: &[String]) -> Result<Vec<KbChunk>, String> {
+pub(crate) fn read_chunks(collection_id: &str, paths: &[String]) -> Result<Vec<KbChunk>, String> {
     let mut chunks = Vec::new();
     for path in paths {
-        let bytes = fs::read(path).map_err(|error| format!("{path}: {error}"))?;
-        if bytes.len() > 2_000_000 {
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.len() > 4_000_000 {
             continue;
         }
+        let file_mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(_) => continue,
+        };
         let name = file_name(path);
         let text = match extract_text(&name, &bytes) {
             Ok(text) => text,
@@ -439,22 +453,164 @@ fn read_chunks(collection_id: &str, paths: &[String]) -> Result<Vec<KbChunk>, St
                 section,
                 text: body,
                 embedding: Vec::new(),
+                file_mtime,
             });
         }
     }
     Ok(chunks)
 }
 
-fn collect_files(path: &Path, files: &mut Vec<PathBuf>) {
+pub(crate) fn collect_files(path: &Path, files: &mut Vec<PathBuf>) {
+    collect_files_capped(path, files, 250, 0);
+}
+
+pub(crate) fn collect_files_capped(
+    path: &Path,
+    files: &mut Vec<PathBuf>,
+    max_files: usize,
+    depth: u32,
+) {
+    if files.len() >= max_files || depth > 8 {
+        return;
+    }
     if path.is_dir() {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let lower = name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                ".git" | "node_modules" | "target" | "binaries" | "intermediate" | "saved" | "deriveddatacache" | ".vs"
+            ) {
+                return;
+            }
+        }
         if let Ok(entries) = fs::read_dir(path) {
-            for entry in entries.flatten() {
-                collect_files(&entry.path(), files);
+            let mut sub_entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            sub_entries.sort();
+            for entry in sub_entries {
+                if files.len() >= max_files {
+                    return;
+                }
+                collect_files_capped(&entry, files, max_files, depth + 1);
             }
         }
         return;
     }
     if path.is_file() {
-        files.push(path.to_path_buf());
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if is_indexable_name(name) {
+            files.push(path.to_path_buf());
+        }
     }
+}
+
+#[tauri::command]
+pub fn list_rules(app: AppHandle) -> Result<Vec<RuleEntry>, String> {
+    with_store(&app, |store| store.list_rules().map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+pub fn save_rule(app: AppHandle, rule: RuleEntry) -> Result<RuleEntry, String> {
+    let mut rule = rule;
+    if rule.id.trim().is_empty() {
+        rule.id = central_llm_core::new_id();
+    }
+    rule.name = rule.name.trim().to_string();
+    rule.content = rule.content.trim().to_string();
+    if rule.name.is_empty() {
+        rule.name = rule.content.chars().take(42).collect();
+    }
+    if rule.content.is_empty() {
+        return Err("Write the rule content first.".into());
+    }
+    if rule.created_at.trim().is_empty() {
+        rule.created_at = central_llm_core::now_stamp();
+    }
+    with_store(&app, |store| store.save_rule(&rule).map_err(|e| e.to_string()))?;
+    Ok(rule)
+}
+
+#[tauri::command]
+pub fn delete_rule(app: AppHandle, id: String) -> Result<(), String> {
+    with_store(&app, |store| store.delete_rule(&id).map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+pub fn list_discovered_skills(app: AppHandle, workspace: Option<String>) -> Result<Vec<SkillSummary>, String> {
+    let roots = crate::helpers::skill_roots_for(&app, workspace.as_deref().unwrap_or(""));
+    Ok(discover_skills(&roots))
+}
+
+#[tauri::command]
+pub fn learn_rule(
+    app: AppHandle,
+    chat_id: String,
+    text: String,
+    scope: Option<String>,
+) -> Result<RuleEntry, String> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Err("Provide a rule or takeaway after /learn.".into());
+    }
+    let project_id = with_store(&app, |store| {
+        Ok(store
+            .get_chat(&chat_id)
+            .ok()
+            .map(|c| c.project_id)
+            .unwrap_or_default())
+    })
+    .unwrap_or_default();
+    let resolved_scope = match scope.as_deref().unwrap_or("").trim() {
+        "global" => "global".to_string(),
+        "project" if !project_id.is_empty() => "project".to_string(),
+        "glob" => "glob".to_string(),
+        _ if !project_id.is_empty() => "project".to_string(),
+        _ => "global".to_string(),
+    };
+    let name: String = clean
+        .lines()
+        .next()
+        .unwrap_or(clean)
+        .chars()
+        .take(48)
+        .collect();
+    let rule = RuleEntry {
+        id: central_llm_core::new_id(),
+        name,
+        scope: resolved_scope,
+        project_id: if project_id.is_empty() { String::new() } else { project_id },
+        glob_pattern: String::new(),
+        content: clean.to_string(),
+        enabled: true,
+        created_at: central_llm_core::now_stamp(),
+    };
+    with_store(&app, |store| store.save_rule(&rule).map_err(|e| e.to_string()))?;
+    Ok(rule)
+}
+
+#[tauri::command]
+pub async fn add_watched_kb_folder(
+    app: AppHandle,
+    collection_id: String,
+    folder_path: String,
+) -> Result<usize, String> {
+    let clean = folder_path.trim().to_string();
+    if clean.is_empty() || !Path::new(&clean).is_dir() {
+        return Err("Choose an existing folder to watch.".into());
+    }
+    with_store(&app, |store| {
+        let mut collections = store.list_collections().map_err(|e| e.to_string())?;
+        let Some(col) = collections.iter_mut().find(|c| c.id == collection_id) else {
+            return Err("Knowledge collection not found.".into());
+        };
+        if !col
+            .watched_paths
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&clean))
+        {
+            col.watched_paths.push(clean.clone());
+            store.save_collection(col).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })?;
+    index_knowledge(app, collection_id, vec![clean]).await
 }

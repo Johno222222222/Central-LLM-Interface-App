@@ -3,7 +3,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use central_llm_core::{apply_hunks, unified_diff, workspace_file, DiffHunk, DiffLine};
+use central_llm_core::{
+    apply_hunks, apply_search_replace, extract_code_outline, unified_diff, workspace_file,
+    DiffHunk, DiffLine,
+};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
@@ -32,6 +35,53 @@ pub struct StoredHunk {
 pub struct StoredLine {
     pub kind: String,
     pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeCheckpoint {
+    pub id: String,
+    pub path: String,
+    pub existed_before: bool,
+    pub previous_content: String,
+    pub created_at: String,
+}
+
+pub fn propose_patch(
+    app: &AppHandle,
+    chat_id: &str,
+    root: &Path,
+    relative: &str,
+    target: &str,
+    replacement: &str,
+) -> String {
+    let path = match workspace_file(root, relative) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    if !path.is_file() {
+        return missing_file(root, relative);
+    }
+    let original = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => return format!("Could not read {relative}: {error}"),
+    };
+    match apply_search_replace(&original, target, replacement) {
+        Ok(updated) => propose_edit(app, chat_id, root, relative, &updated),
+        Err(error) => error,
+    }
+}
+
+pub fn outline_workspace_file(root: &Path, relative: &str) -> String {
+    let text = read_workspace_file(root, relative);
+    if text.starts_with("Could not read")
+        || text.starts_with("This file is ")
+        || text.starts_with("Stay inside")
+        || text.starts_with("That path is outside")
+    {
+        return text;
+    }
+    extract_code_outline(relative, &text)
 }
 
 pub fn propose_edit(app: &AppHandle, chat_id: &str, root: &Path, relative: &str, content: &str) -> String {
@@ -409,9 +459,122 @@ pub fn resolve_code_edit(
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
+    let existed_before = file.is_file();
+    let previous_content = if existed_before {
+        fs::read_to_string(&file).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let _ = save_checkpoint(&app, &chat_id, &proposal.path, existed_before, &previous_content);
     fs::write(&file, written).map_err(|error| error.to_string())?;
     let _ = fs::remove_file(&path);
     Ok(format!("Wrote {}.", proposal.path))
+}
+
+#[tauri::command]
+pub fn list_code_checkpoints(app: AppHandle, chat_id: String) -> Result<Vec<CodeCheckpoint>, String> {
+    let dir = checkpoint_dir(&app, &chat_id)?;
+    Ok(read_checkpoints_from_dir(&dir))
+}
+
+#[tauri::command]
+pub fn undo_last_code_edit(
+    app: AppHandle,
+    state: State<AppState>,
+    chat_id: String,
+) -> Result<String, String> {
+    let root = workspace_root(&state, &chat_id)?;
+    let dir = checkpoint_dir(&app, &chat_id)?;
+    undo_checkpoint_in_dir(&root, &dir)
+}
+
+fn save_checkpoint(
+    app: &AppHandle,
+    chat_id: &str,
+    relative_path: &str,
+    existed_before: bool,
+    previous_content: &str,
+) -> Result<(), String> {
+    let dir = checkpoint_dir(app, chat_id)?;
+    write_checkpoint_to_dir(&dir, relative_path, existed_before, previous_content)
+}
+
+fn write_checkpoint_to_dir(
+    dir: &Path,
+    relative_path: &str,
+    existed_before: bool,
+    previous_content: &str,
+) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let id = format!("{stamp}-{}", central_llm_core::new_bench_id());
+    let cp = CodeCheckpoint {
+        id: id.clone(),
+        path: relative_path.to_string(),
+        existed_before,
+        previous_content: previous_content.to_string(),
+        created_at: central_llm_core::now_stamp(),
+    };
+    let json = serde_json::to_string_pretty(&cp).map_err(|error| error.to_string())?;
+    fs::write(dir.join(format!("{id}.json")), json).map_err(|error| error.to_string())?;
+    // Keep at most 20 checkpoints per chat
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|error| error.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    files.sort();
+    while files.len() > 20 {
+        let oldest = files.remove(0);
+        let _ = fs::remove_file(oldest);
+    }
+    Ok(())
+}
+
+fn read_checkpoints_from_dir(dir: &Path) -> Vec<CodeCheckpoint> {
+    let mut list = Vec::new();
+    if !dir.is_dir() {
+        return list;
+    }
+    let Ok(read) = fs::read_dir(dir) else {
+        return list;
+    };
+    let mut paths: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths.into_iter().rev() {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(cp) = serde_json::from_str::<CodeCheckpoint>(&raw) {
+                list.push(cp);
+            }
+        }
+    }
+    list
+}
+
+fn undo_checkpoint_in_dir(root: &Path, dir: &Path) -> Result<String, String> {
+    let Some(latest) = read_checkpoints_from_dir(dir).into_iter().next() else {
+        return Err("No recent code edit checkpoint to undo.".into());
+    };
+    let target = workspace_file(root, &latest.path)?;
+    if latest.existed_before {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        fs::write(&target, &latest.previous_content).map_err(|error| error.to_string())?;
+    } else if target.is_file() {
+        fs::remove_file(&target).map_err(|error| error.to_string())?;
+    }
+    let _ = fs::remove_file(dir.join(format!("{}.json", latest.id)));
+    Ok(format!("Restored {} from shadow checkpoint.", latest.path))
+}
+
+fn checkpoint_dir(app: &AppHandle, chat_id: &str) -> Result<PathBuf, String> {
+    let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    Ok(root.join("code-checkpoints").join(safe_id(chat_id)))
 }
 
 fn workspace_root(state: &AppState, chat_id: &str) -> Result<PathBuf, String> {
@@ -673,6 +836,24 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert!(brief.contains("src/other.rs"));
         assert!(brief.contains("Call code_read"));
+    }
+
+    #[test]
+    fn shadow_checkpoint_restores_previous_file_contents() {
+        let dir = std::env::temp_dir().join(format!("cllm-cp-{}", std::process::id()));
+        let cp_dir = std::env::temp_dir().join(format!("cllm-cp-store-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&cp_dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let target = dir.join("src").join("demo.rs");
+        fs::write(&target, "fn v1() {}\n").unwrap();
+        write_checkpoint_to_dir(&cp_dir, "src/demo.rs", true, "fn v1() {}\n").unwrap();
+        fs::write(&target, "fn v2() {}\n").unwrap();
+        let msg = undo_checkpoint_in_dir(&dir, &cp_dir).unwrap();
+        assert!(msg.contains("src/demo.rs"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "fn v1() {}\n");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&cp_dir);
     }
 }
 

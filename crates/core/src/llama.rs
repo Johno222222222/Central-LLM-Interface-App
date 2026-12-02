@@ -20,6 +20,8 @@ pub struct LlamaLaunch {
     pub gpu_layers: u32,
     /// Optional KV-cache quantization mode (`Some("q8_0")` enables `--flash-attn on -ctk q8_0 -ctv q8_0`).
     pub kv_quant: Option<String>,
+    /// Minimum prompt prefix chunk size to reuse across turns via KV shifting (`--cache-reuse 256`).
+    pub cache_reuse: u32,
 }
 
 pub fn llama_command_args(launch: &LlamaLaunch) -> Vec<String> {
@@ -35,6 +37,10 @@ pub fn llama_command_args(launch: &LlamaLaunch) -> Vec<String> {
         "-c".into(),
         launch.context.to_string(),
     ];
+    if launch.cache_reuse > 0 {
+        args.push("--cache-reuse".into());
+        args.push(launch.cache_reuse.to_string());
+    }
     if launch
         .kv_quant
         .as_deref()
@@ -83,6 +89,7 @@ mod tests {
             context: 4096,
             gpu_layers: 99,
             kv_quant: None,
+            cache_reuse: 256,
         };
         let args = llama_command_args(&launch);
         let joined = args.join(" ");
@@ -91,6 +98,7 @@ mod tests {
         assert!(joined.contains("-ngl 99"));
         assert!(joined.contains("-c 4096"));
         assert!(joined.contains("--port 17860"));
+        assert!(joined.contains("--cache-reuse 256"));
         assert!(!joined.contains("-ctk"));
         assert!(!joined.contains("--models-preset"));
         assert!(!joined.contains("--models-dir"));

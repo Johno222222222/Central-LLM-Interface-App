@@ -62,6 +62,141 @@ pub fn apply_hunks(old: &str, hunks: &[DiffHunk], accepted: &[usize]) -> Result<
     Ok(join_lines(&lines, old.ends_with('\n') || old.is_empty()))
 }
 
+/// Surgical search/replace edit for local and cloud models.
+/// Tries exact match first, then `\r\n`-normalized match, then trimmed-line block match.
+pub fn apply_search_replace(
+    original: &str,
+    target: &str,
+    replacement: &str,
+) -> Result<String, String> {
+    if target.is_empty() {
+        return Err("Pass non-empty target text to replace.".into());
+    }
+    if let Some(idx) = original.find(target) {
+        let mut out = String::with_capacity(original.len() + replacement.len());
+        out.push_str(&original[..idx]);
+        out.push_str(replacement);
+        out.push_str(&original[idx + target.len()..]);
+        return Ok(out);
+    }
+    let uses_crlf = original.contains("\r\n");
+    let norm_orig = original.replace("\r\n", "\n");
+    let norm_target = target.replace("\r\n", "\n");
+    let norm_repl = replacement.replace("\r\n", "\n");
+    if let Some(idx) = norm_orig.find(&norm_target) {
+        let mut out = String::with_capacity(norm_orig.len() + norm_repl.len());
+        out.push_str(&norm_orig[..idx]);
+        out.push_str(&norm_repl);
+        out.push_str(&norm_orig[idx + norm_target.len()..]);
+        return Ok(if uses_crlf {
+            out.replace('\n', "\r\n")
+        } else {
+            out
+        });
+    }
+    // Line-trimmed fallback for minor indentation drift from small local models.
+    let orig_lines: Vec<&str> = norm_orig.lines().collect();
+    let target_lines: Vec<&str> = norm_target.lines().collect();
+    if !target_lines.is_empty() && target_lines.len() <= orig_lines.len() {
+        for start in 0..=(orig_lines.len() - target_lines.len()) {
+            let matched = target_lines
+                .iter()
+                .enumerate()
+                .all(|(i, t)| orig_lines[start + i].trim() == t.trim());
+            if matched {
+                let mut next_lines: Vec<String> = orig_lines[..start]
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                next_lines.extend(norm_repl.lines().map(str::to_string));
+                next_lines.extend(
+                    orig_lines[start + target_lines.len()..]
+                        .iter()
+                        .map(|s| (*s).to_string()),
+                );
+                let mut joined = next_lines.join("\n");
+                if norm_orig.ends_with('\n') {
+                    joined.push('\n');
+                }
+                return Ok(if uses_crlf {
+                    joined.replace('\n', "\r\n")
+                } else {
+                    joined
+                });
+            }
+        }
+    }
+    Err("Target text was not found in the file. Read the exact lines with code_read first.".into())
+}
+
+/// Fast structural outline extractor for Rust, C++/UE5, TypeScript/JS, and Python files.
+pub fn extract_code_outline(path: &str, text: &str) -> String {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut items = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") {
+            continue;
+        }
+        let keep = match ext.as_str() {
+            "rs" => {
+                trimmed.starts_with("pub fn ")
+                    || trimmed.starts_with("fn ")
+                    || trimmed.starts_with("pub async fn ")
+                    || trimmed.starts_with("async fn ")
+                    || trimmed.starts_with("pub struct ")
+                    || trimmed.starts_with("struct ")
+                    || trimmed.starts_with("pub enum ")
+                    || trimmed.starts_with("enum ")
+                    || trimmed.starts_with("pub trait ")
+                    || trimmed.starts_with("impl ")
+                    || trimmed.starts_with("impl<")
+            }
+            "ts" | "tsx" | "js" | "jsx" => {
+                trimmed.starts_with("export function ")
+                    || trimmed.starts_with("export async function ")
+                    || trimmed.starts_with("function ")
+                    || trimmed.starts_with("async function ")
+                    || trimmed.starts_with("export class ")
+                    || trimmed.starts_with("class ")
+                    || trimmed.starts_with("export interface ")
+                    || trimmed.starts_with("interface ")
+                    || trimmed.starts_with("export type ")
+                    || trimmed.starts_with("export const ")
+            }
+            "py" => trimmed.starts_with("def ") || trimmed.starts_with("async def ") || trimmed.starts_with("class "),
+            "h" | "hh" | "hpp" | "c" | "cc" | "cpp" | "cxx" | "cs" => {
+                trimmed.starts_with("UCLASS")
+                    || trimmed.starts_with("USTRUCT")
+                    || trimmed.starts_with("UENUM")
+                    || trimmed.starts_with("UFUNCTION")
+                    || trimmed.starts_with("UPROPERTY")
+                    || trimmed.starts_with("class ")
+                    || trimmed.starts_with("struct ")
+                    || trimmed.starts_with("public class ")
+                    || (trimmed.contains("::") && trimmed.contains('(') && !trimmed.ends_with(';'))
+            }
+            _ => trimmed.starts_with("# ") || trimmed.starts_with("## "),
+        };
+        if keep {
+            let short: String = trimmed.chars().take(120).collect();
+            items.push(format!("L{}: {short}", idx + 1));
+            if items.len() >= 120 {
+                break;
+            }
+        }
+    }
+    if items.is_empty() {
+        format!("No top-level symbols detected in {path}.")
+    } else {
+        format!("Outline for {path}:\n{}", items.join("\n"))
+    }
+}
+
 fn apply_one(lines: &mut Vec<String>, hunk: &DiffHunk) -> Result<(), String> {
     let start = hunk.old_start.saturating_sub(1);
     let mut cursor = start;
@@ -246,5 +381,20 @@ mod tests {
         let root = Path::new("/work");
         assert!(workspace_file(root, "../secret").is_err());
         assert_eq!(workspace_file(root, "src/main.rs").unwrap(), PathBuf::from("/work/src/main.rs"));
+    }
+
+    #[test]
+    fn search_replace_handles_crlf_and_extract_code_outline_finds_symbols() {
+        let orig = "void AHero::Tick(float dt)\r\n{\r\n    Speed = 100.f;\r\n}\r\n";
+        let patched = apply_search_replace(orig, "Speed = 100.f;", "Speed = 250.f;").unwrap();
+        assert!(patched.contains("Speed = 250.f;"));
+        assert!(patched.contains("\r\n"));
+        let outline = extract_code_outline(
+            "Source/Hero.h",
+            "UCLASS()\nclass AHero : public ACharacter {\n    UFUNCTION(BlueprintCallable)\n    void Jump();\n};\n",
+        );
+        assert!(outline.contains("L1: UCLASS()"));
+        assert!(outline.contains("L2: class AHero"));
+        assert!(outline.contains("L3: UFUNCTION"));
     }
 }

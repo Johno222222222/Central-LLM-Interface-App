@@ -50,6 +50,22 @@ export function KnowledgeMenu({
     setNotice(`Indexed ${count} sections.`);
   }
 
+  async function watchFolder() {
+    if (!collectionId) return;
+    if (!isTauri()) {
+      const count = await api.addWatchedKbFolder(collectionId, "D:\\JOHNO FPS VIDEO GAME PROJECT\\GAME NOTES & PLANNING");
+      setCollections(await api.listCollections());
+      setNotice(`Watching folder (${count} sections indexed).`);
+      return;
+    }
+    const { open: pick } = await import("@tauri-apps/plugin-dialog");
+    const picked = await pick({ multiple: false, directory: true });
+    if (typeof picked !== "string") return;
+    const count = await api.addWatchedKbFolder(collectionId, picked);
+    setCollections(await api.listCollections());
+    setNotice(`Watching folder (${count} sections indexed, auto-syncs on change).`);
+  }
+
   return (
     <>
       <button ref={btnRef} type="button" className={collectionId ? "chip on" : "chip"} disabled={disabled} onClick={() => setOpen((value) => !value)}>
@@ -80,6 +96,9 @@ export function KnowledgeMenu({
             </button>
             <button type="button" className="secondary" disabled={!collectionId} onClick={() => void addFiles()}>
               Add files
+            </button>
+            <button type="button" className="secondary" disabled={!collectionId} onClick={() => void watchFolder()}>
+              Watch folder
             </button>
             <button
               type="button"

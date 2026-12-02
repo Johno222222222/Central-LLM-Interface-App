@@ -179,6 +179,8 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
                     finishedAt: event.finishedAt || new Date().toISOString(),
                     thinkingStartedAt: event.thinkingStartedAt || message.thinkingStartedAt,
                     thinkingFinishedAt: event.thinkingFinishedAt || message.thinkingFinishedAt,
+                    ttftMs: event.ttftMs ?? message.ttftMs,
+                    genTps: event.genTps ?? message.genTps,
                   }
                 : message,
             ),
@@ -457,6 +459,22 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
     if (!chat || streamingId) return;
     setError(null);
     let text = rawText;
+    // Support `/learn <rule>` slash command to distill lessons directly into scoped Rules
+    if (/^\/learn(?:\s|$)/i.test(text.trim())) {
+      const lesson = text.trim().replace(/^\/learn\s*/i, "").trim();
+      if (!lesson) {
+        setError("Usage: /learn <rule to remember for this project or globally>");
+        return;
+      }
+      try {
+        const saved = await api.learnRule(chat.id, lesson);
+        setDraft("");
+        setSmartContextNote(`Saved ${saved.scope} rule: "${saved.name}"`);
+      } catch (reason) {
+        setError(messageOf(reason));
+      }
+      return;
+    }
     // Support `/plan <prompt>` slash command directly from composer
     if (/^\/plan(?:\s|$)/i.test(text.trim())) {
       const stripped = text.trim().replace(/^\/plan\s*/i, "");
@@ -1034,6 +1052,20 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
                 onRevisePlan={(item, feedback) => void revisePlan(item, feedback)}
                 codeWorkspaceActive={Boolean(chat.settings.code && chat.settings.workspace)}
                 onApplyCodeBlock={applyCodeBlockToFile}
+                onSwitchBranch={(item, delta) => {
+                  if (!chat) return;
+                  void api
+                    .switchMessageBranch(chat.id, item.id, delta)
+                    .then(setChat)
+                    .catch((reason: unknown) => setError(messageOf(reason)));
+                }}
+                onLearnRule={(text) => {
+                  if (!chat) return;
+                  void api
+                    .learnRule(chat.id, text)
+                    .then((saved) => setSmartContextNote(`Saved ${saved.scope} rule: "${saved.name}"`))
+                    .catch((reason: unknown) => setError(messageOf(reason)));
+                }}
                 now={now}
                 onFeedback={(item, rating, note) => {
                   if (!chat) return;

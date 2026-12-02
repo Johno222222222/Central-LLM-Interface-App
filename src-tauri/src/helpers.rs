@@ -1,12 +1,14 @@
 //! One helper at a time. A second local GGUF is not loaded while one is already running.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use central_llm_core::{
-    default_origin, helper_is_cloud_parallel, helper_tools, knowledge_block, memory_block,
-    now_stamp, parse_spawn, project_prompt_block, rank_chunks, route_helper, AgentProfile,
-    AppSettings, CompletionRequest, HelperRoute, OutgoingMessage, ProviderId, ToolCall, ToolStep,
+    active_rules_block, default_origin, discover_skills, helper_is_cloud_parallel, helper_tools,
+    knowledge_block, memory_block, now_stamp, parse_spawn, project_prompt_block,
+    rank_chunks_hybrid, route_helper, skills_index_block, AgentProfile, AppSettings,
+    CompletionRequest, HelperRoute, OutgoingMessage, ProviderId, ToolCall, ToolStep,
 };
 use serde_json::Value;
 use tauri::{AppHandle, Manager};
@@ -309,6 +311,23 @@ pub fn origin_for(settings: &AppSettings, provider: ProviderId) -> String {
     }
 }
 
+pub fn skill_roots_for(app: &AppHandle, workspace: &str) -> Vec<(String, PathBuf)> {
+    let mut roots = Vec::new();
+    let ws = workspace.trim();
+    if !ws.is_empty() {
+        roots.push(("Workspace".into(), PathBuf::from(ws).join(".cllm").join("skills")));
+    }
+    let state = app.state::<AppState>();
+    roots.push(("App".into(), state.data_dir.join("skills")));
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        roots.push((
+            "Antigravity".into(),
+            PathBuf::from(home).join(".gemini").join("config").join("skills"),
+        ));
+    }
+    roots
+}
+
 pub async fn studio_notes(
     app: &AppHandle,
     client: &reqwest::Client,
@@ -319,7 +338,7 @@ pub async fn studio_notes(
     if request.settings.desktop {
         return Vec::new();
     }
-    let (mut notes, kb_chunks, query) = {
+    let (mut notes, kb_chunks, fts_ids, query) = {
         let state = app.state::<AppState>();
         let Ok(store) = state.store.lock() else {
             return Vec::new();
@@ -338,6 +357,45 @@ pub async fn studio_notes(
             if !block.is_empty() {
                 notes.push(block);
             }
+        }
+        let query = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        // Inject Global + Project + File-Glob + Workspace (.cllm/rules.md / AGENTS.md) Rules
+        let rules = store.list_rules().unwrap_or_default();
+        let mut candidate_paths: Vec<String> = Vec::new();
+        for tok in query.split_whitespace() {
+            let clean = tok.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '/' | '\\' | '_' | '-'));
+            if clean.contains('.') && clean.len() >= 3 {
+                candidate_paths.push(clean.to_string());
+            }
+        }
+        let ws = request.settings.workspace.trim();
+        if !ws.is_empty() {
+            if let Ok(entries) = crate::code_workspace::list_dir(std::path::Path::new(ws), "") {
+                for entry in entries.into_iter().take(40) {
+                    candidate_paths.push(entry.path);
+                }
+            }
+        }
+        let rules_block = active_rules_block(
+            &rules,
+            project.as_ref().map(|p| p.id.as_str()).unwrap_or(""),
+            ws,
+            &candidate_paths,
+        );
+        if !rules_block.is_empty() {
+            notes.push(rules_block);
+        }
+        // Inject compact on-demand SKILL.md index
+        let skills = discover_skills(&skill_roots_for(app, ws));
+        let skill_block = skills_index_block(&skills);
+        if !skill_block.is_empty() {
+            notes.push(skill_block);
         }
         if let Ok(Some(agent)) = store.get_agent(&request.settings.agent_id) {
             if !agent.prompt.trim().is_empty() {
@@ -367,19 +425,14 @@ pub async fn studio_notes(
                 .map(|p| p.kb_collection_id.trim().to_string())
                 .unwrap_or_default()
         };
-        let kb_chunks = if !kb_id.is_empty() {
-            store.list_chunks(&kb_id).unwrap_or_default()
+        let (kb_chunks, fts_ids) = if !kb_id.is_empty() {
+            let chunks = store.list_chunks(&kb_id).unwrap_or_default();
+            let fts = store.fts_search_chunk_ids(&kb_id, &query, 16);
+            (chunks, fts)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
-        let query = request
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == "user")
-            .map(|message| message.content.clone())
-            .unwrap_or_default();
-        (notes, kb_chunks, query)
+        (notes, kb_chunks, fts_ids, query)
     };
     if !kb_chunks.is_empty() && !query.trim().is_empty() {
         let query_vec = if kb_chunks.iter().any(|chunk| !chunk.embedding.is_empty()) {
@@ -389,7 +442,7 @@ pub async fn studio_notes(
         } else {
             None
         };
-        let hits = rank_chunks(&query, query_vec.as_deref(), &kb_chunks, 4);
+        let hits = rank_chunks_hybrid(&query, query_vec.as_deref(), &fts_ids, &kb_chunks, 4);
         let block = knowledge_block(&hits);
         if !block.is_empty() {
             notes.push(block);

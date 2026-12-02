@@ -22,6 +22,9 @@ import {
   type ChatMessage,
   type ChatSettings,
   type CodeProposal,
+  type CodeCheckpoint,
+  type RuleEntry,
+  type SkillSummary,
   type ChatSummary,
   type ScreenId,
   type ProviderId,
@@ -143,6 +146,7 @@ export const api = {
   sendMessage,
   editMessage,
   regenerateMessage,
+  switchMessageBranch,
   branchChat,
   saveFeedback,
   exportFeedback,
@@ -198,6 +202,8 @@ export const api = {
   proposeCodeBlockApply,
   listCodeEdits,
   resolveCodeEdit,
+  listCodeCheckpoints,
+  undoLastCodeEdit,
   listPlugins,
   discoverLocalMcpServers,
   importLocalMcpServers,
@@ -225,6 +231,12 @@ export const api = {
   saveCollection,
   deleteCollection,
   indexKnowledge,
+  addWatchedKbFolder,
+  listRules,
+  saveRule,
+  deleteRule,
+  listDiscoveredSkills,
+  learnRule,
   previewLuMove,
   moveLuModels,
   deleteLuFolders,
@@ -236,6 +248,114 @@ const studioAgents = previewAgents.map((agent) => ({ ...agent }));
 const studioCollections = previewCollections.map((collection) => ({ ...collection }));
 const studioProjects: Project[] = [];
 const studioSchedules: ScheduledTask[] = [];
+const studioRules: RuleEntry[] = [
+  {
+    id: "preview-rule-1",
+    name: "UE5 5.8 GAS Safety",
+    scope: "glob",
+    projectId: "",
+    globPattern: "*.cpp, *.h",
+    content: "Always null-check UAbilitySystemComponent and use GameplayTags via RequestGameplayTag.",
+    enabled: true,
+    createdAt: "2026-12-01T12:00:00.000Z",
+  },
+];
+
+async function switchMessageBranch(chatId: string, messageId: string, delta: number): Promise<Chat> {
+  if (!isTauri()) {
+    void messageId;
+    void delta;
+    return structuredClone(mustChat(chatId));
+  }
+  return invoke("switch_message_branch", { chatId, messageId, delta });
+}
+
+async function listCodeCheckpoints(chatId: string): Promise<CodeCheckpoint[]> {
+  if (!isTauri()) return [];
+  return invoke("list_code_checkpoints", { chatId });
+}
+
+async function undoLastCodeEdit(chatId: string): Promise<string> {
+  if (!isTauri()) return "Restored preview file from shadow checkpoint.";
+  return invoke("undo_last_code_edit", { chatId });
+}
+
+async function listRules(): Promise<RuleEntry[]> {
+  if (!isTauri()) return studioRules.map((r) => ({ ...r }));
+  return invoke("list_rules");
+}
+
+async function saveRule(rule: RuleEntry): Promise<RuleEntry> {
+  if (!isTauri()) {
+    const next = { ...rule, id: rule.id || crypto.randomUUID(), createdAt: rule.createdAt || new Date().toISOString() };
+    const idx = studioRules.findIndex((r) => r.id === next.id);
+    if (idx >= 0) studioRules[idx] = next;
+    else studioRules.push(next);
+    return next;
+  }
+  return invoke("save_rule", { rule });
+}
+
+async function deleteRule(id: string): Promise<void> {
+  if (!isTauri()) {
+    const idx = studioRules.findIndex((r) => r.id === id);
+    if (idx >= 0) studioRules.splice(idx, 1);
+    return;
+  }
+  await invoke("delete_rule", { id });
+}
+
+async function listDiscoveredSkills(workspace?: string): Promise<SkillSummary[]> {
+  if (!isTauri()) {
+    void workspace;
+    return [
+      {
+        id: "Antigravity:unreal-58-cpp-gas-blueprint",
+        name: "unreal-58-cpp-gas-blueprint",
+        description: "Guides Unreal Engine 5.8 C++ UBT compilation, GAS AttributeSets, GameplayTags, and Blueprint wiring.",
+        path: "C:\\Users\\borna\\.gemini\\config\\skills\\unreal-58-cpp-gas-blueprint\\SKILL.md",
+        source: "Antigravity",
+      },
+      {
+        id: "Antigravity:unreal-58-mcp-worldbuilding",
+        name: "unreal-58-mcp-worldbuilding",
+        description: "Guides UE 5.8 worldbuilding, Blender 5.3 FBX export/import, and look-dev via unreal-mcp.",
+        path: "C:\\Users\\borna\\.gemini\\config\\skills\\unreal-58-mcp-worldbuilding\\SKILL.md",
+        source: "Antigravity",
+      },
+    ];
+  }
+  return invoke("list_discovered_skills", { workspace: workspace || null });
+}
+
+async function learnRule(chatId: string, text: string, scope?: string): Promise<RuleEntry> {
+  if (!isTauri()) {
+    const rule: RuleEntry = {
+      id: crypto.randomUUID(),
+      name: text.slice(0, 42),
+      scope: scope || "global",
+      projectId: "",
+      globPattern: "",
+      content: text,
+      enabled: true,
+      createdAt: new Date().toISOString(),
+    };
+    studioRules.push(rule);
+    return rule;
+  }
+  return invoke("learn_rule", { chatId, text, scope: scope || null });
+}
+
+async function addWatchedKbFolder(collectionId: string, folderPath: string): Promise<number> {
+  if (!isTauri()) {
+    const col = studioCollections.find((c) => c.id === collectionId);
+    if (col) {
+      col.watchedPaths = [...(col.watchedPaths ?? []), folderPath];
+    }
+    return 12;
+  }
+  return invoke("add_watched_kb_folder", { collectionId, folderPath });
+}
 
 async function discoverLocalMcpServers(): Promise<DiscoveredMcpServer[]> {
   if (!isTauri()) {

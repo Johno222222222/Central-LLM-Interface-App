@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, isTauri } from "../api";
-import type { Chat, CodeProposal } from "../types";
+import { UndoIcon } from "./Icons";
+import type { Chat, CodeCheckpoint, CodeProposal } from "../types";
 
 type TreeNode = { name: string; path: string; dir: boolean; open?: boolean; loading?: boolean; children?: TreeNode[] };
 
@@ -22,12 +23,15 @@ export function CodePanel({
   const [file, setFile] = useState("");
   const [text, setText] = useState("");
   const [edits, setEdits] = useState<CodeProposal[]>([]);
+  const [checkpoints, setCheckpoints] = useState<CodeCheckpoint[]>([]);
+  const [undoNote, setUndoNote] = useState("");
 
   useEffect(() => {
     if (!chat.settings.workspace) {
       setTree([]);
       setTreeNote("");
       setEdits([]);
+      setCheckpoints([]);
       return;
     }
     let cancel = false;
@@ -49,6 +53,7 @@ export function CodePanel({
         setTreeNote(messageOf(reason));
       });
     void api.listCodeEdits(chat.id).then(setEdits).catch((reason: unknown) => onError(messageOf(reason)));
+    void api.listCodeCheckpoints(chat.id).then(setCheckpoints).catch(() => setCheckpoints([]));
     return () => {
       cancel = true;
       window.clearTimeout(slow);
@@ -107,7 +112,22 @@ export function CodePanel({
     try {
       await api.resolveCodeEdit(chat.id, edit.id, accept, hunks);
       setEdits(await api.listCodeEdits(chat.id));
+      setCheckpoints(await api.listCodeCheckpoints(chat.id));
       if (accept && file === edit.path) setText(await api.readCodeFile(chat.id, edit.path));
+    } catch (reason) {
+      onError(messageOf(reason));
+    }
+  }
+
+  async function undoLast() {
+    try {
+      const msg = await api.undoLastCodeEdit(chat.id);
+      setUndoNote(msg);
+      const next = await api.listCodeCheckpoints(chat.id);
+      setCheckpoints(next);
+      if (file) {
+        setText(await api.readCodeFile(chat.id, file));
+      }
     } catch (reason) {
       onError(messageOf(reason));
     }
@@ -119,10 +139,24 @@ export function CodePanel({
     <aside className="code-panel">
       <div className="code-toolbar">
         <strong>Code</strong>
-        <button type="button" className="secondary" onClick={() => void chooseFolder()}>
-          {chat.settings.workspace ? "Change folder" : "Choose folder"}
-        </button>
+        <div className="choice-row">
+          {checkpoints.length > 0 ? (
+            <button
+              type="button"
+              className="secondary row-btn"
+              title={`Undo last accepted edit (${checkpoints[0].path})`}
+              onClick={() => void undoLast()}
+            >
+              <UndoIcon size={13} />
+              <span>Undo ({checkpoints.length})</span>
+            </button>
+          ) : null}
+          <button type="button" className="secondary" onClick={() => void chooseFolder()}>
+            {chat.settings.workspace ? "Change folder" : "Choose folder"}
+          </button>
+        </div>
       </div>
+      {undoNote ? <p className="hint">{undoNote}</p> : null}
       <p className="hint">{chat.settings.workspace || "Pick a workspace folder. The model can read it and propose diffs."}</p>
       <div className="code-body">
         <ul className="code-tree">

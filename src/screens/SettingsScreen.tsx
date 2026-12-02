@@ -3,6 +3,7 @@ import { api, isTauri, onSettingsChanged } from "../api";
 import { MemoryCard } from "../components/MemoryCard";
 import { PillSelect } from "../components/PillSelect";
 import { PluginsCard } from "../components/PluginsCard";
+import { RulesSkillsCard } from "../components/RulesSkillsCard";
 import { SchedulesCard } from "../components/SchedulesCard";
 import { previewHash } from "../lib/studioPreview";
 import { applyTheme, normalizePalette, THEME_PALETTES } from "../theme";
@@ -243,6 +244,7 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
         </section>
 
         <PluginsCard settings={settings} onChange={setSettings} />
+        <RulesSkillsCard onNotice={setNotice} />
         <SchedulesCard settings={settings} onChange={setSettings} onNotice={setNotice} />
         <BackupCard onNotice={setNotice} />
         <MemoryCard settings={settings} onChange={setSettings} />

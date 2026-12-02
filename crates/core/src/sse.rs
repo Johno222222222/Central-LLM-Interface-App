@@ -2,13 +2,17 @@ use serde_json::Value;
 
 use crate::ProviderId;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum StreamPiece {
     Text(String),
     Thinking(String),
     Usage {
         prompt: u32,
         completion: u32,
+    },
+    Timings {
+        prompt_ms: Option<f64>,
+        predicted_per_second: Option<f64>,
     },
     Error(String),
     /// Why the provider closed this generation, such as `stop` or `length`.
@@ -143,6 +147,19 @@ fn pieces_from_openai(value: &Value) -> Vec<StreamPiece> {
         value.pointer("/usage/prompt_tokens"),
         value.pointer("/usage/completion_tokens"),
     );
+    if let Some(timings) = value.get("timings") {
+        let prompt_ms = timings.get("prompt_ms").and_then(|v| v.as_f64());
+        let predicted_per_second = timings
+            .get("predicted_per_second")
+            .and_then(|v| v.as_f64())
+            .filter(|v| *v > 0.0);
+        if prompt_ms.is_some() || predicted_per_second.is_some() {
+            out.push(StreamPiece::Timings {
+                prompt_ms,
+                predicted_per_second,
+            });
+        }
+    }
     push_finish(&mut out, value.pointer("/choices/0/finish_reason"));
     out
 }

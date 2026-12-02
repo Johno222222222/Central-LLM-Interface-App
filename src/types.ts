@@ -214,6 +214,34 @@ export interface MemoryFact {
 export interface KbCollection {
   id: string;
   name: string;
+  watchedPaths?: string[];
+}
+
+export interface RuleEntry {
+  id: string;
+  name: string;
+  scope: "global" | "project" | "glob" | string;
+  projectId: string;
+  globPattern: string;
+  content: string;
+  enabled: boolean;
+  createdAt?: string;
+}
+
+export interface SkillSummary {
+  id: string;
+  name: string;
+  description: string;
+  path: string;
+  source: string;
+}
+
+export interface CodeCheckpoint {
+  id: string;
+  path: string;
+  existedBefore: boolean;
+  previousContent: string;
+  createdAt: string;
 }
 
 export interface PluginRow {
@@ -271,6 +299,10 @@ export interface ChatMessage {
   thinkingFinishedAt?: string;
   planMode?: boolean;
   planState?: string;
+  ttftMs?: number;
+  genTps?: number;
+  branchIndex?: number;
+  branchCount?: number;
 }
 
 export interface ChatSummary {
@@ -478,6 +510,8 @@ export interface ChatDone {
   finishedAt?: string;
   thinkingStartedAt?: string;
   thinkingFinishedAt?: string;
+  ttftMs?: number;
+  genTps?: number;
 }
 
 export interface StreamResetNotice {

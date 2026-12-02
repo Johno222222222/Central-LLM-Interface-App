@@ -101,6 +101,8 @@ struct ChatDone {
     finished_at: String,
     thinking_started_at: String,
     thinking_finished_at: String,
+    ttft_ms: u32,
+    gen_tps: f64,
 }
 
 fn guard<T>(mutex: &std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
@@ -1176,6 +1178,8 @@ async fn run_stream(
     let mut finish_reason: Option<String> = None;
     let mut prompt_tokens: Option<u32> = None;
     let mut completion_tokens: Option<u32> = None;
+    let mut last_ttft_ms: u32 = 0;
+    let mut last_gen_tps: f64 = 0.0;
     let mut thinking_started_at = String::new();
     let mut thinking_finished_at = String::new();
     let mut thinking_open = false;
@@ -1321,6 +1325,7 @@ async fn run_stream(
                     );
                 }
                 StreamPiece::Usage { .. }
+                | StreamPiece::Timings { .. }
                 | StreamPiece::Error(_)
                 | StreamPiece::Finish(_)
                 | StreamPiece::ToolDelta { .. } => {}
@@ -1394,6 +1399,7 @@ async fn run_stream(
                         );
                     }
                     StreamPiece::Usage { .. }
+                    | StreamPiece::Timings { .. }
                     | StreamPiece::Error(_)
                     | StreamPiece::Finish(_)
                     | StreamPiece::ToolDelta { .. } => {}
@@ -1444,6 +1450,16 @@ async fn run_stream(
         }
         if let Some(completion) = outcome.completion_tokens {
             completion_tokens = Some(completion);
+        }
+        if let Some(ms) = outcome.ttft_ms {
+            if last_ttft_ms == 0 {
+                last_ttft_ms = ms;
+            }
+        }
+        if let Some(tps) = outcome.gen_tps {
+            if tps > 0.0 {
+                last_gen_tps = tps;
+            }
         }
         if thinking_open {
             thinking_finished_at = central_llm_core::now_stamp();
@@ -1861,6 +1877,7 @@ async fn run_stream(
             &thinking_started_at,
             &thinking_finished_at,
         );
+        let _ = store.save_reply_telemetry(&assistant_id, last_ttft_ms, last_gen_tps);
     }
     let _ = app.emit(
         "chat-done",
@@ -1879,6 +1896,8 @@ async fn run_stream(
             finished_at,
             thinking_started_at,
             thinking_finished_at,
+            ttft_ms: last_ttft_ms,
+            gen_tps: last_gen_tps,
         },
     );
 }
@@ -2076,6 +2095,8 @@ fn error_before_stream(
             finished_at,
             thinking_started_at: String::new(),
             thinking_finished_at: String::new(),
+            ttft_ms: 0,
+            gen_tps: 0.0,
         },
     );
 }
@@ -2739,6 +2760,7 @@ pub async fn edit_message(
     }
     {
         let store = guard(&state.store)?;
+        let _ = store.archive_branch_from(&chat_id, &message_id);
         store
             .update_message(&message_id, &content, None)
             .map_err(|error| error.to_string())?;
@@ -2777,10 +2799,26 @@ pub async fn regenerate_message(
             .update_chat_model(&chat_id, provider, &model_id, limit)
             .map_err(|error| error.to_string())?;
     }
-    guard(&state.store)?
-        .delete_messages_from(&chat_id, &message_id, true)
-        .map_err(|error| error.to_string())?;
+    {
+        let store = guard(&state.store)?;
+        let _ = store.archive_branch_from(&chat_id, &message_id);
+        store
+            .delete_messages_from(&chat_id, &message_id, true)
+            .map_err(|error| error.to_string())?;
+    }
     spawn_reply(app, &state, &chat_id)
+}
+
+#[tauri::command]
+pub fn switch_message_branch(
+    state: State<AppState>,
+    chat_id: String,
+    message_id: String,
+    delta: i32,
+) -> Result<Chat, String> {
+    guard(&state.store)?
+        .switch_message_branch(&chat_id, &message_id, delta)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]

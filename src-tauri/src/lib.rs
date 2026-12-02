@@ -8,6 +8,7 @@ mod commands;
 mod desktop;
 mod helpers;
 mod keychain;
+mod knowledge_watch;
 mod runtime;
 mod scheduler;
 mod studio;
@@ -127,6 +128,7 @@ pub fn run() {
             });
             setup_tray(app);
             crate::scheduler::start(app.handle().clone());
+            crate::knowledge_watch::start(app.handle().clone());
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = handle.state::<AppState>();
@@ -246,6 +248,7 @@ pub fn run() {
             commands::send_message,
             commands::edit_message,
             commands::regenerate_message,
+            commands::switch_message_branch,
             commands::branch_chat,
             commands::save_feedback,
             commands::export_feedback,
@@ -298,6 +301,8 @@ pub fn run() {
             code_workspace::propose_code_block_apply,
             code_workspace::list_code_edits,
             code_workspace::resolve_code_edit,
+            code_workspace::list_code_checkpoints,
+            code_workspace::undo_last_code_edit,
             studio::list_plugins,
             studio::discover_local_mcp_servers,
             studio::import_local_mcp_servers,
@@ -319,6 +324,12 @@ pub fn run() {
             studio::save_collection,
             studio::delete_collection,
             studio::index_knowledge,
+            studio::add_watched_kb_folder,
+            studio::list_rules,
+            studio::save_rule,
+            studio::delete_rule,
+            studio::list_discovered_skills,
+            studio::learn_rule,
             studio::preview_lu_move,
             studio::move_lu_models,
             studio::delete_lu_folders,

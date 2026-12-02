@@ -5,7 +5,7 @@ import remarkGfm from "remark-gfm";
 import { api, isTauri } from "../api";
 import { formatElapsed, providerLabel, splitToolJson, stripToolJson } from "../lib/chatText";
 import type { CatalogModel, ChatMessage, CreateOutput, ToolStep } from "../types";
-import { ApplyFileIcon, CheckIcon, CopyIcon } from "./Icons";
+import { ApplyFileIcon, CheckIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon } from "./Icons";
 import { MeshView } from "./MeshView";
 import { PillSelect } from "./PillSelect";
 import { SplatView } from "./SplatView";
@@ -40,6 +40,8 @@ export function MessageView({
   onRevisePlan,
   codeWorkspaceActive = false,
   onApplyCodeBlock,
+  onSwitchBranch,
+  onLearnRule,
   now,
 }: {
   message: ChatMessage;
@@ -56,6 +58,8 @@ export function MessageView({
   onRevisePlan?: (message: ChatMessage, feedback: string) => void;
   codeWorkspaceActive?: boolean;
   onApplyCodeBlock?: (path: string, content: string) => Promise<void>;
+  onSwitchBranch?: (message: ChatMessage, delta: number) => void;
+  onLearnRule?: (text: string) => void;
 }) {
   const user = message.role === "user";
   const body = message.content || (streaming ? (message.provider === "local" ? "Loading model…" : "…") : "");
@@ -160,6 +164,19 @@ export function MessageView({
                   >
                     Branch
                   </button>
+                  {onLearnRule ? (
+                    <button
+                      type="button"
+                      disabled={busy || streaming}
+                      onClick={() => {
+                        const distilled = note.trim() || message.content.split("\n")[0]?.slice(0, 220) || "";
+                        if (distilled) onLearnRule(distilled);
+                        setOpen(false);
+                      }}
+                    >
+                      Save as rule (/learn)
+                    </button>
+                  ) : null}
                   {rating === "down" ? (
                     <form
                       className="menu-note"
@@ -312,6 +329,31 @@ export function MessageView({
           </details>
         ) : null}
         {!user ? <ReplyStatus message={message} streaming={streaming} now={now} /> : null}
+        {(message.branchCount ?? 0) > 1 && onSwitchBranch ? (
+          <div className="branch-stepper" role="group" aria-label="Message versions">
+            <button
+              type="button"
+              className="branch-arrow"
+              disabled={busy || streaming || (message.branchIndex ?? 1) <= 1}
+              aria-label="Previous version"
+              onClick={() => onSwitchBranch(message, -1)}
+            >
+              <ChevronLeftIcon size={12} />
+            </button>
+            <span className="branch-count">
+              {message.branchIndex ?? 1} / {message.branchCount}
+            </span>
+            <button
+              type="button"
+              className="branch-arrow"
+              disabled={busy || streaming || (message.branchIndex ?? 1) >= (message.branchCount ?? 1)}
+              aria-label="Next version"
+              onClick={() => onSwitchBranch(message, 1)}
+            >
+              <ChevronRightIcon size={12} />
+            </button>
+          </div>
+        ) : null}
       </div>
     </article>
   );
@@ -519,10 +561,19 @@ function ReplyStatus({ message, streaming, now }: { message: ChatMessage; stream
   if (!streaming && !message.status) return null;
   const label = streaming ? "Working" : statusLabel(message.status, message.stopReason);
   const kind = streaming ? "working" : message.status || "done";
+  const tpsText = !streaming && message.genTps && message.genTps > 0 ? `${message.genTps.toFixed(1)} tok/s` : "";
+  const ttftText =
+    !streaming && message.ttftMs && message.ttftMs > 0
+      ? message.ttftMs >= 1000
+        ? `${(message.ttftMs / 1000).toFixed(2)}s TTFT`
+        : `${message.ttftMs}ms TTFT`
+      : "";
   return (
     <p className={`reply-meta ${kind}`}>
       {label}
       {elapsed ? ` · ${elapsed}` : ""}
+      {tpsText ? <span className="telemetry-chip">{tpsText}</span> : null}
+      {ttftText ? <span className="telemetry-chip">{ttftText}</span> : null}
     </p>
   );
 }

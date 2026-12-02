@@ -186,15 +186,65 @@ pub fn code_tools() -> Vec<ToolSpec> {
             risky: false,
         },
         ToolSpec {
+            name: "code_outline".into(),
+            title: "Code outline".into(),
+            description: "List line-numbered functions, structs, classes, and UE5 UCLASS/UFUNCTION symbols in a workspace file.".into(),
+            parameters: object_schema(
+                json!({
+                    "path": {"type": "string", "description": "Relative file path"}
+                }),
+                &["path"],
+            ),
+            risky: false,
+        },
+        ToolSpec {
+            name: "code_patch".into(),
+            title: "Propose surgical patch".into(),
+            description: "Propose a targeted search-and-replace edit inside a workspace file without rewriting the whole file. Does not write until the user accepts the diff.".into(),
+            parameters: object_schema(
+                json!({
+                    "path": {"type": "string", "description": "Relative file path"},
+                    "target": {"type": "string", "description": "Exact existing lines to replace"},
+                    "replacement": {"type": "string", "description": "Replacement lines"}
+                }),
+                &["path", "target", "replacement"],
+            ),
+            risky: false,
+        },
+        ToolSpec {
             name: "code_edit".into(),
             title: "Propose edit".into(),
-            description: "Propose a full new version of a file inside the Code workspace. Call this only when the user asked for a code change. Path is relative to that folder, never Temp. Does not write until the user accepts the diff.".into(),
+            description: "Propose a full new version of a file inside the Code workspace. Prefer code_patch for targeted edits. Does not write until the user accepts the diff.".into(),
             parameters: object_schema(
                 json!({
                     "path": {"type": "string", "description": "Relative file path"},
                     "content": {"type": "string", "description": "The complete new file contents"}
                 }),
                 &["path", "content"],
+            ),
+            risky: false,
+        },
+    ]
+}
+
+pub fn skill_tools() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "list_skills".into(),
+            title: "List skills".into(),
+            description: "List available on-demand SKILL.md guides installed on this PC.".into(),
+            parameters: object_schema(json!({}), &[]),
+            risky: false,
+        },
+        ToolSpec {
+            name: "read_skill".into(),
+            title: "Read skill".into(),
+            description: "Load the full instructions of one SKILL.md guide by name.".into(),
+            parameters: object_schema(
+                json!({
+                    "name": {"type": "string", "description": "Skill name from list_skills"}
+                }),
+                &["name"],
             ),
             risky: false,
         },
@@ -238,7 +288,7 @@ pub fn plan_read_only_tools(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
         .filter(|tool| {
             !matches!(
                 tool.name.as_str(),
-                "code_edit" | "shell" | "update_settings" | "run_comfy_workflow"
+                "code_edit" | "code_patch" | "shell" | "update_settings" | "run_comfy_workflow"
             ) && !crate::plugins::needs_each_call(&tool.name)
         })
         .collect()
@@ -757,7 +807,7 @@ pub fn mcp_initialize(id: i64) -> Value {
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "Central LLM Interface App", "version": "1.1.0"}
+            "clientInfo": {"name": "Central LLM Interface App", "version": "1.2.0"}
         }
     })
 }
