@@ -207,6 +207,9 @@ pub struct ToolToggles {
     /// Reads about this app. On unless the user turns the App group off.
     #[serde(default = "default_true")]
     pub app: bool,
+    /// Engine Bridge tools: read-only Local Asset Vault search, headless Blender 5.3 mesh pipeline, and UE 5.8 UBT/log doctor.
+    #[serde(default = "default_true")]
+    pub engine: bool,
 }
 
 impl Default for ToolToggles {
@@ -220,6 +223,7 @@ impl Default for ToolToggles {
             mcp: false,
             comfy: true,
             app: true,
+            engine: true,
         }
     }
 }
@@ -382,10 +386,20 @@ pub struct AppSettings {
     /// Visual dark-mode theme palette: obsidian-amber, midnight-cyan, oled-black, ue5-slate.
     #[serde(default = "default_theme_palette")]
     pub theme_palette: String,
+    /// Register a Windows global push-to-talk hotkey that toggles the microphone from any app.
+    #[serde(default = "default_true")]
+    pub global_ptt_enabled: bool,
+    /// Configurable global PTT chord (default "Ctrl+Shift+Space").
+    #[serde(default = "default_global_ptt_hotkey")]
+    pub global_ptt_hotkey: String,
 }
 
 fn default_theme_palette() -> String {
     "obsidian-amber".into()
+}
+
+fn default_global_ptt_hotkey() -> String {
+    "Ctrl+Shift+Space".into()
 }
 
 fn default_desktop_cap() -> u32 {
@@ -433,6 +447,8 @@ impl AppSettings {
             agent_step_cap: crate::DEFAULT_STEP_CAP,
             minimize_to_tray: false,
             theme_palette: default_theme_palette(),
+            global_ptt_enabled: true,
+            global_ptt_hotkey: default_global_ptt_hotkey(),
         }
     }
 }
@@ -594,4 +610,35 @@ pub struct LoadedModel {
     pub id: String,
     pub status: String,
     pub context_limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NightShiftItem {
+    pub id: String,
+    pub title: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub project_id: String,
+    /// queued, running, done, error, or cancelled
+    #[serde(default = "default_night_shift_status")]
+    pub status: String,
+    #[serde(default)]
+    pub result_summary: String,
+    #[serde(default)]
+    pub chat_id: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: String,
+}
+
+fn default_night_shift_status() -> String {
+    "queued".into()
 }

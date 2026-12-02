@@ -63,6 +63,7 @@ export interface ToolToggles {
   mcp: boolean;
   comfy?: boolean;
   app: boolean;
+  engine?: boolean;
 }
 
 export interface ToolStep {
@@ -187,6 +188,65 @@ export interface AppSettings {
   agentStepCap: number;
   minimizeToTray?: boolean;
   themePalette?: ThemePalette;
+  globalPttEnabled?: boolean;
+  globalPttHotkey?: string;
+}
+
+export interface EngineNodeStatus {
+  id: string;
+  label: string;
+  installed: boolean;
+  live: boolean;
+  detail: string;
+  endpoint: string;
+}
+
+export interface EngineBridgeStatus {
+  comfy: EngineNodeStatus;
+  blender: EngineNodeStatus;
+  ue5: EngineNodeStatus;
+  checkedAt: string;
+}
+
+export interface KbPreset {
+  id: string;
+  name: string;
+  description: string;
+  path: string;
+  exists: boolean;
+  mounted: boolean;
+  collectionId: string;
+  chunkCount: number;
+}
+
+export interface MountPresetResult {
+  presetId: string;
+  collectionId: string;
+  name: string;
+  filesIndexed: number;
+  chunksIndexed: number;
+  attachedToChat: boolean;
+}
+
+export interface NightShiftItem {
+  id: string;
+  title: string;
+  prompt: string;
+  provider: string;
+  modelId: string;
+  projectId: string;
+  status: "queued" | "running" | "done" | "error" | "cancelled" | string;
+  resultSummary: string;
+  chatId: string;
+  createdAt: string;
+  startedAt: string;
+  finishedAt: string;
+}
+
+export interface NightShiftStatus {
+  running: boolean;
+  activeId: string;
+  queuedCount: number;
 }
 
 export interface Persona {
@@ -616,6 +676,7 @@ export function defaultChatSettings(): ChatSettings {
       mcp: false,
       comfy: true,
       app: true,
+      engine: true,
     },
     personaId: "",
     agentId: "",
@@ -631,6 +692,7 @@ export const TOOL_TOGGLES: { key: keyof ToolToggles; label: string; hint: string
   { key: "shell", label: "Shell", hint: "You approve each command" },
   { key: "screenshot", label: "Screenshot", hint: "Capture the primary screen" },
   { key: "comfy", label: "ComfyUI", hint: "Run workflows inline with 12 GB VRAM swap" },
+  { key: "engine", label: "Engine Bridge", hint: "Local Asset Vault, headless Blender 5.3 FBX, UE 5.8 UBT/logs" },
   { key: "mcp", label: "MCP", hint: "Servers from Settings" },
   { key: "app", label: "App", hint: "Read this app. Changes ask first" },
 ];

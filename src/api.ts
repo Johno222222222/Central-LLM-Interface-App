@@ -61,6 +61,11 @@ import {
   type StreamResetNotice,
   type ContinuedChatStarted,
   type GpuTelemetry,
+  type EngineBridgeStatus,
+  type KbPreset,
+  type MountPresetResult,
+  type NightShiftItem,
+  type NightShiftStatus,
 } from "./types";
 
 export function isTauri(): boolean {
@@ -237,6 +242,16 @@ export const api = {
   deleteRule,
   listDiscoveredSkills,
   learnRule,
+  engineBridgeStatus,
+  listKbPresets,
+  mountKbPreset,
+  listNightShift,
+  enqueueNightShift,
+  deleteNightShift,
+  clearFinishedNightShift,
+  nightShiftStatus,
+  runNightShiftNow,
+  stopNightShift,
   previewLuMove,
   moveLuModels,
   deleteLuFolders,
@@ -248,6 +263,65 @@ const studioAgents = previewAgents.map((agent) => ({ ...agent }));
 const studioCollections = previewCollections.map((collection) => ({ ...collection }));
 const studioProjects: Project[] = [];
 const studioSchedules: ScheduledTask[] = [];
+const studioNightShift: NightShiftItem[] = [
+  {
+    id: "preview-ns-1",
+    title: "Audit GASPALS UE 5.8 logs & GAS attributes",
+    prompt: "Inspect GASPALS-1.3 Saved/Logs for warnings or compile errors and summarize next steps.",
+    provider: "local",
+    modelId: "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+    projectId: "",
+    status: "queued",
+    resultSummary: "",
+    chatId: "",
+    createdAt: "2026-12-02T03:00:00.000Z",
+    startedAt: "",
+    finishedAt: "",
+  },
+];
+const studioKbPresets: KbPreset[] = [
+  {
+    id: "johno-fps-notes",
+    name: "JOHNO FPS Notes & Planning",
+    description: "GDDs, poly-count guides, and optimization notes",
+    path: "D:\\JOHNO FPS VIDEO GAME PROJECT\\GAME NOTES & PLANNING",
+    exists: true,
+    mounted: true,
+    collectionId: "preset-johno-fps-notes",
+    chunkCount: 42,
+  },
+  {
+    id: "rpg-backup-rules",
+    name: "RPG Logic & Architecture Rules",
+    description: "Core RPG systems, rules, and design documentation",
+    path: "D:\\RPG GAME - BACKUP LOGIC AND RULES",
+    exists: true,
+    mounted: false,
+    collectionId: "",
+    chunkCount: 0,
+  },
+  {
+    id: "blender-kb",
+    name: "Blender 5.3 Knowledge Base",
+    description: "Blender 5.3 Python API examples and RST docs (up to 200 files)",
+    path: "C:\\Users\\borna\\agent-workspace\\BLENDER-knowledge-base",
+    exists: true,
+    mounted: false,
+    collectionId: "",
+    chunkCount: 0,
+  },
+  {
+    id: "ue5-kb",
+    name: "UE 5.8 Knowledge Base",
+    description: "Unreal Engine 5 offline docs & C++ headers (up to 200 files)",
+    path: "C:\\Users\\borna\\agent-workspace\\UE5-knowledge-base",
+    exists: true,
+    mounted: false,
+    collectionId: "",
+    chunkCount: 0,
+  },
+];
+let previewNightShiftRunning = false;
 const studioRules: RuleEntry[] = [
   {
     id: "preview-rule-1",
@@ -1373,6 +1447,173 @@ export async function onSettingsChanged(handler: () => void): Promise<() => void
   return unlisten;
 }
 
+export async function onGlobalPttToggle(handler: () => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const unlisten = await listen("global-ptt-toggle", () => handler());
+  return unlisten;
+}
+
+export async function onNightShiftUpdated(handler: () => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const unlisten = await listen("night-shift-updated", () => handler());
+  return unlisten;
+}
+
+async function engineBridgeStatus(): Promise<EngineBridgeStatus> {
+  if (!isTauri()) {
+    return {
+      comfy: {
+        id: "comfy",
+        label: "ComfyUI",
+        installed: true,
+        live: true,
+        detail: "Online on :8188",
+        endpoint: "http://127.0.0.1:8188",
+      },
+      blender: {
+        id: "blender",
+        label: "Blender 5.3",
+        installed: true,
+        live: false,
+        detail: "Headless CLI ready · MCP configured",
+        endpoint: "127.0.0.1:9876",
+      },
+      ue5: {
+        id: "ue5",
+        label: "UE 5.8",
+        installed: true,
+        live: false,
+        detail: "UE 5.8 + UBT ready",
+        endpoint: "http://127.0.0.1:8000/mcp",
+      },
+      checkedAt: new Date().toISOString(),
+    };
+  }
+  return invoke("engine_bridge_status");
+}
+
+async function listKbPresets(): Promise<KbPreset[]> {
+  if (!isTauri()) return studioKbPresets.map((p) => ({ ...p }));
+  return invoke("list_kb_presets");
+}
+
+async function mountKbPreset(presetId: string, chatId?: string): Promise<MountPresetResult> {
+  if (!isTauri()) {
+    const found = studioKbPresets.find((p) => p.id === presetId);
+    if (!found) throw new Error(`Unknown preset: ${presetId}`);
+    found.mounted = true;
+    found.collectionId = `preset-${found.id}`;
+    found.chunkCount = Math.max(found.chunkCount, 28);
+    if (!studioCollections.some((c) => c.id === found.collectionId)) {
+      studioCollections.push({
+        id: found.collectionId,
+        name: found.name,
+        watchedPaths: [found.path],
+      });
+    }
+    return {
+      presetId: found.id,
+      collectionId: found.collectionId,
+      name: found.name,
+      filesIndexed: 14,
+      chunksIndexed: found.chunkCount,
+      attachedToChat: Boolean(chatId),
+    };
+  }
+  return invoke("mount_kb_preset", { presetId, chatId: chatId || null });
+}
+
+async function listNightShift(): Promise<NightShiftItem[]> {
+  if (!isTauri()) return studioNightShift.map((item) => ({ ...item }));
+  return invoke("list_night_shift");
+}
+
+async function enqueueNightShift(item: Partial<NightShiftItem>): Promise<NightShiftItem> {
+  const payload: NightShiftItem = {
+    id: item.id || "",
+    title: item.title || "",
+    prompt: item.prompt || "",
+    provider: item.provider || "local",
+    modelId: item.modelId || "",
+    projectId: item.projectId || "",
+    status: item.status || "queued",
+    resultSummary: item.resultSummary || "",
+    chatId: item.chatId || "",
+    createdAt: item.createdAt || "",
+    startedAt: item.startedAt || "",
+    finishedAt: item.finishedAt || "",
+  };
+  if (!isTauri()) {
+    const saved: NightShiftItem = {
+      ...payload,
+      id: payload.id || crypto.randomUUID(),
+      title: payload.title || payload.prompt.slice(0, 48),
+      modelId: payload.modelId || "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+      createdAt: new Date().toISOString(),
+    };
+    studioNightShift.push(saved);
+    return { ...saved };
+  }
+  return invoke("enqueue_night_shift", { item: payload });
+}
+
+async function deleteNightShift(id: string): Promise<void> {
+  if (!isTauri()) {
+    const idx = studioNightShift.findIndex((i) => i.id === id);
+    if (idx >= 0) studioNightShift.splice(idx, 1);
+    return;
+  }
+  await invoke("delete_night_shift", { id });
+}
+
+async function clearFinishedNightShift(): Promise<number> {
+  if (!isTauri()) {
+    let removed = 0;
+    for (let i = studioNightShift.length - 1; i >= 0; i -= 1) {
+      if (["done", "error", "cancelled"].includes(studioNightShift[i].status)) {
+        studioNightShift.splice(i, 1);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+  return invoke("clear_finished_night_shift");
+}
+
+async function nightShiftStatus(): Promise<NightShiftStatus> {
+  if (!isTauri()) {
+    return {
+      running: previewNightShiftRunning,
+      activeId: "",
+      queuedCount: studioNightShift.filter((i) => i.status === "queued").length,
+    };
+  }
+  return invoke("night_shift_status");
+}
+
+async function runNightShiftNow(): Promise<NightShiftStatus> {
+  if (!isTauri()) {
+    previewNightShiftRunning = true;
+    const first = studioNightShift.find((i) => i.status === "queued");
+    if (first) {
+      first.status = "done";
+      first.resultSummary = "Completed preview Night-Shift check and wrote Morning Digest.";
+      first.finishedAt = new Date().toISOString();
+    }
+    previewNightShiftRunning = false;
+    return nightShiftStatus();
+  }
+  return invoke("run_night_shift_now");
+}
+
+async function stopNightShift(): Promise<void> {
+  if (!isTauri()) {
+    previewNightShiftRunning = false;
+    return;
+  }
+  await invoke("stop_night_shift");
+}
+
 async function stopGeneration(chatId: string): Promise<void> {
   if (!isTauri()) {
     const timer = preview.timers.get(chatId);
@@ -1658,6 +1899,8 @@ const preview = {
     memoryAuto: false,
     agentStepCap: 25,
     themePalette: "obsidian-amber",
+    globalPttEnabled: true,
+    globalPttHotkey: "Ctrl+Shift+Space",
   } as AppSettings,
   runtime: {
     mode: "bundled",

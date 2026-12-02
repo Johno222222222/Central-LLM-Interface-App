@@ -153,6 +153,7 @@ pub fn save_settings(state: State<AppState>, settings: AppSettings) -> Result<Ap
     store
         .save_settings(&settings)
         .map_err(|error| error.to_string())?;
+    crate::hotkey::reconfigure(settings.global_ptt_enabled, &settings.global_ptt_hotkey);
     Ok(settings)
 }
 

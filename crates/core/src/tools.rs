@@ -281,6 +281,55 @@ pub fn comfy_tools() -> Vec<ToolSpec> {
     ]
 }
 
+pub fn engine_tools() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "search_local_assets".into(),
+            title: "Local Asset Vault".into(),
+            description: "Read-only search across existing local UE5 packs, 3D meshes, animations, and approved folders on C:\\ and D:\\. Returns matching file paths, categories, and sizes without mutating anything.".into(),
+            parameters: object_schema(
+                json!({
+                    "query": {"type": "string", "description": "Keywords to match against asset filenames or folders (e.g. 'medieval sword', 'ar-15', 'rock', 'forest')"},
+                    "kind": {"type": "string", "enum": ["all", "mesh", "texture", "uasset", "audio", "animation"], "description": "Optional asset category filter (default all)"},
+                    "limit": {"type": "integer", "description": "Max matches to return (1-50, default 20)"}
+                }),
+                &["query"],
+            ),
+            risky: false,
+        },
+        ToolSpec {
+            name: "blender_process_mesh".into(),
+            title: "Blender 5.3 Mesh Pipeline".into(),
+            description: "Run headless Blender 5.3 on a local mesh (.fbx, .glb, .gltf, .obj, .ply) read-only and export a cleaned UE5-ready .fbx + .stats.json strictly into the app's outputs/blender/ folder (optional decimate, Smart UV Project, bottom-center pivot & scale).".into(),
+            parameters: object_schema(
+                json!({
+                    "input_path": {"type": "string", "description": "Absolute path to an existing local .fbx, .glb, .gltf, .obj, or .ply mesh"},
+                    "output_name": {"type": "string", "description": "Optional output filename stem (exported under outputs/blender/)"},
+                    "target_faces": {"type": "integer", "description": "Optional target polygon count for Decimate modifier (0 or omitted keeps original)"},
+                    "smart_uv": {"type": "boolean", "description": "Run Smart UV Project on meshes missing UVs (default true)"},
+                    "ue5_scale_and_pivot": {"type": "boolean", "description": "Normalize bottom-center pivot and apply transforms for Unreal Engine 5 (default true)"}
+                }),
+                &["input_path"],
+            ),
+            risky: false,
+        },
+        ToolSpec {
+            name: "ue5_check_build_and_logs".into(),
+            title: "UE 5.8 UBT & Log Doctor".into(),
+            description: "Inspect a local Unreal Engine 5.8 project (.uproject) and Saved/Logs/*.log for crash/compile/Blueprint errors (read-only), or run a safe UnrealBuildTool Development compile check when UnrealEditor.exe is closed.".into(),
+            parameters: object_schema(
+                json!({
+                    "action": {"type": "string", "enum": ["inspect_logs", "compile_check"], "description": "inspect_logs (read-only) or compile_check (runs UE 5.8 Build.bat when UnrealEditor.exe is closed)"},
+                    "project_path": {"type": "string", "description": "Absolute path to a .uproject file or Unreal project directory"},
+                    "target": {"type": "string", "description": "Optional UBT target name for compile_check (defaults to <ProjectName>Editor)"}
+                }),
+                &["action", "project_path"],
+            ),
+            risky: false,
+        },
+    ]
+}
+
 /// Filter tools for read-only Plan Mode so investigation cannot mutate files, settings, or run shell/ComfyUI generation.
 pub fn plan_read_only_tools(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
     tools
@@ -288,7 +337,12 @@ pub fn plan_read_only_tools(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
         .filter(|tool| {
             !matches!(
                 tool.name.as_str(),
-                "code_edit" | "code_patch" | "shell" | "update_settings" | "run_comfy_workflow"
+                "code_edit"
+                    | "code_patch"
+                    | "shell"
+                    | "update_settings"
+                    | "run_comfy_workflow"
+                    | "blender_process_mesh"
             ) && !crate::plugins::needs_each_call(&tool.name)
         })
         .collect()
@@ -314,6 +368,9 @@ pub fn tool_enabled(toggles: &ToolToggles, name: &str) -> bool {
         "screenshot" => toggles.screenshot,
         "mcp" => toggles.mcp,
         "list_comfy_workflows" | "run_comfy_workflow" => toggles.comfy,
+        "search_local_assets" | "blender_process_mesh" | "ue5_check_build_and_logs" => {
+            toggles.engine
+        }
         "get_app_state" | "list_settings" | "list_models" | "list_threads"
         | "get_server_status" | "update_settings" | "open_tab" => toggles.app,
         other => toggles.mcp && other.starts_with("mcp_"),
@@ -589,6 +646,8 @@ const TEXT_TOOL_NAMES: &[&str] = &[
     "code_list",
     "code_read",
     "code_search",
+    "code_outline",
+    "code_patch",
     "code_edit",
     "files",
     "shell",
@@ -596,6 +655,11 @@ const TEXT_TOOL_NAMES: &[&str] = &[
     "web_fetch",
     "list_comfy_workflows",
     "run_comfy_workflow",
+    "search_local_assets",
+    "blender_process_mesh",
+    "ue5_check_build_and_logs",
+    "list_skills",
+    "read_skill",
 ];
 
 /// Gemma and other local models sometimes write tool calls as JSON in the reply
@@ -807,7 +871,7 @@ pub fn mcp_initialize(id: i64) -> Value {
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "Central LLM Interface App", "version": "1.2.0"}
+            "clientInfo": {"name": "Central LLM Interface App", "version": "1.3.0"}
         }
     })
 }

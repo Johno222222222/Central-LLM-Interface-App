@@ -7,7 +7,9 @@ import { ModelsScreen } from "./screens/ModelsScreen";
 import { BenchmarkScreen } from "./screens/BenchmarkScreen";
 import { SettingsScreen } from "./screens/SettingsScreen";
 import { DesktopBanner } from "./components/DesktopApproval";
+import { EngineBridgeBar } from "./components/EngineBridgeBar";
 import { CpuGpuIcon, PaletteIcon } from "./components/Icons";
+import { NightShiftDrawer } from "./components/NightShiftDrawer";
 import { NAV, type AppSettings, type GpuTelemetry, type ScreenId } from "./types";
 
 function screenFromHash(): ScreenId {
@@ -33,6 +35,7 @@ function StudioApp() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [gpu, setGpu] = useState<GpuTelemetry | null>(null);
   const [freeingVram, setFreeingVram] = useState(false);
+  const [nightShiftOpen, setNightShiftOpen] = useState(false);
 
   useEffect(() => {
     void api.setUiState(screen, focus);
@@ -82,13 +85,16 @@ function StudioApp() {
         applyTheme(detail.appearance, detail.themePalette);
       }
     };
+    const onOpenNightShift = () => setNightShiftOpen(true);
     window.addEventListener("hashchange", onHash);
     window.addEventListener("cllm-navigate", onLocalNav);
     window.addEventListener("cllm-theme-changed", onThemeChanged);
+    window.addEventListener("cllm-open-night-shift", onOpenNightShift);
     return () => {
       window.removeEventListener("hashchange", onHash);
       window.removeEventListener("cllm-navigate", onLocalNav);
       window.removeEventListener("cllm-theme-changed", onThemeChanged);
+      window.removeEventListener("cllm-open-night-shift", onOpenNightShift);
     };
   }, []);
 
@@ -217,6 +223,8 @@ function StudioApp() {
           </button>
         </div>
       </header>
+      <EngineBridgeBar onOpenNightShift={() => setNightShiftOpen(true)} />
+      <NightShiftDrawer open={nightShiftOpen} onClose={() => setNightShiftOpen(false)} />
       <div className="screen">
         <div hidden={screen !== "chat"}>
           <ChatScreen active={screen === "chat"} />

@@ -6,9 +6,13 @@ mod comfy_client;
 mod comfy_frontend;
 mod commands;
 mod desktop;
+mod engine_bridge;
+mod engine_tools;
 mod helpers;
+mod hotkey;
 mod keychain;
 mod knowledge_watch;
+mod night_shift;
 mod runtime;
 mod scheduler;
 mod studio;
@@ -126,9 +130,11 @@ pub fn run() {
                 download_cancel: Arc::new(AtomicBool::new(false)),
                 quitting: Arc::new(AtomicBool::new(false)),
             });
+            app.manage(night_shift::NightShiftState::new());
             setup_tray(app);
             crate::scheduler::start(app.handle().clone());
             crate::knowledge_watch::start(app.handle().clone());
+            crate::hotkey::start(app.handle().clone());
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = handle.state::<AppState>();
@@ -337,6 +343,16 @@ pub fn run() {
             scheduler::save_schedule,
             scheduler::delete_schedule,
             scheduler::run_schedule_now,
+            engine_bridge::engine_bridge_status,
+            engine_bridge::list_kb_presets,
+            engine_bridge::mount_kb_preset,
+            night_shift::list_night_shift,
+            night_shift::enqueue_night_shift,
+            night_shift::delete_night_shift,
+            night_shift::clear_finished_night_shift,
+            night_shift::night_shift_status,
+            night_shift::run_night_shift_now,
+            night_shift::stop_night_shift,
             backup::create_backup,
             backup::restore_backup,
         ])

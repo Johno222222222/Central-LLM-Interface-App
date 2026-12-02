@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use central_llm_core::{
     brave_search_url, builtin_tools, chat_addons, code_tools, comfy_tools, discover_skills,
-    enabled_builtin, eval_math, fact_text, forget_matching, format_weather, html_to_text,
-    mcp_initialize, mcp_initialized_notification, mcp_needs_approval, mcp_tool_name,
+    enabled_builtin, engine_tools, eval_math, fact_text, forget_matching, format_weather,
+    html_to_text, mcp_initialize, mcp_initialized_notification, mcp_needs_approval, mcp_tool_name,
     mcp_tools_call, mcp_tools_list, parse_mcp_tool_list, path_is_inside, plan_read_only_tools,
     public_http_url, rank_chunks_hybrid, read_skill_by_name, skill_tools, weather_query,
     AddonFlags, AppSettings, ChatSettings, InputValue, McpBuffer, McpServerConfig, ToolSpec,
@@ -55,6 +55,13 @@ pub fn collect_tools(chat: &ChatSettings, settings: &AppSettings) -> Vec<ToolSpe
     }
     if chat.tools.comfy {
         for tool in comfy_tools() {
+            if !tools.iter().any(|item| item.name == tool.name) {
+                tools.push(tool);
+            }
+        }
+    }
+    if chat.tools.engine {
+        for tool in engine_tools() {
             if !tools.iter().any(|item| item.name == tool.name) {
                 tools.push(tool);
             }
@@ -144,6 +151,32 @@ pub async fn run_tool_with_preview(
     }
     let text = match name {
         "list_comfy_workflows" => list_comfy_workflows_tool(app),
+        "search_local_assets" => {
+            let settings_owned = settings.clone();
+            let args_owned = args.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::engine_tools::search_local_assets(&settings_owned, &args_owned)
+            })
+            .await
+            .unwrap_or_else(|e| e.to_string())
+        }
+        "blender_process_mesh" => {
+            let settings_owned = settings.clone();
+            let args_owned = args.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::engine_tools::blender_process_mesh(&settings_owned, &args_owned)
+            })
+            .await
+            .unwrap_or_else(|e| e.to_string())
+        }
+        "ue5_check_build_and_logs" => {
+            let args_owned = args.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::engine_tools::ue5_check_build_and_logs(&args_owned)
+            })
+            .await
+            .unwrap_or_else(|e| e.to_string())
+        }
         "web_search" => {
             web_search(
                 app,
@@ -1236,6 +1269,9 @@ mod tests {
         assert!(names.iter().any(|name| name == "search_knowledge"));
         assert!(names.iter().any(|name| name == "list_comfy_workflows"));
         assert!(names.iter().any(|name| name == "run_comfy_workflow"));
+        assert!(names.iter().any(|name| name == "search_local_assets"));
+        assert!(names.iter().any(|name| name == "blender_process_mesh"));
+        assert!(names.iter().any(|name| name == "ue5_check_build_and_logs"));
 
         chat.plan = true;
         let plan_names: Vec<_> = collect_tools(&chat, &settings)
@@ -1245,7 +1281,9 @@ mod tests {
         assert!(plan_names.iter().any(|name| name == "code_read"));
         assert!(plan_names.iter().any(|name| name == "list_comfy_workflows"));
         assert!(plan_names.iter().any(|name| name == "spawn_subagent"));
+        assert!(plan_names.iter().any(|name| name == "search_local_assets"));
         assert!(!plan_names.iter().any(|name| name == "code_edit"));
+        assert!(!plan_names.iter().any(|name| name == "blender_process_mesh"));
         assert!(!plan_names.iter().any(|name| name == "shell"));
         assert!(!plan_names.iter().any(|name| name == "run_comfy_workflow"));
         assert!(!plan_names.iter().any(|name| name == "update_settings"));

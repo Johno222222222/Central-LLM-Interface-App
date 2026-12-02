@@ -241,6 +241,28 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
               onChange={(id) => void persist({ ...settings, micDevice: id })}
             />
           </label>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={settings.globalPttEnabled !== false}
+              onChange={(event) => void persist({ ...settings, globalPttEnabled: event.target.checked })}
+            />
+            Global push-to-talk hotkey (works while focused in UE 5.8, Blender, or any window)
+          </label>
+          <label className="field">
+            Push-to-talk chord
+            <PillSelect
+              label="Push-to-talk chord"
+              value={settings.globalPttHotkey || "Ctrl+Shift+Space"}
+              options={[
+                { id: "Ctrl+Shift+Space", label: "Ctrl+Shift+Space (Default)" },
+                { id: "Ctrl+Alt+Space", label: "Ctrl+Alt+Space" },
+                { id: "Ctrl+Alt+V", label: "Ctrl+Alt+V" },
+                { id: "Alt+F9", label: "Alt+F9" },
+              ]}
+              onChange={(id) => void persist({ ...settings, globalPttHotkey: id })}
+            />
+          </label>
         </section>
 
         <PluginsCard settings={settings} onChange={setSettings} />

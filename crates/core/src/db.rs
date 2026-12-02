@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use crate::{
     search_chats, AgentProfile, AppSettings, Attachment, BenchResult, Chat, ChatMessage, ChatSearchHit,
     ChatSettings, ChatSummary, CoreError, CreateOutput, CreateRun, FeedbackEntry, KbChunk, KbCollection,
-    MemoryFact, Persona, Project, ProviderId, RuleEntry, ScheduledTask, StoredWorkflow,
+    MemoryFact, NightShiftItem, Persona, Project, ProviderId, RuleEntry, ScheduledTask, StoredWorkflow,
 };
 
 pub fn now_stamp() -> String {
@@ -216,6 +216,16 @@ impl Store {
             "theme_palette TEXT NOT NULL DEFAULT 'obsidian-amber'",
         )?;
         self.ensure_column(
+            "settings",
+            "global_ptt_enabled",
+            "global_ptt_enabled INTEGER NOT NULL DEFAULT 1",
+        )?;
+        self.ensure_column(
+            "settings",
+            "global_ptt_hotkey",
+            "global_ptt_hotkey TEXT NOT NULL DEFAULT 'Ctrl+Shift+Space'",
+        )?;
+        self.ensure_column(
             "chats",
             "project_id",
             "project_id TEXT NOT NULL DEFAULT ''",
@@ -391,6 +401,20 @@ impl Store {
                 enabled INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS night_shift_queue (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                provider TEXT NOT NULL DEFAULT 'local',
+                model_id TEXT NOT NULL DEFAULT '',
+                project_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'queued',
+                result_summary TEXT NOT NULL DEFAULT '',
+                chat_id TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                started_at TEXT NOT NULL DEFAULT '',
+                finished_at TEXT NOT NULL DEFAULT ''
+            );
             CREATE VIRTUAL TABLE IF NOT EXISTS kb_chunks_fts USING fts5(
                 chunk_id UNINDEXED,
                 collection_id UNINDEXED,
@@ -477,7 +501,7 @@ impl Store {
 
     pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
         self.conn.query_row(
-            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray, theme_palette FROM settings WHERE id = 1",
+            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray, theme_palette, global_ptt_enabled, global_ptt_hotkey FROM settings WHERE id = 1",
             [],
             |row| {
                 let appearance: String = row.get(6)?;
@@ -492,6 +516,8 @@ impl Store {
                 let memory_auto: i64 = row.get(26)?;
                 let minimize_to_tray: i64 = row.get(28)?;
                 let theme_palette: String = row.get(29)?;
+                let global_ptt_enabled: i64 = row.get(30)?;
+                let global_ptt_hotkey: String = row.get(31)?;
                 Ok(AppSettings {
                     llama_server_url: row.get(0)?,
                     comfy_host: row.get(1)?,
@@ -523,15 +549,26 @@ impl Store {
                     agent_step_cap: row.get::<_, u32>(27)?.clamp(1, 100),
                     minimize_to_tray: minimize_to_tray != 0,
                     theme_palette: normalize_theme_palette(&theme_palette),
+                    global_ptt_enabled: global_ptt_enabled != 0,
+                    global_ptt_hotkey: if global_ptt_hotkey.trim().is_empty() {
+                        "Ctrl+Shift+Space".into()
+                    } else {
+                        global_ptt_hotkey
+                    },
                 })
             },
         ).map_err(CoreError::from)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), CoreError> {
+        let hotkey = if settings.global_ptt_hotkey.trim().is_empty() {
+            "Ctrl+Shift+Space".to_string()
+        } else {
+            settings.global_ptt_hotkey.trim().to_string()
+        };
         self.conn.execute(
-            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray, theme_palette)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
+            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray, theme_palette, global_ptt_enabled, global_ptt_hotkey)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
              ON CONFLICT(id) DO UPDATE SET
                 llama_server_url = excluded.llama_server_url,
                 comfy_host = excluded.comfy_host,
@@ -562,7 +599,9 @@ impl Store {
                 memory_auto = excluded.memory_auto,
                 agent_step_cap = excluded.agent_step_cap,
                 minimize_to_tray = excluded.minimize_to_tray,
-                theme_palette = excluded.theme_palette",
+                theme_palette = excluded.theme_palette,
+                global_ptt_enabled = excluded.global_ptt_enabled,
+                global_ptt_hotkey = excluded.global_ptt_hotkey",
             params![
                 settings.llama_server_url,
                 settings.comfy_host,
@@ -594,6 +633,8 @@ impl Store {
                 settings.agent_step_cap.clamp(1, 100),
                 if settings.minimize_to_tray { 1 } else { 0 },
                 normalize_theme_palette(&settings.theme_palette),
+                if settings.global_ptt_enabled { 1 } else { 0 },
+                hotkey,
             ],
         )?;
         Ok(())
@@ -1889,6 +1930,110 @@ impl Store {
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
     }
+
+    pub fn list_night_shift(&self) -> Result<Vec<NightShiftItem>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, prompt, provider, model_id, project_id, status, result_summary, chat_id, created_at, started_at, finished_at
+             FROM night_shift_queue
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(NightShiftItem {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                prompt: row.get(2)?,
+                provider: row.get(3)?,
+                model_id: row.get(4)?,
+                project_id: row.get(5)?,
+                status: row.get(6)?,
+                result_summary: row.get(7)?,
+                chat_id: row.get(8)?,
+                created_at: row.get(9)?,
+                started_at: row.get(10)?,
+                finished_at: row.get(11)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn enqueue_night_shift(&self, item: &NightShiftItem) -> Result<NightShiftItem, CoreError> {
+        let mut saved = item.clone();
+        if saved.id.trim().is_empty() {
+            saved.id = new_id();
+        }
+        if saved.created_at.trim().is_empty() {
+            saved.created_at = now_stamp();
+        }
+        if saved.status.trim().is_empty() {
+            saved.status = "queued".into();
+        }
+        self.conn.execute(
+            "INSERT INTO night_shift_queue (id, title, prompt, provider, model_id, project_id, status, result_summary, chat_id, created_at, started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                prompt = excluded.prompt,
+                provider = excluded.provider,
+                model_id = excluded.model_id,
+                project_id = excluded.project_id,
+                status = excluded.status,
+                result_summary = excluded.result_summary,
+                chat_id = excluded.chat_id,
+                started_at = excluded.started_at,
+                finished_at = excluded.finished_at",
+            params![
+                saved.id,
+                saved.title,
+                saved.prompt,
+                saved.provider,
+                saved.model_id,
+                saved.project_id,
+                saved.status,
+                saved.result_summary,
+                saved.chat_id,
+                saved.created_at,
+                saved.started_at,
+                saved.finished_at,
+            ],
+        )?;
+        Ok(saved)
+    }
+
+    pub fn update_night_shift_status(
+        &self,
+        id: &str,
+        status: &str,
+        result_summary: &str,
+        chat_id: &str,
+        started_at: Option<&str>,
+        finished_at: Option<&str>,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE night_shift_queue
+             SET status = ?1,
+                 result_summary = ?2,
+                 chat_id = CASE WHEN ?3 != '' THEN ?3 ELSE chat_id END,
+                 started_at = COALESCE(?4, started_at),
+                 finished_at = COALESCE(?5, finished_at)
+             WHERE id = ?6",
+            params![status, result_summary, chat_id, started_at, finished_at, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_night_shift(&self, id: &str) -> Result<(), CoreError> {
+        self.conn
+            .execute("DELETE FROM night_shift_queue WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn clear_finished_night_shift(&self) -> Result<usize, CoreError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM night_shift_queue WHERE status IN ('done', 'error', 'cancelled')",
+            [],
+        )?;
+        Ok(deleted)
+    }
 }
 
 fn workflow_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredWorkflow> {
@@ -2287,5 +2432,53 @@ mod tests {
         let hybrid = crate::rank_chunks_hybrid("UAbilitySystemComponent", Some(&[0.1, 0.9]), &fts_hits, &chunks, 2);
         assert_eq!(hybrid[0].chunk.id, "c1");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn night_shift_queue_and_global_ptt_roundtrip() {
+        let defaults = AppSettings::fresh("models", "out");
+        let store = Store::open_memory(&defaults).unwrap();
+        let mut settings = store.get_settings().unwrap();
+        assert!(settings.global_ptt_enabled);
+        assert_eq!(settings.global_ptt_hotkey, "Ctrl+Shift+Space");
+        settings.global_ptt_enabled = false;
+        settings.global_ptt_hotkey = "Ctrl+Alt+V".into();
+        store.save_settings(&settings).unwrap();
+        let reloaded = store.get_settings().unwrap();
+        assert!(!reloaded.global_ptt_enabled);
+        assert_eq!(reloaded.global_ptt_hotkey, "Ctrl+Alt+V");
+
+        let item = store
+            .enqueue_night_shift(&NightShiftItem {
+                id: String::new(),
+                title: "Audit GAS attributes".into(),
+                prompt: "Inspect GASPALS logs and summarize findings.".into(),
+                provider: "local".into(),
+                model_id: "gemma-4-12b.gguf".into(),
+                project_id: String::new(),
+                status: "queued".into(),
+                result_summary: String::new(),
+                chat_id: String::new(),
+                created_at: String::new(),
+                started_at: String::new(),
+                finished_at: String::new(),
+            })
+            .unwrap();
+        assert_eq!(store.list_night_shift().unwrap().len(), 1);
+        store
+            .update_night_shift_status(
+                &item.id,
+                "done",
+                "Zero fatal errors found.",
+                "chat-1",
+                Some("2026-12-02T01:00:00Z"),
+                Some("2026-12-02T01:02:00Z"),
+            )
+            .unwrap();
+        let list = store.list_night_shift().unwrap();
+        assert_eq!(list[0].status, "done");
+        assert_eq!(list[0].chat_id, "chat-1");
+        assert_eq!(store.clear_finished_night_shift().unwrap(), 1);
+        assert!(store.list_night_shift().unwrap().is_empty());
     }
 }

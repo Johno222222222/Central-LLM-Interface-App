@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ClipboardEvent, type Dispatch, type DragEvent, type PointerEvent, type RefObject, type SetStateAction } from "react";
-import { api, isTauri, onDesktopSession, onSettingsChanged, subscribe } from "../api";
+import { api, isTauri, onDesktopSession, onGlobalPttToggle, onSettingsChanged, subscribe } from "../api";
 import { AgentMenu } from "../components/AgentMenu";
 import { ContextLimitModal } from "../components/ContextLimitModal";
 import { DESKTOP_PREVIEW_SHOT, DesktopApproval, DesktopBanner } from "../components/DesktopApproval";
@@ -214,7 +214,16 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
     void onDesktopSession(setDesktopActive).then((unlisten) => {
       stop = unlisten;
     });
-    return () => stop();
+    let stopPtt = () => {};
+    void onGlobalPttToggle(() => {
+      pttToggleRef.current();
+    }).then((unlisten) => {
+      stopPtt = unlisten;
+    });
+    return () => {
+      stop();
+      stopPtt();
+    };
   }, []);
 
   useEffect(() => {
@@ -794,6 +803,16 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
       setListening(false);
     }
   }
+
+  const pttToggleRef = useRef<() => void>(() => {});
+  pttToggleRef.current = () => {
+    if (!chat) return;
+    if (listening || recorder.current?.state === "recording") {
+      stopMic();
+    } else {
+      void startMic();
+    }
+  };
 
   function stopTalking() {
     stopSpeech.current = true;
