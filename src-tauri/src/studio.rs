@@ -218,6 +218,7 @@ pub fn save_agent(app: AppHandle, agent: AgentProfile) -> Result<AgentProfile, S
         return Err("Give the agent a name.".into());
     }
     with_store(&app, |store| store.save_agent(&agent).map_err(|error| error.to_string()))?;
+    let _ = app.emit("app-settings-changed", ());
     Ok(agent)
 }
 
@@ -237,7 +238,7 @@ pub fn delete_agent(app: AppHandle, id: String) -> Result<(), String> {
         }
         Ok(())
     })?;
-    let _ = app.emit("settings-changed", ());
+    let _ = app.emit("app-settings-changed", ());
     Ok(())
 }
 

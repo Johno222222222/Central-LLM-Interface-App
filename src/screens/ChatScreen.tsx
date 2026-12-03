@@ -13,6 +13,7 @@ import { CodePanel } from "../components/CodePanel";
 import { ModelPicker } from "../components/ModelPicker";
 import { PillSelect } from "../components/PillSelect";
 import { SamplingPopover } from "../components/SamplingPopover";
+import { computeSlashSuggestions, SlashCommandMenu, type SlashSuggestion } from "../components/SlashCommandMenu";
 import { askDelete, deleteAfterYes } from "../lib/confirm";
 import {
   isVisionModel,
@@ -25,11 +26,14 @@ import { usePopoverDismiss } from "../lib/usePopoverDismiss";
 import { previewHash, previewSearch } from "../lib/studioPreview";
 import { assistantErrorText, chatPickerModels, cycleEffort, dequeueApproval, effortLabel, enqueueApproval, estimateTokens, formatContext } from "../lib/chatText";
 import { encodeWav, wavBase64 } from "../lib/wav";
-import type { AppSettings, Attachment, BenchBoard, BenchResult, CatalogModel, Chat, ChatMessage, ChatSearchHit, ChatSummary, ContextLimitNotice, Project } from "../types";
+import type { AgentProfile, AppSettings, Attachment, BenchBoard, BenchResult, CatalogModel, Chat, ChatMessage, ChatSearchHit, ChatSummary, ContextLimitNotice, Project, SkillSummary } from "../types";
 
 export function ChatScreen({ active = true }: { active?: boolean } = {}) {
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
+  const [agents, setAgents] = useState<AgentProfile[]>([]);
+  const [skills, setSkills] = useState<SkillSummary[]>([]);
+  const [slashIndex, setSlashIndex] = useState(0);
   const [activeProjectId, setActiveProjectId] = useState("");
   const [chat, setChat] = useState<Chat | null>(null);
   const [models, setModels] = useState<CatalogModel[]>([]);
@@ -274,6 +278,9 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
       void api.listChats().then(setChats).catch(() => undefined);
       void api.listProjects().then(setProjects).catch(() => undefined);
       void api.listModels().then(setModels).catch(() => undefined);
+      void api.listAgents().then(setAgents).catch(() => undefined);
+      void api.listDiscoveredSkills().then(setSkills).catch(() => undefined);
+      void api.getSettings().then(setAppSettings).catch(() => undefined);
     }).then((unlisten) => {
       stop = unlisten;
     });
@@ -336,18 +343,22 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
 
   useEffect(() => {
     void (async () => {
-      const [list, catalog, projectList, board, benches] = await Promise.all([
+      const [list, catalog, projectList, board, benches, agentList, skillList] = await Promise.all([
         api.listChats(),
         api.listModels(),
         api.listProjects(),
         api.benchmarkBoard().catch(() => ({ winners: [], summaries: [] })),
         api.listBenchmarkResults().catch(() => []),
+        api.listAgents().catch(() => []),
+        api.listDiscoveredSkills().catch(() => []),
       ]);
       setChats(list);
       setModels(catalog);
       setProjects(projectList);
       setBenchBoard(board);
       setBenchResults(benches);
+      setAgents(agentList);
+      setSkills(skillList);
       if (list[0]) setChat(await api.getChat(list[0].id));
       const settings = await api.getSettings();
       setAppSettings(settings);
@@ -406,6 +417,30 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
     if (!chat) return;
     setChat({ ...chat, settings: next });
     await api.updateChatSettings(chat.id, next);
+  }
+
+  async function switchChatToConfiguredModel(
+    targetChat: Chat,
+    configuredModelId: string | undefined,
+    roleLabel: string,
+  ): Promise<Chat> {
+    const wanted = (configuredModelId ?? "").trim();
+    if (!wanted) return targetChat;
+    const found = modelsRef.current.find((m) => m.id === wanted);
+    if (!found) return targetChat;
+    if (found.id === targetChat.modelId && found.provider === targetChat.provider) {
+      return targetChat;
+    }
+    try {
+      const updated = await api.updateChatModel(targetChat.id, found.provider, found.id);
+      chatRef.current = updated;
+      setChat(updated);
+      setChats((list) => list.map((item) => (item.id === updated.id ? updated : item)));
+      setSmartContextNote(`Handed off to ${modelDisplayName(found, true)} (${roleLabel}).`);
+      return updated;
+    } catch {
+      return targetChat;
+    }
   }
 
   async function ensureVisionModelForImage(targetChat?: Chat | null): Promise<Chat | null> {
@@ -496,11 +531,15 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
       code: mode === "code" ? true : mode === "chat" ? false : chat.settings.code,
       desktop: mode === "desktop",
     };
-    void saveSettings(nextSettings).then(() => {
+    void saveSettings(nextSettings).then(async () => {
+      let currentChat: Chat = { ...chat, settings: nextSettings };
+      if (mode === "plan" && appSettings?.plannerModelId) {
+        currentChat = await switchChatToConfiguredModel(currentChat, appSettings.plannerModelId, "Planner");
+      }
       if (nextSettings.autoRoute) {
-        const hasImages = pending.length > 0 || chat.messages.some((m) => m.attachments.length > 0);
+        const hasImages = pending.length > 0 || currentChat.messages.some((m) => m.attachments.length > 0);
         void applyAutoRouteIfEnabled(
-          { ...chat, settings: nextSettings },
+          currentChat,
           hasImages,
           nextSettings.code,
           Boolean(nextSettings.plan),
@@ -509,19 +548,61 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
     });
   }
 
-  async function sendText(rawText: string) {
-    if (!chat || streamingId) return;
+  async function sendText(rawText: string, overrideChat?: Chat) {
+    let activeChat = overrideChat ?? chatRef.current;
+    if (!activeChat || streamingId) return;
     setError(null);
     let text = rawText;
+    const trimmed = text.trim();
+
+    if (/^\/unload(?:\s|$)/i.test(trimmed)) {
+      setDraft("");
+      try {
+        const msg = await api.unloadAll();
+        setSmartContextNote(msg || "Unloaded local models and freed GPU VRAM.");
+      } catch (reason) {
+        setError(messageOf(reason));
+      }
+      return;
+    }
+
+    if (/^\/compact(?:\s|$)/i.test(trimmed)) {
+      setDraft("");
+      await handleSummarizeContinue();
+      return;
+    }
+
+    if (/^\/night(?:\s|$)/i.test(trimmed)) {
+      const goal = trimmed.replace(/^\/night\s*/i, "").trim();
+      if (!goal) {
+        setError("Usage: /night <goal to queue for Night-Shift>");
+        return;
+      }
+      try {
+        const queued = await api.enqueueNightShift({
+          title: goal.length > 56 ? `${goal.slice(0, 54)}…` : goal,
+          prompt: goal,
+          provider: activeChat.provider,
+          modelId: activeChat.modelId,
+          projectId: activeChat.projectId || "",
+        });
+        setDraft("");
+        setSmartContextNote(`Queued for Night-Shift: "${queued.title}"`);
+      } catch (reason) {
+        setError(messageOf(reason));
+      }
+      return;
+    }
+
     // Support `/learn <rule>` slash command to distill lessons directly into scoped Rules
-    if (/^\/learn(?:\s|$)/i.test(text.trim())) {
-      const lesson = text.trim().replace(/^\/learn\s*/i, "").trim();
+    if (/^\/learn(?:\s|$)/i.test(trimmed)) {
+      const lesson = trimmed.replace(/^\/learn\s*/i, "").trim();
       if (!lesson) {
         setError("Usage: /learn <rule to remember for this project or globally>");
         return;
       }
       try {
-        const saved = await api.learnRule(chat.id, lesson);
+        const saved = await api.learnRule(activeChat.id, lesson);
         setDraft("");
         setSmartContextNote(`Saved ${saved.scope} rule: "${saved.name}"`);
       } catch (reason) {
@@ -529,11 +610,93 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
       }
       return;
     }
+
+    if (/^\/agent(?:\s|$)/i.test(trimmed)) {
+      const arg = trimmed.replace(/^\/agent\s*/i, "").trim();
+      if (!arg) {
+        setError("Usage: /agent <agent name> [optional task]");
+        return;
+      }
+      const lowerArg = arg.toLowerCase();
+      const sortedAgents = [...agents].sort((a, b) => b.name.length - a.name.length);
+      const matched =
+        sortedAgents.find((a) => lowerArg === a.name.toLowerCase() || lowerArg.startsWith(`${a.name.toLowerCase()} `)) ??
+        sortedAgents.find((a) => a.name.toLowerCase().includes(lowerArg.split(/\s+/)[0]));
+      if (!matched) {
+        setError(`No saved agent matched "${arg}". Check Settings -> Rules, Skills & Memory.`);
+        return;
+      }
+      const remainder = lowerArg.startsWith(matched.name.toLowerCase())
+        ? arg.slice(matched.name.length).trim()
+        : arg.split(/\s+/).slice(1).join(" ").trim();
+      const nextSettings = { ...activeChat.settings, agentId: matched.id };
+      await api.updateChatSettings(activeChat.id, nextSettings);
+      activeChat = { ...activeChat, settings: nextSettings };
+      setChat(activeChat);
+      if (matched.modelId) {
+        activeChat = await switchChatToConfiguredModel(activeChat, matched.modelId, matched.name);
+      } else {
+        setSmartContextNote(`Switched to specialist agent: ${matched.name}`);
+      }
+      if (!remainder) {
+        setDraft("");
+        return;
+      }
+      text = remainder;
+    }
+
+    if (/^\/skill(?:\s|$)/i.test(trimmed)) {
+      const arg = trimmed.replace(/^\/skill\s*/i, "").trim();
+      if (!arg) {
+        setError("Usage: /skill <skill name> [optional task]");
+        return;
+      }
+      const lowerArg = arg.toLowerCase();
+      const sortedSkills = [...skills].sort((a, b) => b.name.length - a.name.length);
+      const matched =
+        sortedSkills.find((s) => lowerArg === s.name.toLowerCase() || lowerArg.startsWith(`${s.name.toLowerCase()} `)) ??
+        sortedSkills.find((s) => s.name.toLowerCase().includes(lowerArg.split(/\s+/)[0]));
+      if (!matched) {
+        setError(`No SKILL.md matched "${arg}".`);
+        return;
+      }
+      const remainder = lowerArg.startsWith(matched.name.toLowerCase())
+        ? arg.slice(matched.name.length).trim()
+        : arg.split(/\s+/).slice(1).join(" ").trim();
+      text = remainder
+        ? `First call read_skill(name="${matched.name}") and follow its workflow carefully for this task:\n${remainder}`
+        : `Call read_skill(name="${matched.name}") and summarize the key rules/workflow we should apply next.`;
+    }
+
+    if (/^\/review(?:\s|$)/i.test(trimmed)) {
+      const focusArg = trimmed.replace(/^\/review\s*/i, "").trim();
+      if (!activeChat.settings.plan) {
+        const nextSettings = { ...activeChat.settings, plan: true };
+        await api.updateChatSettings(activeChat.id, nextSettings);
+        activeChat = { ...activeChat, settings: nextSettings };
+        setChat(activeChat);
+      }
+      const qcAgent = agents.find((a) => /auditor|quality|review/i.test(a.name));
+      const reviewerId = appSettings?.reviewerModelId || qcAgent?.modelId;
+      if (reviewerId) {
+        activeChat = await switchChatToConfiguredModel(activeChat, reviewerId, "Quality Control Reviewer");
+      }
+      text = focusArg
+        ? `Perform a strict read-only quality-control review focusing on:\n${focusArg}\nCite exact files, bugs, edge cases, and verification gaps.`
+        : "Perform a strict read-only quality-control review of our recent plan, code, or logs in this project. Highlight blockers, edge cases, 12 GB VRAM/UE5 risks, and verification gaps.";
+    }
+
     // Support `/plan <prompt>` slash command directly from composer
-    if (/^\/plan(?:\s|$)/i.test(text.trim())) {
-      const stripped = text.trim().replace(/^\/plan\s*/i, "");
-      if (!chat.settings.plan) {
-        await saveSettings({ ...chat.settings, plan: true });
+    if (/^\/plan(?:\s|$)/i.test(trimmed)) {
+      const stripped = trimmed.replace(/^\/plan\s*/i, "");
+      if (!activeChat.settings.plan) {
+        const nextSettings = { ...activeChat.settings, plan: true };
+        await api.updateChatSettings(activeChat.id, nextSettings);
+        activeChat = { ...activeChat, settings: nextSettings };
+        setChat(activeChat);
+      }
+      if (appSettings?.plannerModelId) {
+        activeChat = await switchChatToConfiguredModel(activeChat, appSettings.plannerModelId, "Planner");
       }
       if (!stripped) {
         setDraft("");
@@ -542,7 +705,6 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
       text = stripped;
     }
     try {
-      let activeChat: Chat = chat;
       const hasImages = pending.length > 0 || activeChat.messages.some((m) => m.attachments.length > 0);
       if (activeChat.settings.autoRoute) {
         activeChat = await applyAutoRouteIfEnabled(
@@ -592,8 +754,9 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
         };
         return paint(withMessages, started.assistant.id, buffers.current);
       });
+      const targetChatId = activeChat.id;
       setChats((list) =>
-        list.map((item) => (item.id === activeChat.id ? { ...item, title: started.title } : item)),
+        list.map((item) => (item.id === targetChatId ? { ...item, title: started.title } : item)),
       );
     } catch (reason) {
       setStreamingId(null);
@@ -611,18 +774,19 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
       await api.setMessagePlanState(message.id, "approved");
       const nextSettings = { ...chat.settings, plan: false };
       await api.updateChatSettings(chat.id, nextSettings);
-      setChat((current) =>
-        current
-          ? {
-              ...current,
-              settings: nextSettings,
-              messages: current.messages.map((item) =>
-                item.id === message.id ? { ...item, planState: "approved" } : item,
-              ),
-            }
-          : current,
-      );
-      await sendText("Approved. Execute the plan above now.");
+      let nextChat: Chat = {
+        ...chat,
+        settings: nextSettings,
+        messages: chat.messages.map((item) =>
+          item.id === message.id ? { ...item, planState: "approved" } : item,
+        ),
+      };
+      setChat(nextChat);
+      chatRef.current = nextChat;
+      if (appSettings?.executorModelId) {
+        nextChat = await switchChatToConfiguredModel(nextChat, appSettings.executorModelId, "Executor");
+      }
+      await sendText("Approved. Execute the plan above now.", nextChat);
     } catch (reason) {
       setError(messageOf(reason));
     }
@@ -1039,6 +1203,19 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
     ? chats.filter((item) => item.projectId === activeProjectId)
     : chats;
 
+  const slashSuggestions = computeSlashSuggestions(draft, agents, skills);
+  const clampedSlashIndex =
+    slashSuggestions.length > 0 ? Math.min(slashIndex, slashSuggestions.length - 1) : 0;
+
+  function pickSlashSuggestion(item: SlashSuggestion) {
+    if (item.runImmediately) {
+      void sendText(item.insertText);
+    } else {
+      setDraft(item.insertText);
+      setSlashIndex(0);
+    }
+  }
+
   return (
     <div className="chat-shell">
       {desktopActive ? <DesktopBanner onStop={() => void api.stopDesktop()} /> : null}
@@ -1428,6 +1605,14 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
               triggerRef={samplingBtnRef}
             />
           ) : null}
+          {slashSuggestions.length > 0 ? (
+            <SlashCommandMenu
+              suggestions={slashSuggestions}
+              activeIndex={clampedSlashIndex}
+              onHover={setSlashIndex}
+              onPick={pickSlashSuggestion}
+            />
+          ) : null}
           <div className="composer-row">
             <button
               type="button"
@@ -1455,10 +1640,45 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
             <textarea
               aria-label="Message"
               value={draft}
-              placeholder="Message… (type /plan for read-only planning, Ctrl+V to paste screenshots)"
+              placeholder="Message… (type / for commands like /plan, /agent, /review, /skill, or Ctrl+V to paste screenshots)"
               rows={2}
-              onChange={(event) => setDraft(event.target.value)}
+              onChange={(event) => {
+                setDraft(event.target.value);
+                setSlashIndex(0);
+              }}
               onKeyDown={(event) => {
+                if (slashSuggestions.length > 0) {
+                  if (event.key === "ArrowDown") {
+                    event.preventDefault();
+                    setSlashIndex((i) => (i + 1) % slashSuggestions.length);
+                    return;
+                  }
+                  if (event.key === "ArrowUp") {
+                    event.preventDefault();
+                    setSlashIndex((i) => (i - 1 + slashSuggestions.length) % slashSuggestions.length);
+                    return;
+                  }
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    setDraft("");
+                    return;
+                  }
+                  if (event.key === "Tab") {
+                    event.preventDefault();
+                    pickSlashSuggestion(slashSuggestions[clampedSlashIndex]);
+                    return;
+                  }
+                  if (event.key === "Enter" && !event.shiftKey) {
+                    const exactBuiltIn = slashSuggestions.some(
+                      (s) => s.command.toLowerCase() === draft.trim().toLowerCase() && s.runImmediately,
+                    );
+                    if (!exactBuiltIn && !/\s/.test(draft.trim())) {
+                      event.preventDefault();
+                      pickSlashSuggestion(slashSuggestions[clampedSlashIndex]);
+                      return;
+                    }
+                  }
+                }
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
                   void send();

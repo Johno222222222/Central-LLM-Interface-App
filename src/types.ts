@@ -190,6 +190,10 @@ export interface AppSettings {
   themePalette?: ThemePalette;
   globalPttEnabled?: boolean;
   globalPttHotkey?: string;
+  plannerModelId?: string;
+  executorModelId?: string;
+  reviewerModelId?: string;
+  localSubagentVramSwap?: boolean;
 }
 
 export interface EngineNodeStatus {

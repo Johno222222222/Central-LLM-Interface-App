@@ -226,6 +226,26 @@ impl Store {
             "global_ptt_hotkey TEXT NOT NULL DEFAULT 'Ctrl+Shift+Space'",
         )?;
         self.ensure_column(
+            "settings",
+            "planner_model_id",
+            "planner_model_id TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "settings",
+            "executor_model_id",
+            "executor_model_id TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "settings",
+            "reviewer_model_id",
+            "reviewer_model_id TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "settings",
+            "local_subagent_vram_swap",
+            "local_subagent_vram_swap INTEGER NOT NULL DEFAULT 1",
+        )?;
+        self.ensure_column(
             "chats",
             "project_id",
             "project_id TEXT NOT NULL DEFAULT ''",
@@ -506,7 +526,7 @@ impl Store {
 
     pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
         self.conn.query_row(
-            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray, theme_palette, global_ptt_enabled, global_ptt_hotkey FROM settings WHERE id = 1",
+            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray, theme_palette, global_ptt_enabled, global_ptt_hotkey, planner_model_id, executor_model_id, reviewer_model_id, local_subagent_vram_swap FROM settings WHERE id = 1",
             [],
             |row| {
                 let appearance: String = row.get(6)?;
@@ -523,6 +543,10 @@ impl Store {
                 let theme_palette: String = row.get(29)?;
                 let global_ptt_enabled: i64 = row.get(30)?;
                 let global_ptt_hotkey: String = row.get(31)?;
+                let planner_model_id: String = row.get(32)?;
+                let executor_model_id: String = row.get(33)?;
+                let reviewer_model_id: String = row.get(34)?;
+                let local_subagent_vram_swap: i64 = row.get(35)?;
                 Ok(AppSettings {
                     llama_server_url: row.get(0)?,
                     comfy_host: row.get(1)?,
@@ -560,6 +584,10 @@ impl Store {
                     } else {
                         global_ptt_hotkey
                     },
+                    planner_model_id,
+                    executor_model_id,
+                    reviewer_model_id,
+                    local_subagent_vram_swap: local_subagent_vram_swap != 0,
                 })
             },
         ).map_err(CoreError::from)
@@ -572,8 +600,8 @@ impl Store {
             settings.global_ptt_hotkey.trim().to_string()
         };
         self.conn.execute(
-            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray, theme_palette, global_ptt_enabled, global_ptt_hotkey)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
+            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray, theme_palette, global_ptt_enabled, global_ptt_hotkey, planner_model_id, executor_model_id, reviewer_model_id, local_subagent_vram_swap)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36)
              ON CONFLICT(id) DO UPDATE SET
                 llama_server_url = excluded.llama_server_url,
                 comfy_host = excluded.comfy_host,
@@ -606,7 +634,11 @@ impl Store {
                 minimize_to_tray = excluded.minimize_to_tray,
                 theme_palette = excluded.theme_palette,
                 global_ptt_enabled = excluded.global_ptt_enabled,
-                global_ptt_hotkey = excluded.global_ptt_hotkey",
+                global_ptt_hotkey = excluded.global_ptt_hotkey,
+                planner_model_id = excluded.planner_model_id,
+                executor_model_id = excluded.executor_model_id,
+                reviewer_model_id = excluded.reviewer_model_id,
+                local_subagent_vram_swap = excluded.local_subagent_vram_swap",
             params![
                 settings.llama_server_url,
                 settings.comfy_host,
@@ -640,6 +672,10 @@ impl Store {
                 normalize_theme_palette(&settings.theme_palette),
                 if settings.global_ptt_enabled { 1 } else { 0 },
                 hotkey,
+                settings.planner_model_id.trim(),
+                settings.executor_model_id.trim(),
+                settings.reviewer_model_id.trim(),
+                if settings.local_subagent_vram_swap { 1 } else { 0 },
             ],
         )?;
         Ok(())
@@ -2229,11 +2265,20 @@ mod tests {
             .unwrap()
             .contains_key("Gemma-4-12B.gguf"));
         assert!(store.model_pinned_ids().unwrap().contains("Gemma-4-12B.gguf"));
-        // Theme palette round-trips through settings.
+        // Theme palette and orchestration settings round-trip through settings.
         let mut themed = store.get_settings().unwrap();
         themed.theme_palette = "ue5-slate".into();
+        themed.planner_model_id = "gemma-4-12B.gguf".into();
+        themed.executor_model_id = "Qwen3.5-9B.Q4_K_M.gguf".into();
+        themed.reviewer_model_id = "Agents-A1-4B-Q4_K_M.gguf".into();
+        themed.local_subagent_vram_swap = false;
         store.save_settings(&themed).unwrap();
-        assert_eq!(store.get_settings().unwrap().theme_palette, "ue5-slate");
+        let reloaded = store.get_settings().unwrap();
+        assert_eq!(reloaded.theme_palette, "ue5-slate");
+        assert_eq!(reloaded.planner_model_id, "gemma-4-12B.gguf");
+        assert_eq!(reloaded.executor_model_id, "Qwen3.5-9B.Q4_K_M.gguf");
+        assert_eq!(reloaded.reviewer_model_id, "Agents-A1-4B-Q4_K_M.gguf");
+        assert!(!reloaded.local_subagent_vram_swap);
         let chat = store
             .create_chat(ProviderId::Local, "Qwen2.5-7B-Q4_K_M.gguf", 32_768)
             .unwrap();

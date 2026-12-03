@@ -1,5 +1,7 @@
 //! Saved agents and the rules for running helpers one at a time.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -177,6 +179,22 @@ pub fn route_helper(
     requested_provider: &str,
     requested_model: &str,
 ) -> HelperRoute {
+    route_helper_with_swap(
+        loaded_provider,
+        loaded_model,
+        requested_provider,
+        requested_model,
+        false,
+    )
+}
+
+pub fn route_helper_with_swap(
+    loaded_provider: &str,
+    loaded_model: &str,
+    requested_provider: &str,
+    requested_model: &str,
+    allow_local_swap: bool,
+) -> HelperRoute {
     let model = requested_model.trim();
     if model.is_empty() {
         return HelperRoute::Reuse {
@@ -194,7 +212,7 @@ pub fn route_helper(
     };
     let same = provider.eq_ignore_ascii_case(loaded_provider)
         && model.eq_ignore_ascii_case(loaded_model);
-    if same || provider.eq_ignore_ascii_case("local") {
+    if same || (provider.eq_ignore_ascii_case("local") && !allow_local_swap) {
         let note = if provider.eq_ignore_ascii_case("local")
             && !model.eq_ignore_ascii_case(loaded_model)
         {
@@ -208,6 +226,49 @@ pub fn route_helper(
         provider: provider.to_string(),
         model: model.to_string(),
     }
+}
+
+pub fn agents_index_block(
+    agents: &[AgentProfile],
+    display_names: &HashMap<String, String>,
+) -> String {
+    if agents.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = agents
+        .iter()
+        .take(12)
+        .map(|agent| {
+            let model_label = if agent.model_id.trim().is_empty() {
+                "current model".to_string()
+            } else {
+                display_names
+                    .get(&agent.model_id)
+                    .cloned()
+                    .unwrap_or_else(|| agent.model_id.clone())
+            };
+            let scope = if agent.tools.is_empty() {
+                "all chat tools".to_string()
+            } else {
+                format!("tools: {}", agent.tools.join(", "))
+            };
+            let summary = agent
+                .prompt
+                .split(['.', '\n'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            let short: String = summary.chars().take(120).collect();
+            format!(
+                "- \"{}\" (model: {}, {}): {}",
+                agent.name, model_label, scope, short
+            )
+        })
+        .collect();
+    format!(
+        "Saved Specialist Agents available via spawn_subagent(agent=\"<name>\", brief=\"...\"):\n{}",
+        lines.join("\n")
+    )
 }
 
 pub fn helper_tools(tools: &[ToolSpec], allow: &[String]) -> Vec<ToolSpec> {
@@ -381,5 +442,37 @@ mod tests {
         ];
         let mixed_batches = partition_helper_batches("local", "qwen.gguf", &mixed);
         assert_eq!(mixed_batches, vec![vec![0], vec![1, 2], vec![3]]);
+    }
+
+    #[test]
+    fn route_helper_with_swap_switches_local_specialist_when_enabled() {
+        assert_eq!(
+            route_helper_with_swap("local", "gemma.gguf", "local", "qwen-coder.gguf", false),
+            HelperRoute::Reuse {
+                note: "Kept gemma.gguf loaded so a second local model is not started.".into()
+            }
+        );
+        assert_eq!(
+            route_helper_with_swap("local", "gemma.gguf", "local", "qwen-coder.gguf", true),
+            HelperRoute::Switch {
+                provider: "local".into(),
+                model: "qwen-coder.gguf".into(),
+            }
+        );
+
+        let agents = vec![AgentProfile {
+            id: "a1".into(),
+            name: "Quality Control & Auditor".into(),
+            model_id: "Agents-A1-4B-Q4_K_M.gguf".into(),
+            provider: "local".into(),
+            prompt: "Read-only code and UE5 log auditor. Never modify files.".into(),
+            tools: vec!["code_read".into()],
+        }];
+        let mut names = HashMap::new();
+        names.insert("Agents-A1-4B-Q4_K_M.gguf".into(), "Agents 4b A1".into());
+        let roster = agents_index_block(&agents, &names);
+        assert!(roster.contains("Quality Control & Auditor"));
+        assert!(roster.contains("Agents 4b A1"));
+        assert!(roster.contains("code_read"));
     }
 }

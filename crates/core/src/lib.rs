@@ -34,9 +34,10 @@ mod tools;
 mod types;
 
 pub use agents::{
-    helper_is_cloud_parallel, helper_tools, merged_answer, parse_spawn, partition_helper_batches,
-    route_helper, run_sequential, spawn_allowed, spawn_spec, AgentProfile, HelperJob, HelperRoute,
-    HelperTrace, SpawnRequest, MAX_PARALLEL_CLOUD_HELPERS,
+    agents_index_block, helper_is_cloud_parallel, helper_tools, merged_answer, parse_spawn,
+    partition_helper_batches, route_helper, route_helper_with_swap, run_sequential, spawn_allowed,
+    spawn_spec, AgentProfile, HelperJob, HelperRoute, HelperTrace, SpawnRequest,
+    MAX_PARALLEL_CLOUD_HELPERS,
 };
 pub use app_awareness::{
     open_tab_name, propose_setting, provider_key_line, quant_label, setting_is_forbidden,

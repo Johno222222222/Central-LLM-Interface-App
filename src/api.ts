@@ -636,6 +636,9 @@ async function saveAgent(agent: AgentProfile): Promise<AgentProfile> {
     const index = studioAgents.findIndex((item) => item.id === next.id);
     if (index >= 0) studioAgents[index] = next;
     else studioAgents.push(next);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("cllm-models-changed"));
+    }
     return next;
   }
   return invoke("save_agent", { agent });
@@ -645,6 +648,9 @@ async function deleteAgent(id: string): Promise<void> {
   if (!isTauri()) {
     const index = studioAgents.findIndex((item) => item.id === id);
     if (index >= 0) studioAgents.splice(index, 1);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("cllm-models-changed"));
+    }
     return;
   }
   await invoke("delete_agent", { id });
@@ -1958,6 +1964,10 @@ const preview = {
     themePalette: "obsidian-amber",
     globalPttEnabled: true,
     globalPttHotkey: "Ctrl+Shift+Space",
+    plannerModelId: "Gemma-4-12B-Vision-Q4_K_M.gguf",
+    executorModelId: "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+    reviewerModelId: "Agents-A1-4B-Q4_K_M.gguf",
+    localSubagentVramSwap: true,
   } as AppSettings,
   runtime: {
     mode: "bundled",

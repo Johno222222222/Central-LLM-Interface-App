@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, isTauri, onSettingsChanged } from "../api";
 import { SearchIcon } from "../components/Icons";
 import { MemoryCard } from "../components/MemoryCard";
+import { OrchestrationCard } from "../components/OrchestrationCard";
 import { PillSelect } from "../components/PillSelect";
 import { PluginsCard } from "../components/PluginsCard";
 import { RulesSkillsCard } from "../components/RulesSkillsCard";
@@ -59,10 +60,10 @@ const SETTINGS_SECTIONS: SectionMeta[] = [
   {
     id: "rules",
     title: "Rules, Skills & Memory",
-    subtitle: "Layered rules, SKILL.md library, memory & MCP",
-    cardCount: 3,
-    focusTargets: ["rules", "memory", "plugins"],
-    keywords: "rules rule skill skills skill.md library memory fact facts plugins mcp server model context protocol",
+    subtitle: "Specialist handoffs, agents, rules, skills, memory & MCP",
+    cardCount: 4,
+    focusTargets: ["orchestration", "rules", "memory", "plugins"],
+    keywords: "orchestration planner executor reviewer handoff vram swap agent agents rules rule skill skills skill.md library memory fact facts plugins mcp server",
   },
   {
     id: "automation",
@@ -105,6 +106,7 @@ const SETTINGS_CARD_INDEX: SettingsCardDef[] = [
   { id: "ollama", section: "engines", keywords: "ollama base url local cloud test connection" },
   { id: "webSearch", section: "engines", keywords: "web search brave api key credential" },
   { id: "providers", section: "engines", keywords: "providers keys openai anthropic gemini deepseek openrouter ollama cloud api key" },
+  { id: "orchestration", section: "rules", keywords: "orchestration planner executor reviewer handoff vram swap agent agents subagent" },
   { id: "rules", section: "rules", keywords: "rules skill skills skill.md library global workspace glob markdown" },
   { id: "memory", section: "rules", keywords: "memory facts remember auto memory" },
   { id: "plugins", section: "rules", keywords: "plugins mcp server tool discovery import" },
@@ -699,6 +701,9 @@ export function SettingsScreen({ focus = "" }: { focus?: string }) {
                 </div>
               ) : null}
 
+              {show("orchestration") ? (
+                <OrchestrationCard settings={settings} onChange={setSettings} onNotice={setNotice} />
+              ) : null}
               {show("rules") ? <RulesSkillsCard onNotice={setNotice} /> : null}
               {show("memory") ? <MemoryCard settings={settings} onChange={setSettings} /> : null}
               {show("plugins") ? <PluginsCard settings={settings} onChange={setSettings} /> : null}

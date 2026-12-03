@@ -392,6 +392,18 @@ pub struct AppSettings {
     /// Configurable global PTT chord (default "Ctrl+Shift+Space").
     #[serde(default = "default_global_ptt_hotkey")]
     pub global_ptt_hotkey: String,
+    /// Optional specialist model used when Plan mode is enabled.
+    #[serde(default)]
+    pub planner_model_id: String,
+    /// Optional specialist model handed off to on Approve & Execute.
+    #[serde(default)]
+    pub executor_model_id: String,
+    /// Optional specialist quality-control model used by `/review`.
+    #[serde(default)]
+    pub reviewer_model_id: String,
+    /// Allow sequential 12 GB GPU VRAM swaps when a local sub-agent specifies a different local model.
+    #[serde(default = "default_true")]
+    pub local_subagent_vram_swap: bool,
 }
 
 fn default_theme_palette() -> String {
@@ -449,6 +461,10 @@ impl AppSettings {
             theme_palette: default_theme_palette(),
             global_ptt_enabled: true,
             global_ptt_hotkey: default_global_ptt_hotkey(),
+            planner_model_id: String::new(),
+            executor_model_id: String::new(),
+            reviewer_model_id: String::new(),
+            local_subagent_vram_swap: true,
         }
     }
 }
