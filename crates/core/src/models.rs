@@ -348,6 +348,7 @@ pub fn hosted_catalog() -> Vec<CatalogModel> {
             kv_quant: String::new(),
             context_q8_max: 0,
             pinned: false,
+            display_name: String::new(),
         })
         .collect()
 }
@@ -538,6 +539,7 @@ fn catalog_from_group(label: &str, group: &[FoundGguf]) -> Option<CatalogModel> 
         kv_quant: String::new(),
         context_q8_max: 0,
         pinned: false,
+        display_name: String::new(),
     })
 }
 
@@ -740,6 +742,7 @@ pub fn catalog_from_ids(provider: ProviderId, ids: &[String]) -> Vec<CatalogMode
             kv_quant: String::new(),
             context_q8_max: 0,
             pinned: false,
+            display_name: String::new(),
             id: id.clone(),
         })
         .collect()

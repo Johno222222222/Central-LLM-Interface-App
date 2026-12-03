@@ -344,12 +344,22 @@ pub async fn list_models(state: State<'_, AppState>) -> Result<Vec<CatalogModel>
         }
     }
     local.extend(hosted);
-    let pinned_ids = guard(&state.store)?
-        .model_pinned_ids()
-        .unwrap_or_default();
+    let (pinned_ids, display_names) = {
+        let store = guard(&state.store)?;
+        (
+            store.model_pinned_ids().unwrap_or_default(),
+            store.model_display_names().unwrap_or_default(),
+        )
+    };
     for model in &mut local {
         let composite = format!("{}:{}", model.provider.slug(), model.id);
         model.pinned = pinned_ids.contains(&model.id) || pinned_ids.contains(&composite);
+        if let Some(alias) = display_names
+            .get(&model.id)
+            .or_else(|| display_names.get(&composite))
+        {
+            model.display_name = alias.clone();
+        }
     }
     Ok(local)
 }
@@ -370,14 +380,34 @@ pub fn toggle_model_pin(
 }
 
 #[tauri::command]
+pub fn set_model_display_name(
+    app: AppHandle,
+    state: State<AppState>,
+    model_id: String,
+    display_name: String,
+) -> Result<String, String> {
+    let id = model_id.trim();
+    if id.is_empty() {
+        return Err("Missing model id.".into());
+    }
+    let trimmed: String = display_name.trim().chars().take(120).collect();
+    guard(&state.store)?
+        .set_model_display_name(id, &trimmed)
+        .map_err(|error| error.to_string())?;
+    let _ = app.emit("app-settings-changed", ());
+    Ok(trimmed)
+}
+
+#[tauri::command]
 pub async fn gpu_telemetry(state: State<'_, AppState>) -> Result<GpuTelemetry, String> {
-    let (settings, kv_overrides) = {
+    let (settings, kv_overrides, display_names) = {
         let store = guard(&state.store)?;
         let settings = store.get_settings().map_err(|error| error.to_string())?;
         let kv = store.model_kv_quant_overrides().unwrap_or_default();
-        (settings, kv)
+        let names = store.model_display_names().unwrap_or_default();
+        (settings, kv, names)
     };
-    let (loaded_model, llama_running, pid) = {
+    let (loaded_raw, llama_running, pid) = {
         let process = guard(&state.llama)?;
         (
             runtime::loaded_model_id(&process).unwrap_or_default(),
@@ -386,9 +416,24 @@ pub async fn gpu_telemetry(state: State<'_, AppState>) -> Result<GpuTelemetry, S
         )
     };
     let kv_quant = kv_overrides
-        .get(&loaded_model)
+        .get(&loaded_raw)
         .cloned()
         .unwrap_or_default();
+    let loaded_model = if loaded_raw.trim().is_empty() {
+        loaded_raw
+    } else {
+        display_names
+            .get(&loaded_raw)
+            .cloned()
+            .or_else(|| {
+                let tail = Path::new(&loaded_raw)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&loaded_raw);
+                display_names.get(tail).cloned()
+            })
+            .unwrap_or(loaded_raw)
+    };
     let vram_total_mib = (runtime::detect_vram_bytes() / (1024 * 1024)) as u32;
     let vram_used_mib = runtime::detect_vram_used_mib().unwrap_or(0);
     let llama_vram_mib = pid.and_then(runtime::vram_for_pid).unwrap_or(0);
@@ -1155,11 +1200,40 @@ async fn run_stream(
             .messages
             .insert(0, OutgoingMessage::text("system", note));
     }
+    let (latest_image_path, saved_workflows) = if let Ok(store) = app.state::<AppState>().store.lock() {
+        let latest = store.get_chat(&chat_id).ok().and_then(|chat| {
+            chat.messages.iter().rev().find_map(|msg| {
+                msg.attachments.iter().rev().find_map(|att| {
+                    let trimmed = att.path.trim();
+                    if att.mime.starts_with("image/") && !trimmed.is_empty() {
+                        Some(trimmed.to_string())
+                    } else {
+                        None
+                    }
+                })
+            })
+        });
+        let workflows = store.list_workflows().unwrap_or_default();
+        (latest, workflows)
+    } else {
+        (None, Vec::new())
+    };
+    if let Some(ref img_path) = latest_image_path {
+        request.messages.insert(
+            0,
+            OutgoingMessage::text(
+                "system",
+                format!(
+                    "The user attached an image to this conversation ({img_path}). Visually inspect the attached image directly before answering, proposing designs, or editing it."
+                ),
+            ),
+        );
+    }
     if !request.tools.is_empty() {
         if request
             .tools
             .iter()
-            .any(|tool| tool.name == "list_comfy_workflows")
+            .any(|tool| tool.name == "list_comfy_workflows" || tool.name == "run_comfy_workflow")
         {
             let has_run = request
                 .tools
@@ -1167,7 +1241,14 @@ async fn run_stream(
                 .any(|tool| tool.name == "run_comfy_workflow");
             request.messages.insert(
                 0,
-                OutgoingMessage::text("system", central_llm_core::comfy_tool_guidance(has_run)),
+                OutgoingMessage::text(
+                    "system",
+                    central_llm_core::build_comfy_media_policy(
+                        &saved_workflows,
+                        has_run,
+                        latest_image_path.as_deref(),
+                    ),
+                ),
             );
         }
         request.messages.insert(

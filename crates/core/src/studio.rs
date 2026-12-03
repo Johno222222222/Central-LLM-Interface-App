@@ -97,6 +97,7 @@ pub fn ollama_models(provider: ProviderId, body: &str) -> Vec<CatalogModel> {
                 kv_quant: String::new(),
                 context_q8_max: 0,
                 pinned: false,
+                display_name: String::new(),
             })
         })
         .collect()

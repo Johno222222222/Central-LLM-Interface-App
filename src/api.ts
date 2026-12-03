@@ -136,6 +136,7 @@ export const api = {
   setModelsDir,
   listModels,
   toggleModelPin,
+  setModelDisplayName,
   gpuTelemetry,
   refreshHosted,
   unloadAll,
@@ -806,8 +807,35 @@ async function setModelsDir(path: string): Promise<AppSettings> {
   return invoke("set_models_dir", { path });
 }
 
+const PREVIEW_ALIAS_STORAGE_KEY = "cllm-preview-model-aliases";
+
+function loadPreviewAliases(): Record<string, string> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(PREVIEW_ALIAS_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePreviewAliases(map: Record<string, string>): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(PREVIEW_ALIAS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors in sandbox
+  }
+}
+
 async function listModels(): Promise<CatalogModel[]> {
-  if (!isTauri()) return structuredClone(preview.models);
+  if (!isTauri()) {
+    const aliases = loadPreviewAliases();
+    return preview.models.map((model) => ({
+      ...structuredClone(model),
+      displayName: aliases[model.id] ?? model.displayName ?? "",
+    }));
+  }
   return invoke("list_models");
 }
 
@@ -818,19 +846,44 @@ async function toggleModelPin(modelId: string, pinned: boolean): Promise<void> {
         model.pinned = pinned;
       }
     }
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("cllm-models-changed"));
+    }
     return;
   }
   await invoke("toggle_model_pin", { modelId, pinned });
 }
 
+async function setModelDisplayName(modelId: string, displayName: string): Promise<string> {
+  const trimmed = displayName.trim().slice(0, 120);
+  if (!isTauri()) {
+    const aliases = loadPreviewAliases();
+    if (trimmed) aliases[modelId] = trimmed;
+    else delete aliases[modelId];
+    savePreviewAliases(aliases);
+    for (const model of preview.models) {
+      if (model.id === modelId || `${model.provider}:${model.id}` === modelId) {
+        model.displayName = trimmed;
+      }
+    }
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("cllm-models-changed"));
+    }
+    return trimmed;
+  }
+  return invoke<string>("set_model_display_name", { modelId, displayName: trimmed });
+}
+
 async function gpuTelemetry(): Promise<GpuTelemetry> {
   if (!isTauri()) {
     const loaded = preview.models.find((m) => m.loaded);
+    const aliases = loadPreviewAliases();
+    const loadedName = loaded ? aliases[loaded.id] || loaded.displayName || loaded.name : "";
     return {
       vramTotalMib: 12288,
       vramUsedMib: loaded ? 6120 : 1240,
       llamaVramMib: loaded ? 5480 : 0,
-      loadedModel: loaded?.name ?? "",
+      loadedModel: loadedName,
       kvQuant: loaded?.kvQuant ?? "",
       llamaRunning: Boolean(loaded),
       comfyConnected: true,
@@ -1442,7 +1495,11 @@ export async function onAppNavigate(
 }
 
 export async function onSettingsChanged(handler: () => void): Promise<() => void> {
-  if (!isTauri()) return () => {};
+  if (!isTauri()) {
+    if (typeof window === "undefined") return () => {};
+    window.addEventListener("cllm-models-changed", handler);
+    return () => window.removeEventListener("cllm-models-changed", handler);
+  }
   const unlisten = await listen("app-settings-changed", () => handler());
   return unlisten;
 }
@@ -2001,6 +2058,26 @@ const preview = {
       chatCapable: true,
       pinned: false,
       tags: ["Sees images", "Reasoning"],
+    },
+    {
+      id: "Agents-A1-4B-Q4_K_M.gguf",
+      name: "Agents-A1-4B-Q4_K_M.gguf",
+      provider: "local",
+      family: "Agents",
+      contextLimit: 32768,
+      contextAuto: 32768,
+      contextMax: 131072,
+      contextQ8Max: 65536,
+      mmprojPath: "C:\\Users\\Johno\\AppData\\Roaming\\app.central-llm-interface\\models\\vision\\mmproj-a1.gguf",
+      installed: true,
+      path: "C:\\Users\\Johno\\AppData\\Roaming\\app.central-llm-interface\\models\\Agents-A1-4B-Q4_K_M.gguf",
+      loaded: false,
+      keySaved: true,
+      sizeBytes: 2_500_000_000,
+      sourceLabel: "App folder",
+      chatCapable: true,
+      pinned: false,
+      tags: ["Sees images", "Agent/tools", "Small and fast"],
     },
     {
       id: "chatterbox-q8_0.gguf",

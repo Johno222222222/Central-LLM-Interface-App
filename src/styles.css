@@ -2693,3 +2693,129 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     max-height: 360px;
   }
 }
+
+/* Custom model display names & official model info bubble */
+.model-option-row.renaming {
+  flex-wrap: wrap;
+}
+
+.model-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.model-info-btn,
+.model-rename-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.model-info-btn:hover,
+.model-rename-btn:hover,
+.model-rename-btn.on {
+  color: var(--text);
+  background: var(--bg-sunken);
+  border-color: var(--line);
+}
+
+.model-info-btn.aliased {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  background: var(--accent-soft);
+}
+
+.model-info-popover {
+  position: fixed;
+  z-index: 950;
+  width: min(340px, calc(100vw - 24px));
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--bg-elev);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.58);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--text);
+}
+
+.model-info-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.model-info-head strong {
+  font-size: 12px;
+  letter-spacing: 0.02em;
+}
+
+.model-info-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.model-info-k {
+  font-size: 10.5px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.model-info-v {
+  font-size: 12px;
+  color: var(--text);
+  word-break: break-all;
+  user-select: text;
+}
+
+code.model-info-v {
+  font-family: var(--mono);
+  background: var(--bg-sunken);
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+}
+
+.model-rename-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin: 6px 0 4px;
+  flex-wrap: wrap;
+}
+
+.model-rename-form input {
+  flex: 1 1 180px;
+  min-width: 120px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: var(--bg-sunken);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.bench-model-trail {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}

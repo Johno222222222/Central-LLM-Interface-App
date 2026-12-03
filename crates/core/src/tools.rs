@@ -838,6 +838,80 @@ pub fn comfy_tool_guidance(has_run: bool) -> &'static str {
     }
 }
 
+pub fn build_comfy_media_policy(
+    workflows: &[crate::StoredWorkflow],
+    has_run: bool,
+    latest_image_path: Option<&str>,
+) -> String {
+    if !has_run {
+        return comfy_tool_guidance(false).to_string();
+    }
+
+    let find_idx = |sub_mode: &str| -> Option<(usize, &crate::StoredWorkflow)> {
+        workflows
+            .iter()
+            .enumerate()
+            .find(|(_, wf)| {
+                wf.kind.eq_ignore_ascii_case("image")
+                    && wf.sub_mode.eq_ignore_ascii_case(sub_mode)
+            })
+            .map(|(idx, wf)| (idx + 1, wf))
+    };
+
+    let t2i = find_idx("generate").or_else(|| {
+        workflows
+            .iter()
+            .enumerate()
+            .find(|(_, wf)| {
+                wf.kind.eq_ignore_ascii_case("image")
+                    && !wf.inputs.iter().any(|input| input.kind == "image")
+            })
+            .map(|(idx, wf)| (idx + 1, wf))
+    });
+    let edit = find_idx("edit");
+    let cutout = find_idx("cutout");
+    let upscale = find_idx("upscale");
+
+    let mut defaults = Vec::new();
+    if let Some((idx, wf)) = t2i {
+        defaults.push(format!("Text-to-Image: workflow=\"{idx}\" (\"{}\")", wf.name));
+    }
+    if let Some((idx, wf)) = edit {
+        defaults.push(format!("Image Edit: workflow=\"{idx}\" (\"{}\")", wf.name));
+    }
+    if let Some((idx, wf)) = cutout {
+        defaults.push(format!("Background Remove: workflow=\"{idx}\" (\"{}\")", wf.name));
+    }
+    if let Some((idx, wf)) = upscale {
+        defaults.push(format!("Upscale: workflow=\"{idx}\" (\"{}\")", wf.name));
+    }
+
+    let mut policy = String::from(
+        "ComfyUI workflows are already imported inside this app (you can call list_comfy_workflows for video/audio/3D/other workflows). ",
+    );
+    if !defaults.is_empty() {
+        policy.push_str("Pre-resolved default image workflows: ");
+        policy.push_str(&defaults.join("; "));
+        policy.push_str(". ");
+    }
+    policy.push_str(
+        "IMAGE GENERATION RULE: Whenever the user asks to generate, create, draw, design, render, or propose new images/icons/concepts, IMMEDIATELY call run_comfy_workflow with the Text-to-Image workflow index above and a vivid top-level prompt, and OMIT input_file. Never answer with only text bullet ideas, SVG/HTML code, or Python scripts when images were requested. For N requested designs (e.g. 5 icons), run N separate concise run_comfy_workflow calls with distinct prompts. ",
+    );
+    if let Some(path) = latest_image_path.map(str::trim).filter(|p| !p.is_empty()) {
+        policy.push_str(&format!(
+            "IMAGE EDIT RULE: The user attached an image at `{path}`. If they ask to edit, restyle, modify, upscale, or remove the background of that image, call run_comfy_workflow with the matching Image Edit / Upscale / Cutout workflow index and input_file=\"{path}\". If they instead ask for new original designs (or Text-to-Image), inspect the attached image first for visual context and still OMIT input_file when calling Text-to-Image. ",
+        ));
+    } else {
+        policy.push_str(
+            "IMAGE EDIT RULE: If the user attaches an image and asks to edit, modify, restyle, upscale, or remove its background, call run_comfy_workflow with the Image Edit / Upscale / Cutout workflow index and input_file set to that image path. ",
+        );
+    }
+    policy.push_str(
+        "STOP CLEANLY: Once the requested images finish, briefly summarize them and STOP. Never call open_tab, update_settings, or write unrelated tutorials unless asked, and never use shell/PowerShell to search disk for workflow JSON files.",
+    );
+    policy
+}
+
 pub fn mcp_tool_name(server: &str, tool: &str) -> String {
     let mut name = format!("mcp_{}_{}", sanitize_token(server), sanitize_token(tool));
     if name.len() > 64 {
@@ -871,7 +945,7 @@ pub fn mcp_initialize(id: i64) -> Value {
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "Central LLM Interface App", "version": "1.3.1"}
+            "clientInfo": {"name": "Central LLM Interface App", "version": "1.3.2"}
         }
     })
 }
@@ -1126,5 +1200,54 @@ mod tests {
         assert_eq!(extracted.calls[0].name, "run_comfy_workflow");
         assert!(extracted.calls[0].arguments.contains("Image-Qwen"));
         assert!(extracted.calls[0].arguments.contains("golden dragon"));
+    }
+
+    #[test]
+    fn build_comfy_media_policy_pre_resolves_defaults_and_image_rules() {
+        let make_wf = |id: &str, name: &str, sub_mode: &str, with_image: bool| crate::StoredWorkflow {
+            id: id.into(),
+            name: name.into(),
+            format: "api".into(),
+            kind: "image".into(),
+            sub_mode: sub_mode.into(),
+            tags: Vec::new(),
+            inputs: if with_image {
+                vec![crate::WorkflowInput {
+                    node_id: "10".into(),
+                    name: "image".into(),
+                    kind: "image".into(),
+                    label: "Image".into(),
+                    default_value: Value::Null,
+                    min: None,
+                    max: None,
+                    options: Vec::new(),
+                    advanced: false,
+                    targets: Vec::new(),
+                }]
+            } else {
+                Vec::new()
+            },
+            outputs: Vec::new(),
+            missing_nodes: Vec::new(),
+            missing_files: Vec::new(),
+            graph_path: String::new(),
+            created_at: String::new(),
+            sort_order: 0,
+        };
+        let workflows = vec![
+            make_wf("wf-1", "Image-Qwen 2.1 Turbo (Text-to-Image)", "generate", false),
+            make_wf("wf-2", "Image-Qwen 2.1 Turbo (Image Edit)", "edit", true),
+            make_wf("wf-3", "Image-SeedVR2 (Image Upscale)", "upscale", true),
+        ];
+        let policy = build_comfy_media_policy(&workflows, true, Some(r"C:\tmp\icon.png"));
+        assert!(policy.contains("Text-to-Image: workflow=\"1\" (\"Image-Qwen 2.1 Turbo (Text-to-Image)\")"));
+        assert!(policy.contains("Image Edit: workflow=\"2\" (\"Image-Qwen 2.1 Turbo (Image Edit)\")"));
+        assert!(policy.contains("Upscale: workflow=\"3\" (\"Image-SeedVR2 (Image Upscale)\")"));
+        assert!(policy.contains(r"C:\tmp\icon.png"));
+        assert!(policy.contains("STOP CLEANLY"));
+        assert_eq!(
+            build_comfy_media_policy(&workflows, false, None),
+            comfy_tool_guidance(false)
+        );
     }
 }

@@ -268,6 +268,11 @@ impl Store {
             "pinned",
             "pinned INTEGER NOT NULL DEFAULT 0",
         )?;
+        self.ensure_column(
+            "model_prefs",
+            "display_name",
+            "display_name TEXT NOT NULL DEFAULT ''",
+        )?;
         self.conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS model_prefs (
@@ -1158,6 +1163,34 @@ impl Store {
             "INSERT INTO model_prefs (model_id, context_length, pinned) VALUES (?1, 0, ?2)
              ON CONFLICT(model_id) DO UPDATE SET pinned = excluded.pinned",
             params![model_id, if pinned { 1 } else { 0 }],
+        )?;
+        Ok(())
+    }
+
+    pub fn model_display_names(&self) -> Result<HashMap<String, String>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT model_id, display_name FROM model_prefs WHERE TRIM(display_name) != ''")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (id, name) = row?;
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                map.insert(id, trimmed.to_string());
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn set_model_display_name(&self, model_id: &str, display_name: &str) -> Result<(), CoreError> {
+        let trimmed: String = display_name.trim().chars().take(120).collect();
+        self.conn.execute(
+            "INSERT INTO model_prefs (model_id, context_length, display_name) VALUES (?1, 0, ?2)
+             ON CONFLICT(model_id) DO UPDATE SET display_name = excluded.display_name",
+            params![model_id, trimmed],
         )?;
         Ok(())
     }
@@ -2171,13 +2204,31 @@ mod tests {
                 .get("Qwen2.5-7B-Q4_K_M.gguf"),
             Some(&32_768)
         );
-        // Pinning a model with no manual context override must NOT insert a 0 context override.
+        // Pinning and setting a display alias for a model with no manual context override must NOT insert a 0 context override.
         store.set_model_pinned("Gemma-4-12B.gguf", true).unwrap();
+        store
+            .set_model_display_name("Gemma-4-12B.gguf", "Gemma 4 12B Vision Agent")
+            .unwrap();
         assert!(store.model_pinned_ids().unwrap().contains("Gemma-4-12B.gguf"));
+        assert_eq!(
+            store
+                .model_display_names()
+                .unwrap()
+                .get("Gemma-4-12B.gguf")
+                .map(String::as_str),
+            Some("Gemma 4 12B Vision Agent")
+        );
         assert!(!store
             .model_context_overrides()
             .unwrap()
             .contains_key("Gemma-4-12B.gguf"));
+        // Clearing the display alias removes it from model_display_names while keeping pinned intact.
+        store.set_model_display_name("Gemma-4-12B.gguf", "   ").unwrap();
+        assert!(!store
+            .model_display_names()
+            .unwrap()
+            .contains_key("Gemma-4-12B.gguf"));
+        assert!(store.model_pinned_ids().unwrap().contains("Gemma-4-12B.gguf"));
         // Theme palette round-trips through settings.
         let mut themed = store.get_settings().unwrap();
         themed.theme_palette = "ue5-slate".into();

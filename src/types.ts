@@ -402,6 +402,7 @@ export interface CatalogModel {
   kvQuant?: string;
   contextQ8Max?: number;
   pinned?: boolean;
+  displayName?: string;
 }
 
 export interface HfCacheRepo {

@@ -136,7 +136,8 @@ pub use studio::{
 };
 pub use tokens::{estimate_thread_tokens, estimate_tokens, format_context, title_from_message};
 pub use tools::{
-    anthropic_tools, brave_search_url, builtin_tools, code_tools, comfy_tool_guidance, comfy_tools,
+    anthropic_tools, brave_search_url, build_comfy_media_policy, builtin_tools, code_tools,
+    comfy_tool_guidance, comfy_tools,
     enabled_builtin, encode_mcp_message, engine_tools, extract_text_tool_calls, gemini_tools,
     html_to_text, mcp_initialize, mcp_initialized_notification, mcp_tool_name, mcp_tools_call,
     mcp_tools_list, needs_command_approval, openai_tools, parse_mcp_tool_list, path_is_inside,

@@ -324,7 +324,7 @@ async fn run_comfy_workflow_tool(
             preview: None,
         };
     }
-    let (workflow, fallback_hint, project_subfolder) = {
+    let (workflow, fallback_hint, project_subfolder, latest_chat_image) = {
         let state = app.state::<AppState>();
         let Ok(store) = state.store.lock() else {
             return ToolExecution {
@@ -345,13 +345,25 @@ async fn run_comfy_workflow_tool(
         } else {
             String::new()
         };
-        let project_subfolder = store
-            .get_chat(chat_id)
-            .ok()
-            .and_then(|chat| store.get_project(&chat.project_id).ok().flatten())
+        let chat = store.get_chat(chat_id).ok();
+        let project_subfolder = chat
+            .as_ref()
+            .and_then(|c| store.get_project(&c.project_id).ok().flatten())
             .map(|proj| proj.comfy_subfolder)
             .unwrap_or_default();
-        (found, hint, project_subfolder)
+        let latest_chat_image = chat.and_then(|c| {
+            c.messages.iter().rev().find_map(|msg| {
+                msg.attachments.iter().rev().find_map(|att| {
+                    let trimmed = att.path.trim();
+                    if att.mime.starts_with("image/") && !trimmed.is_empty() {
+                        Some(trimmed.to_string())
+                    } else {
+                        None
+                    }
+                })
+            })
+        });
+        (found, hint, project_subfolder, latest_chat_image)
     };
     let Some(workflow) = workflow else {
         let suffix = if fallback_hint.is_empty() {
@@ -370,8 +382,10 @@ async fn run_comfy_workflow_tool(
         .map(|d| (d.as_nanos() as u64) & 0x7FFF_FFFF_FFFF)
         .unwrap_or(1_234_567)
         .max(1);
+    let normalized_args =
+        normalize_comfy_tool_args(&workflow, args, latest_chat_image.as_deref());
     let overrides: Vec<InputValue> =
-        central_llm_core::build_comfy_tool_overrides(&workflow, args, Some(random_seed));
+        central_llm_core::build_comfy_tool_overrides(&workflow, &normalized_args, Some(random_seed));
 
     let explicit_sub = args
         .get("subfolder")
@@ -1248,9 +1262,105 @@ fn truncate(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn normalize_comfy_tool_args(
+    workflow: &central_llm_core::StoredWorkflow,
+    args: &Value,
+    latest_chat_image: Option<&str>,
+) -> Value {
+    let mut map = args.as_object().cloned().unwrap_or_default();
+    if workflow.sub_mode.eq_ignore_ascii_case("generate") {
+        map.remove("input_file");
+        return Value::Object(map);
+    }
+    let needs_image = matches!(
+        workflow.sub_mode.to_ascii_lowercase().as_str(),
+        "edit" | "cutout" | "upscale" | "pose" | "mesh" | "splat"
+    ) || workflow.inputs.iter().any(|input| input.kind == "image");
+    if needs_image {
+        let current = map
+            .get("input_file")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let current_exists = !current.is_empty() && Path::new(current).exists();
+        if !current_exists {
+            if let Some(attached) = latest_chat_image.map(str::trim).filter(|p| !p.is_empty()) {
+                if Path::new(attached).exists() {
+                    map.insert("input_file".into(), Value::String(attached.to_string()));
+                }
+            }
+        }
+    }
+    Value::Object(map)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_wf(sub_mode: &str, with_image: bool) -> central_llm_core::StoredWorkflow {
+        central_llm_core::StoredWorkflow {
+            id: "wf".into(),
+            name: "Test WF".into(),
+            format: "api".into(),
+            kind: "image".into(),
+            sub_mode: sub_mode.into(),
+            tags: Vec::new(),
+            inputs: if with_image {
+                vec![central_llm_core::WorkflowInput {
+                    node_id: "1".into(),
+                    name: "image".into(),
+                    kind: "image".into(),
+                    label: "Image".into(),
+                    default_value: Value::Null,
+                    min: None,
+                    max: None,
+                    options: Vec::new(),
+                    advanced: false,
+                    targets: Vec::new(),
+                }]
+            } else {
+                Vec::new()
+            },
+            outputs: Vec::new(),
+            missing_nodes: Vec::new(),
+            missing_files: Vec::new(),
+            graph_path: String::new(),
+            created_at: String::new(),
+            sort_order: 0,
+        }
+    }
+
+    #[test]
+    fn normalize_comfy_args_strips_input_for_generate_and_autofills_for_edit() {
+        let temp_img = std::env::temp_dir().join(format!(
+            "cllm-comfy-norm-{}.png",
+            std::process::id()
+        ));
+        std::fs::write(&temp_img, b"png").unwrap();
+        let img_str = temp_img.to_string_lossy().to_string();
+
+        let t2i = test_wf("generate", false);
+        let stripped = normalize_comfy_tool_args(
+            &t2i,
+            &json!({"workflow": "1", "prompt": "amber icon", "input_file": img_str}),
+            Some(&img_str),
+        );
+        assert!(stripped.get("input_file").is_none());
+
+        let edit = test_wf("edit", true);
+        let autofilled = normalize_comfy_tool_args(
+            &edit,
+            &json!({"workflow": "2", "prompt": "make it glowing cyan", "input_file": "C:\\nonexistent\\missing.png"}),
+            Some(&img_str),
+        );
+        assert_eq!(
+            autofilled.get("input_file").and_then(|v| v.as_str()),
+            Some(img_str.as_str())
+        );
+
+        let _ = std::fs::remove_file(&temp_img);
+    }
 
     #[test]
     fn code_mode_includes_subagents_memory_and_comfy_while_plan_mode_stays_read_only() {

@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, isTauri, onBenchProgress } from "../api";
+import { api, isTauri, onBenchProgress, onSettingsChanged } from "../api";
+import { ModelInfoBubble } from "../components/ModelInfoBubble";
 import { askConfirm, deleteAfterYes } from "../lib/confirm";
+import { modelDisplayName } from "../lib/modelCatalog";
 import type { BenchBoard, BenchResult, CatalogModel } from "../types";
 
 type SortKey = "createdAt" | "modelName" | "task" | "genTps" | "promptTps" | "ttftMs" | "loadMs" | "vramMib";
@@ -70,7 +72,16 @@ export function BenchmarkScreen({ active = true }: { active?: boolean } = {}) {
     }).then((unlisten) => {
       stop = unlisten;
     });
-    return () => stop();
+    let stopSettings = () => {};
+    void onSettingsChanged(() => {
+      void api.listModels().then(setModels).catch(() => undefined);
+    }).then((unlisten) => {
+      stopSettings = unlisten;
+    });
+    return () => {
+      stop();
+      stopSettings();
+    };
   }, []);
 
   useEffect(() => {
@@ -191,9 +202,12 @@ export function BenchmarkScreen({ active = true }: { active?: boolean } = {}) {
                     <li key={key}>
                       <label className="check-line">
                         <input type="checkbox" checked={picked.includes(key)} onChange={() => toggleModel(key)} />
-                        <strong>{model.name}</strong>
+                        <strong>{modelDisplayName(model)}</strong>
                       </label>
-                      <span>{model.provider === "local" ? "GGUF" : model.provider === "ollama" ? "Ollama" : "Ollama Cloud"}</span>
+                      <div className="bench-model-trail">
+                        <ModelInfoBubble model={model} />
+                        <span>{model.provider === "local" ? "GGUF" : model.provider === "ollama" ? "Ollama" : "Ollama Cloud"}</span>
+                      </div>
                     </li>
                   );
                 })}
@@ -255,10 +269,13 @@ export function BenchmarkScreen({ active = true }: { active?: boolean } = {}) {
                   </tr>
                 </thead>
                 <tbody>
-                  {sorted.map((row) => (
+                  {sorted.map((row) => {
+                    const matched = models.find((m) => m.id === row.modelId && m.provider === row.provider) ?? models.find((m) => m.id === row.modelId);
+                    const shown = matched ? modelDisplayName(matched, true) : row.modelName;
+                    return (
                     <tr key={row.id}>
-                      <td>
-                        {row.modelName}
+                      <td title={row.modelName}>
+                        {shown}
                         {row.status === "failed" || row.status === "error" ? <div className="hint">Failed · {row.error || "the model did not answer"}</div> : null}
                       </td>
                       <td>{row.task}</td>
@@ -270,7 +287,8 @@ export function BenchmarkScreen({ active = true }: { active?: boolean } = {}) {
                       <td>{row.task === "tools" ? (row.status === "failed" || row.status === "error" ? "Failed" : row.toolOk ? "Yes" : "No") : "—"}</td>
                       <td>{row.createdAt.slice(0, 16).replace("T", " ")}</td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             )}

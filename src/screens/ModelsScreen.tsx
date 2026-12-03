@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { api, isTauri, onModelDownloadProgress } from "../api";
-import { StarIcon } from "../components/Icons";
+import { api, isTauri, onModelDownloadProgress, onSettingsChanged } from "../api";
+import { EditPencilIcon, StarIcon } from "../components/Icons";
 import { ModelFilterBar } from "../components/ModelFilterBar";
+import { ModelInfoBubble, ModelRenameForm } from "../components/ModelInfoBubble";
 import { MoveModelsDialog } from "../components/MoveModelsDialog";
 import { PillSelect } from "../components/PillSelect";
 import { formatTokens } from "../lib/chatText";
 import {
   matchesModelFilter,
   maxContextOf,
+  modelDisplayName,
   modelSpeedKey,
   sortCatalogModels,
   speedMapFromBenchmarks,
@@ -123,6 +125,13 @@ export function ModelsScreen() {
 
   useEffect(() => {
     void reload();
+    let stop = () => {};
+    void onSettingsChanged(() => {
+      void api.listModels().then(setModels).catch(() => undefined);
+    }).then((unlisten) => {
+      stop = unlisten;
+    });
+    return () => stop();
   }, []);
 
   const winnerSet = useMemo(
@@ -158,6 +167,22 @@ export function ModelsScreen() {
       await api.toggleModelPin(model.id, nextPinned);
     } catch (reason) {
       setNotice(reason instanceof Error ? reason.message : "Could not update pin.");
+    }
+  }
+
+  async function renameModel(model: CatalogModel, nextName: string) {
+    try {
+      const saved = await api.setModelDisplayName(model.id, nextName);
+      setModels((list) =>
+        list.map((item) =>
+          item.id === model.id && item.provider === model.provider
+            ? { ...item, displayName: saved }
+            : item,
+        ),
+      );
+      setNotice(saved ? `Renamed to "${saved}" (official file stays ${model.name}).` : `Restored official name ${model.name}.`);
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : "Could not save model display name.");
     }
   }
   const weightGroups = useMemo(() => summarizeWeights(weights), [weights]);
@@ -336,6 +361,7 @@ export function ModelsScreen() {
                 recommended={winnerSet.has(modelSpeedKey(model.provider, model.id))}
                 speed={speedMap.get(modelSpeedKey(model.provider, model.id))}
                 onTogglePin={() => void togglePin(model)}
+                onRename={(next) => renameModel(model, next)}
                 onDelete={() => setPendingDelete(model)}
               >
                 {model.tags?.includes("Incomplete file") ? (
@@ -379,6 +405,7 @@ export function ModelsScreen() {
                 recommended={winnerSet.has(modelSpeedKey(model.provider, model.id))}
                 speed={speedMap.get(modelSpeedKey(model.provider, model.id))}
                 onTogglePin={() => void togglePin(model)}
+                onRename={(next) => renameModel(model, next)}
                 onDelete={() => setPendingDelete(model)}
               >
                 {pendingDelete?.id === model.id && pendingDelete.provider === model.provider ? (
@@ -568,6 +595,7 @@ function CatalogRow({
   recommended,
   speed,
   onTogglePin,
+  onRename,
   onDelete,
   children,
 }: {
@@ -575,28 +603,52 @@ function CatalogRow({
   recommended: boolean;
   speed?: SpeedStats;
   onTogglePin: () => void;
+  onRename: (nextName: string) => Promise<void> | void;
   onDelete: () => void;
   children?: ReactNode;
 }) {
+  const [editing, setEditing] = useState(false);
   const fit = model.provider === "local" ? fitLabel(model.sizeBytes ?? 0) : "";
   const maxCtx = maxContextOf(model);
+  const shownName = modelDisplayName(model);
   return (
     <li className={model.pinned ? "pinned-row" : undefined}>
       <div className="catalog-row-head">
         <button
           type="button"
           className={model.pinned ? "pin-btn on" : "pin-btn"}
-          aria-label={model.pinned ? `Unpin ${model.name}` : `Pin ${model.name}`}
+          aria-label={model.pinned ? `Unpin ${shownName}` : `Pin ${shownName}`}
           title={model.pinned ? "Unpin model" : "Pin model"}
           onClick={onTogglePin}
         >
           <StarIcon size={14} filled={Boolean(model.pinned)} />
         </button>
         <strong className="model-name">
-          {model.name}
+          {shownName}
           {recommended ? " · Winner" : ""}
         </strong>
+        <ModelInfoBubble model={model} />
+        <button
+          type="button"
+          className={editing ? "model-rename-btn on" : "model-rename-btn"}
+          aria-label={`Rename ${shownName}`}
+          title="Edit custom display name (keeps official file intact)"
+          onClick={() => setEditing((v) => !v)}
+        >
+          <EditPencilIcon size={12} />
+        </button>
       </div>
+      {editing ? (
+        <ModelRenameForm
+          initialValue={model.displayName ?? ""}
+          officialName={model.name}
+          onSave={async (next) => {
+            setEditing(false);
+            await onRename(next);
+          }}
+          onCancel={() => setEditing(false)}
+        />
+      ) : null}
       <div className="model-meta">
         <TagList tags={model.tags} />
         {model.provider === "ollama" && model.family ? <span className="tag-bubble">{model.family}</span> : null}

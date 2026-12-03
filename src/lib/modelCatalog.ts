@@ -4,6 +4,58 @@ export function isCloudProvider(provider: ProviderId | string): boolean {
   return provider !== "local" && provider !== "ollama";
 }
 
+export function modelDisplayName(
+  model: Pick<CatalogModel, "name" | "displayName">,
+  stripGguf = false,
+): string {
+  const custom = model.displayName?.trim();
+  if (custom) return custom;
+  return stripGguf ? model.name.replace(/\.gguf$/i, "") : model.name;
+}
+
+export function hasCustomDisplayName(
+  model: Pick<CatalogModel, "name" | "displayName">,
+): boolean {
+  const custom = model.displayName?.trim();
+  return Boolean(custom && custom !== model.name);
+}
+
+export function isVisionModel(model: CatalogModel | undefined): boolean {
+  return Boolean(model && (model.mmprojPath || model.tags?.includes("Sees images")));
+}
+
+export function pickLargestVisionModel(models: CatalogModel[]): CatalogModel | null {
+  const candidates = models.filter(
+    (m) =>
+      isVisionModel(m) &&
+      m.chatCapable !== false &&
+      !m.tags?.includes("Incomplete file") &&
+      !m.tags?.includes("Paired projector") &&
+      (((m.provider === "local" || m.provider === "ollama") && m.installed) ||
+        (isCloudProvider(m.provider) && m.keySaved)),
+  );
+  if (candidates.length === 0) return null;
+
+  const tierOf = (m: CatalogModel) => {
+    if (m.provider === "local" && m.mmprojPath) return 0;
+    if (m.provider === "local" || m.provider === "ollama") return 1;
+    return 2;
+  };
+
+  return [...candidates].sort((a, b) => {
+    const tierDiff = tierOf(a) - tierOf(b);
+    if (tierDiff !== 0) return tierDiff;
+    const sizeDiff = (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0);
+    if (sizeDiff !== 0) return sizeDiff;
+    const aa = a.tags?.includes("Agent/tools") ? 1 : 0;
+    const ab = b.tags?.includes("Agent/tools") ? 1 : 0;
+    if (aa !== ab) return ab - aa;
+    const ctxDiff = maxContextOf(b) - maxContextOf(a);
+    if (ctxDiff !== 0) return ctxDiff;
+    return modelDisplayName(a).localeCompare(modelDisplayName(b));
+  })[0];
+}
+
 export type ModelRoleFilter =
   | "all"
   | "pinned"
@@ -100,7 +152,7 @@ export function matchesModelFilter(
 ): boolean {
   const needle = query.trim().toLowerCase();
   if (needle) {
-    const haystack = `${model.name} ${model.family} ${model.provider} ${(model.tags ?? []).join(" ")}`.toLowerCase();
+    const haystack = `${model.displayName ?? ""} ${model.name} ${model.family} ${model.provider} ${(model.tags ?? []).join(" ")}`.toLowerCase();
     if (!haystack.includes(needle)) return false;
   }
   if (role === "all") return true;
@@ -133,44 +185,44 @@ export function sortCatalogModels(
       if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
       if (a.loaded !== b.loaded) return a.loaded ? -1 : 1;
       if (isWinner(a) !== isWinner(b)) return isWinner(a) ? -1 : 1;
-      return a.family.localeCompare(b.family) || a.name.localeCompare(b.name);
+      return a.family.localeCompare(b.family) || modelDisplayName(a).localeCompare(modelDisplayName(b));
     }
     if (sort === "role") {
       const ra = ROLE_ORDER[primaryRoleOf(a)] ?? 99;
       const rb = ROLE_ORDER[primaryRoleOf(b)] ?? 99;
       if (ra !== rb) return ra - rb;
       if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-      return a.name.localeCompare(b.name);
+      return modelDisplayName(a).localeCompare(modelDisplayName(b));
     }
     if (sort === "name") {
-      return a.name.localeCompare(b.name);
+      return modelDisplayName(a).localeCompare(modelDisplayName(b));
     }
     if (sort === "size-asc") {
       const sa = a.sizeBytes && a.sizeBytes > 0 ? a.sizeBytes : Number.MAX_SAFE_INTEGER;
       const sb = b.sizeBytes && b.sizeBytes > 0 ? b.sizeBytes : Number.MAX_SAFE_INTEGER;
       if (sa !== sb) return sa - sb;
-      return a.name.localeCompare(b.name);
+      return modelDisplayName(a).localeCompare(modelDisplayName(b));
     }
     if (sort === "size-desc") {
       const sa = a.sizeBytes ?? 0;
       const sb = b.sizeBytes ?? 0;
       if (sa !== sb) return sb - sa;
-      return a.name.localeCompare(b.name);
+      return modelDisplayName(a).localeCompare(modelDisplayName(b));
     }
     if (sort === "speed") {
       const sa = speedOf(a);
       const sb = speedOf(b);
       if (sa !== sb) return sb - sa;
       if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-      return a.name.localeCompare(b.name);
+      return modelDisplayName(a).localeCompare(modelDisplayName(b));
     }
     if (sort === "context") {
       const ca = maxContextOf(a);
       const cb = maxContextOf(b);
       if (ca !== cb) return cb - ca;
-      return a.name.localeCompare(b.name);
+      return modelDisplayName(a).localeCompare(modelDisplayName(b));
     }
-    return a.name.localeCompare(b.name);
+    return modelDisplayName(a).localeCompare(modelDisplayName(b));
   });
   return copy;
 }
@@ -196,19 +248,12 @@ export function resolveAutoLocalModel(
     winners.some((w) => w.task === task && w.provider === m.provider && w.modelId === m.id);
 
   if (ctx.hasImages) {
-    const vision = candidates.filter(
-      (m) => Boolean(m.mmprojPath) || Boolean(m.tags?.includes("Sees images")),
-    );
-    if (vision.length > 0) {
-      return [...vision].sort((a, b) => {
-        if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-        const aa = a.tags?.includes("Agent/tools") ? 1 : 0;
-        const ab = b.tags?.includes("Agent/tools") ? 1 : 0;
-        if (aa !== ab) return ab - aa;
-        if (Boolean(a.mmprojPath) !== Boolean(b.mmprojPath)) return a.mmprojPath ? -1 : 1;
-        return speedOf(b) - speedOf(a) || a.name.localeCompare(b.name);
-      })[0];
+    const pinnedVision = candidates.filter((m) => isVisionModel(m) && m.pinned);
+    if (pinnedVision.length > 0) {
+      return pickLargestVisionModel(pinnedVision);
     }
+    const biggestVision = pickLargestVisionModel(candidates);
+    if (biggestVision) return biggestVision;
   }
 
   if (ctx.codeMode || ctx.planMode) {

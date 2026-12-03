@@ -236,6 +236,7 @@ pub fn run() {
             commands::set_models_dir,
             commands::list_models,
             commands::toggle_model_pin,
+            commands::set_model_display_name,
             commands::gpu_telemetry,
             commands::delete_ollama_model,
             commands::delete_local_model,

@@ -583,6 +583,9 @@ pub struct CatalogModel {
     /// True when the user starred/pinned this model in ModelPicker or ModelsScreen.
     #[serde(default)]
     pub pinned: bool,
+    /// Optional custom in-app display name alias stored in model_prefs (canonical id stays unchanged).
+    #[serde(default)]
+    pub display_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

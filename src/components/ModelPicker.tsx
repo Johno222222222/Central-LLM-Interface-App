@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import { BoltIcon, StarIcon } from "./Icons";
+import { BoltIcon, EditPencilIcon, StarIcon } from "./Icons";
 import { ModelFilterBar } from "./ModelFilterBar";
+import { ModelInfoBubble, ModelRenameForm } from "./ModelInfoBubble";
 import { PillSelect } from "./PillSelect";
 import { chatPickerModels, formatTokens, providerLabel } from "../lib/chatText";
 import {
   formatShortBytes,
+  hasCustomDisplayName,
   isCloudProvider,
   matchesModelFilter,
   maxContextOf,
+  modelDisplayName,
   modelSpeedKey,
   primaryRoleOf,
   sortCatalogModels,
@@ -40,7 +43,8 @@ export function ModelPicker({
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
-  usePopoverDismiss([btnRef, popRef], open, () => setOpen(false));
+  usePopoverDismiss([btnRef, popRef], open, () => setOpen(false), true);
+  const [renamingKey, setRenamingKey] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [role, setRole] = useState<ModelRoleFilter>("all");
   const [sort, setSort] = useState<ModelSortMode>("recommended");
@@ -144,6 +148,23 @@ export function ModelPicker({
     }
   }
 
+  async function saveAlias(model: CatalogModel, nextName: string) {
+    setRenamingKey(null);
+    try {
+      const saved = await api.setModelDisplayName(model.id, nextName);
+      onModels(
+        models.map((item) =>
+          item.id === model.id && item.provider === model.provider
+            ? { ...item, displayName: saved }
+            : item,
+        ),
+      );
+      setNote(saved ? `Renamed to "${saved}".` : `Restored official name for ${model.name}.`);
+    } catch (error) {
+      setNote(noteFrom(error, "Could not save display name."));
+    }
+  }
+
   async function unload() {
     try {
       setNote(await api.unloadAll());
@@ -165,10 +186,16 @@ export function ModelPicker({
   }
 
   const buttonLabel = autoRoute
-    ? `Auto · ${selected ? selected.name.replace(/\.gguf$/i, "") : "Smart Router"}`
+    ? `Auto · ${selected ? modelDisplayName(selected, true) : "Smart Router"}`
     : selected
-      ? `${providerLabel(selected.provider)} · ${selected.name.replace(/\.gguf$/i, "")}`
+      ? `${providerLabel(selected.provider)} · ${modelDisplayName(selected, true)}`
       : selectedId || "Pick a model";
+
+  const buttonTitle = selected
+    ? hasCustomDisplayName(selected)
+      ? `${providerLabel(selected.provider)} · ${selected.displayName} (${selected.name})`
+      : `${providerLabel(selected.provider)} · ${selected.name}`
+    : selectedId || "Pick a model";
 
   return (
     <>
@@ -177,7 +204,7 @@ export function ModelPicker({
         type="button"
         className={autoRoute ? "model-button auto-on" : "model-button"}
         disabled={disabled}
-        title={selected ? `${providerLabel(selected.provider)} · ${selected.name}` : selectedId || "Pick a model"}
+        title={buttonTitle}
         onClick={() => setOpen((value) => !value)}
       >
         {autoRoute ? <BoltIcon size={13} /> : null}
@@ -229,15 +256,18 @@ export function ModelPicker({
                   const ctxMax = maxContextOf(model);
                   const isRec = recommended.has(modelSpeedKey(model.provider, model.id));
                   const isActive = model.id === selectedId;
+                  const rowKey = `${model.provider}-${model.id}`;
+                  const isRenaming = renamingKey === rowKey;
+                  const shownName = modelDisplayName(model);
                   return (
                     <div
-                      key={`${model.provider}-${model.id}`}
-                      className={`model-option-row${isActive ? " active" : ""}`}
+                      key={rowKey}
+                      className={`model-option-row${isActive ? " active" : ""}${isRenaming ? " renaming" : ""}`}
                     >
                       <button
                         type="button"
                         className={model.pinned ? "pin-btn on" : "pin-btn"}
-                        aria-label={model.pinned ? `Unpin ${model.name}` : `Pin ${model.name}`}
+                        aria-label={model.pinned ? `Unpin ${shownName}` : `Pin ${shownName}`}
                         title={model.pinned ? "Unpin model" : "Pin model to top"}
                         onClick={() => void togglePin(model)}
                       >
@@ -255,7 +285,7 @@ export function ModelPicker({
                         }}
                       >
                         <span className="model-option-top">
-                          <strong>{model.name}</strong>
+                          <strong>{shownName}</strong>
                           {model.loaded ? <span className="pill-badge ok">Loaded</span> : null}
                           {isRec ? <span className="pill-badge accent">Winner</span> : null}
                           {incomplete ? <span className="pill-badge danger">Incomplete</span> : null}
@@ -273,6 +303,29 @@ export function ModelPicker({
                           ) : null}
                         </span>
                       </button>
+                      <div className="model-row-actions">
+                        <ModelInfoBubble model={model} />
+                        <button
+                          type="button"
+                          className={isRenaming ? "model-rename-btn on" : "model-rename-btn"}
+                          aria-label={`Rename ${shownName}`}
+                          title="Edit display name (keeps underlying model file intact)"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            setRenamingKey((cur) => (cur === rowKey ? null : rowKey));
+                          }}
+                        >
+                          <EditPencilIcon size={12} />
+                        </button>
+                      </div>
+                      {isRenaming ? (
+                        <ModelRenameForm
+                          initialValue={model.displayName ?? ""}
+                          officialName={model.name}
+                          onSave={(next) => saveAlias(model, next)}
+                          onCancel={() => setRenamingKey(null)}
+                        />
+                      ) : null}
                     </div>
                   );
                 })}

@@ -14,7 +14,13 @@ import { ModelPicker } from "../components/ModelPicker";
 import { PillSelect } from "../components/PillSelect";
 import { SamplingPopover } from "../components/SamplingPopover";
 import { askDelete, deleteAfterYes } from "../lib/confirm";
-import { resolveAutoLocalModel, speedMapFromBenchmarks } from "../lib/modelCatalog";
+import {
+  isVisionModel,
+  modelDisplayName,
+  pickLargestVisionModel,
+  resolveAutoLocalModel,
+  speedMapFromBenchmarks,
+} from "../lib/modelCatalog";
 import { usePopoverDismiss } from "../lib/usePopoverDismiss";
 import { previewHash, previewSearch } from "../lib/studioPreview";
 import { assistantErrorText, chatPickerModels, cycleEffort, dequeueApproval, effortLabel, enqueueApproval, estimateTokens, formatContext } from "../lib/chatText";
@@ -71,6 +77,10 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
   const studioPopRef = useRef<HTMLDivElement>(null);
   usePopoverDismiss([studioBtnRef, studioPopRef], studioOpen, () => setStudioOpen(false));
   const chatId = chat?.id;
+  const chatRef = useRef(chat);
+  chatRef.current = chat;
+  const modelsRef = useRef(models);
+  modelsRef.current = models;
   const now = useTicker(Boolean(streamingId));
 
   useEffect(() => {
@@ -304,7 +314,10 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
             for (const path of imagePaths) {
               void api
                 .stageAttachment(path)
-                .then((staged) => setPending((files) => [...files, staged]))
+                .then((staged) => {
+                  setPending((files) => [...files, staged]);
+                  void ensureVisionModelForImage();
+                })
                 .catch((reason: unknown) => setError(messageOf(reason)));
             }
           }
@@ -393,6 +406,38 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
     if (!chat) return;
     setChat({ ...chat, settings: next });
     await api.updateChatSettings(chat.id, next);
+  }
+
+  async function ensureVisionModelForImage(targetChat?: Chat | null): Promise<Chat | null> {
+    const activeChat = targetChat ?? chatRef.current;
+    if (!activeChat) return null;
+    const catalog = modelsRef.current;
+    const currentModel =
+      catalog.find((m) => m.id === activeChat.modelId && m.provider === activeChat.provider) ??
+      catalog.find((m) => m.id === activeChat.modelId);
+    if (isVisionModel(currentModel)) {
+      return activeChat;
+    }
+    const biggest = pickLargestVisionModel(catalog);
+    if (!biggest) {
+      setSmartContextNote("No vision model installed yet — download or enable a Vision model in Models to inspect images.");
+      return activeChat;
+    }
+    if (biggest.id === activeChat.modelId && biggest.provider === activeChat.provider) {
+      return activeChat;
+    }
+    try {
+      const updated = await api.updateChatModel(activeChat.id, biggest.provider, biggest.id);
+      chatRef.current = updated;
+      setChat(updated);
+      setChats((list) => list.map((item) => (item.id === updated.id ? updated : item)));
+      setSmartContextNote(
+        `Auto-switched to ${modelDisplayName(biggest, true)} (largest vision model) to inspect your image.`,
+      );
+      return updated;
+    } catch {
+      return activeChat;
+    }
   }
 
   async function applyAutoRouteIfEnabled(
@@ -497,12 +542,21 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
       text = stripped;
     }
     try {
-      if (chat.settings.autoRoute) {
-        const hasImages = pending.length > 0 || chat.messages.some((m) => m.attachments.length > 0);
-        await applyAutoRouteIfEnabled(chat, hasImages, chat.settings.code, Boolean(chat.settings.plan));
+      let activeChat: Chat = chat;
+      const hasImages = pending.length > 0 || activeChat.messages.some((m) => m.attachments.length > 0);
+      if (activeChat.settings.autoRoute) {
+        activeChat = await applyAutoRouteIfEnabled(
+          activeChat,
+          hasImages,
+          activeChat.settings.code,
+          Boolean(activeChat.settings.plan),
+        );
+      }
+      if (hasImages) {
+        activeChat = (await ensureVisionModelForImage(activeChat)) ?? activeChat;
       }
       if (editingId) {
-        const started = await api.editMessage(chat.id, editingId, text);
+        const started = await api.editMessage(activeChat.id, editingId, text);
         const editedId = editingId;
         setEditingId(null);
         setDraft("");
@@ -520,7 +574,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
         return;
       }
       const started = await api.sendMessage(
-        chat.id,
+        activeChat.id,
         text,
         pending.map((file) => file.path),
       );
@@ -539,7 +593,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
         return paint(withMessages, started.assistant.id, buffers.current);
       });
       setChats((list) =>
-        list.map((item) => (item.id === chat.id ? { ...item, title: started.title } : item)),
+        list.map((item) => (item.id === activeChat.id ? { ...item, title: started.title } : item)),
       );
     } catch (reason) {
       setStreamingId(null);
@@ -607,6 +661,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
         base64,
       );
       setPending((files) => [...files, staged]);
+      void ensureVisionModelForImage();
     } catch (reason) {
       setError(messageOf(reason));
     }
@@ -1017,12 +1072,15 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
           </div>
         ) : null}
         <div className="chat-list">
-          {visibleChats.map((item) => (
+          {visibleChats.map((item) => {
+            const matched = models.find((m) => m.id === item.modelId && m.provider === item.provider) ?? models.find((m) => m.id === item.modelId);
+            const shownModel = matched ? modelDisplayName(matched, true) : item.modelId || "No model";
+            return (
             <div key={item.id} className={item.id === chatId ? "chat-row active" : "chat-row"}>
               <button type="button" className="chat-open" onClick={() => void openChat(item.id)}>
                 <strong>{item.title}</strong>
-                <span>
-                  {item.modelId || "No model"}
+                <span title={item.modelId || undefined}>
+                  {shownModel}
                   {item.projectId && !activeProjectId
                     ? ` · ${projects.find((p) => p.id === item.projectId)?.name ?? "Project"}`
                     : ""}
@@ -1032,7 +1090,8 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
                 ×
               </button>
             </div>
-          ))}
+            );
+          })}
         </div>
         {chat && projects.length > 0 ? (
           <div className="chat-project-assign">
@@ -1375,7 +1434,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
               className="composer-icon-btn"
               title="Attach image (or paste with Ctrl+V / drag & drop)"
               aria-label="Attach image"
-              onClick={() => void attachImage(fileRef, setPending, setError)}
+              onClick={() => void attachImage(fileRef, setPending, setError, () => void ensureVisionModelForImage())}
             >
               <PaperclipIcon size={16} />
             </button>
@@ -1389,6 +1448,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
                 if (!file) return;
                 const url = URL.createObjectURL(file);
                 setPending((files) => [...files, { name: file.name, path: url, mime: file.type || "image/png" }]);
+                void ensureVisionModelForImage();
                 event.target.value = "";
               }}
             />
@@ -1573,6 +1633,7 @@ async function attachImage(
   fileRef: RefObject<HTMLInputElement | null>,
   setPending: Dispatch<SetStateAction<Attachment[]>>,
   setError: (value: string | null) => void,
+  onAttached?: () => void,
 ) {
   if (!isTauri()) {
     fileRef.current?.click();
@@ -1587,6 +1648,7 @@ async function attachImage(
     if (typeof picked !== "string") return;
     const staged = await api.stageAttachment(picked);
     setPending((files) => [...files, staged]);
+    onAttached?.();
   } catch (reason) {
     setError(messageOf(reason));
   }

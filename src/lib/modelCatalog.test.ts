@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { BenchResult, BenchWinner, CatalogModel } from "../types";
 import {
+  hasCustomDisplayName,
   isCloudProvider,
+  isVisionModel,
   matchesModelFilter,
+  modelDisplayName,
   modelSpeedKey,
+  pickLargestVisionModel,
   resolveAutoLocalModel,
   sortCatalogModels,
   speedMapFromBenchmarks,
@@ -160,21 +164,42 @@ describe("modelCatalog sorting, filtering, pinning, and auto-router", () => {
       })?.id,
     ).toBe("Qwen-Fast-4B.gguf");
 
-    // Vision auto-router prefers Agent/tools-capable vision model over non-tool tiny vision model
+    // Vision auto-router and pickLargestVisionModel prefer biggest local GGUF vision model
     const visionList: CatalogModel[] = [
       sampleModel({
         id: "Qwen2.5-Omni-3B-Q4_K_M.gguf",
         name: "Qwen2.5-Omni-3B-Q4_K_M.gguf",
+        sizeBytes: 2_000_000_000,
         mmprojPath: "mmproj-omni.gguf",
         tags: ["Sees images", "Small and fast"],
       }),
       sampleModel({
+        id: "Agents-A1-4B-Q4_K_M.gguf",
+        name: "Agents-A1-4B-Q4_K_M.gguf",
+        sizeBytes: 2_500_000_000,
+        mmprojPath: "mmproj-a1.gguf",
+        tags: ["Sees images", "Agent/tools"],
+      }),
+      sampleModel({
         id: "gemma-4-12B-agentic.gguf",
         name: "gemma-4-12B-agentic.gguf",
+        displayName: "Gemma 4 12B Vision Agent",
+        sizeBytes: 6_900_000_000,
         mmprojPath: "mmproj-gemma4.gguf",
         tags: ["Sees images", "Agent/tools"],
       }),
+      sampleModel({
+        id: "gemma4:12b",
+        name: "gemma4:12b",
+        provider: "ollama",
+        sizeBytes: 7_500_000_000,
+        mmprojPath: undefined,
+        tags: ["Sees images"],
+      }),
     ];
+    expect(isVisionModel(visionList[0])).toBe(true);
+    expect(isVisionModel(models[0])).toBe(false);
+    expect(pickLargestVisionModel(visionList)?.id).toBe("gemma-4-12B-agentic.gguf");
     expect(
       resolveAutoLocalModel(visionList, [], new Map(), {
         hasImages: true,
@@ -182,6 +207,17 @@ describe("modelCatalog sorting, filtering, pinning, and auto-router", () => {
         planMode: false,
       })?.id,
     ).toBe("gemma-4-12B-agentic.gguf");
+
+    // Fallback to Ollama vision when no local GGUF vision model exists
+    expect(pickLargestVisionModel([visionList[3]])?.id).toBe("gemma4:12b");
+
+    // Custom display names + fallback + filter matching
+    expect(modelDisplayName(visionList[2], true)).toBe("Gemma 4 12B Vision Agent");
+    expect(modelDisplayName(visionList[0], true)).toBe("Qwen2.5-Omni-3B-Q4_K_M");
+    expect(hasCustomDisplayName(visionList[2])).toBe(true);
+    expect(hasCustomDisplayName(visionList[0])).toBe(false);
+    expect(matchesModelFilter(visionList[2], "all", "vision agent")).toBe(true);
+    expect(matchesModelFilter(visionList[2], "all", "agentic.gguf")).toBe(true);
 
     expect(isCloudProvider("local")).toBe(false);
     expect(isCloudProvider("ollama")).toBe(false);

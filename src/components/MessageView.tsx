@@ -4,6 +4,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api, isTauri } from "../api";
 import { formatElapsed, providerLabel, splitToolJson, stripToolJson } from "../lib/chatText";
+import { modelDisplayName } from "../lib/modelCatalog";
 import type { CatalogModel, ChatMessage, CreateOutput, ToolStep } from "../types";
 import { ApplyFileIcon, CheckIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon } from "./Icons";
 import { MeshView } from "./MeshView";
@@ -71,6 +72,12 @@ export function MessageView({
   const [reviseOpen, setReviseOpen] = useState(false);
   const [reviseDraft, setReviseDraft] = useState("");
   const choices = models.filter((model) => model.installed);
+  const msgModel =
+    !user && message.modelId
+      ? models.find((m) => m.id === message.modelId && (!message.provider || m.provider === message.provider)) ??
+        models.find((m) => m.id === message.modelId)
+      : undefined;
+  const shownModelLabel = msgModel ? modelDisplayName(msgModel, true) : message.modelId;
 
   function copy() {
     void navigator.clipboard?.writeText(message.content).then(() => {
@@ -91,9 +98,9 @@ export function MessageView({
 
   return (
     <article className={user ? "msg user" : "msg assistant"}>
-      <div className="who">
+      <div className="who" title={!user && message.modelId ? message.modelId : undefined}>
         {user ? "You" : "Assistant"}
-        {!user && message.modelId ? ` · ${message.modelId}` : ""}
+        {!user && shownModelLabel ? ` · ${shownModelLabel}` : ""}
         {!user && message.provider ? ` · ${providerLabel(message.provider)}` : ""}
       </div>
       <div className={`msg-actions${open ? " open" : ""}`}>
@@ -139,7 +146,7 @@ export function MessageView({
                       value={retryModel}
                       options={[
                         { id: "", label: "Pick a model" },
-                        ...choices.map((model) => ({ id: model.id, label: model.name })),
+                        ...choices.map((model) => ({ id: model.id, label: modelDisplayName(model) })),
                       ]}
                       onChange={setRetryModel}
                     />
