@@ -549,6 +549,57 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .code-file-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .code-file-head strong { font-size: 12px; overflow-wrap: anywhere; }
 .hunk-list { list-style: none; margin: 0; padding: 0; max-height: 140px; overflow: auto; }
+.code-pending-box {
+  border: 1px solid var(--accent);
+  background: var(--bg-elev);
+  border-radius: 10px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.code-pending-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.code-pending-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 132px;
+  overflow: auto;
+}
+.code-pending-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.code-pending-name {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+.code-pending-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  flex-shrink: 0;
+}
 .thread-split.solo .messages-wrap { width: 100%; }
 .library-list { display: flex; flex-direction: column; gap: 10px; max-height: 640px; overflow: auto; font-size: 12px; }
 .create-page .gallery img, .create-page .gallery video { max-width: 100%; border-radius: 10px; }

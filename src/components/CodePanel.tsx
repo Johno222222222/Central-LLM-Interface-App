@@ -25,6 +25,7 @@ export function CodePanel({
   const [edits, setEdits] = useState<CodeProposal[]>([]);
   const [checkpoints, setCheckpoints] = useState<CodeCheckpoint[]>([]);
   const [undoNote, setUndoNote] = useState("");
+  const [busyEdits, setBusyEdits] = useState(false);
 
   async function refreshTree() {
     if (!chat.settings.workspace) {
@@ -118,18 +119,71 @@ export function CodePanel({
     }
   }
 
+  async function openPendingEdit(edit: CodeProposal) {
+    setFile(edit.path);
+    if (!edit.original) {
+      setText("");
+      return;
+    }
+    try {
+      setText(await api.readCodeFile(chat.id, edit.path));
+    } catch {
+      setText(edit.original);
+    }
+  }
+
   async function resolve(edit: CodeProposal, accept: boolean) {
+    if (busyEdits) return;
     const hunks = accept ? edit.hunks.map((_, index) => index) : [];
+    setBusyEdits(true);
     try {
       await api.resolveCodeEdit(chat.id, edit.id, accept, hunks);
       setEdits(await api.listCodeEdits(chat.id));
       setCheckpoints(await api.listCodeCheckpoints(chat.id));
       if (accept) {
         await refreshTree();
-        if (file === edit.path) setText(await api.readCodeFile(chat.id, edit.path));
+        if (file === edit.path) {
+          setText(await api.readCodeFile(chat.id, edit.path));
+        }
+      } else if (file === edit.path && !edit.original) {
+        setFile("");
+        setText("");
       }
     } catch (reason) {
       onError(messageOf(reason));
+    } finally {
+      setBusyEdits(false);
+    }
+  }
+
+  async function resolveAll(accept: boolean) {
+    if (busyEdits || edits.length === 0) return;
+    setBusyEdits(true);
+    try {
+      for (const edit of edits) {
+        const hunks = accept ? edit.hunks.map((_, index) => index) : [];
+        await api.resolveCodeEdit(chat.id, edit.id, accept, hunks);
+      }
+      setEdits(await api.listCodeEdits(chat.id));
+      setCheckpoints(await api.listCodeCheckpoints(chat.id));
+      await refreshTree();
+      if (accept && file) {
+        try {
+          setText(await api.readCodeFile(chat.id, file));
+        } catch {
+          // ignore if selected path was not created
+        }
+      } else if (!accept) {
+        const rejectedSelectedNew = edits.some((edit) => edit.path === file && !edit.original);
+        if (rejectedSelectedNew) {
+          setFile("");
+          setText("");
+        }
+      }
+    } catch (reason) {
+      onError(messageOf(reason));
+    } finally {
+      setBusyEdits(false);
     }
   }
 
@@ -148,7 +202,9 @@ export function CodePanel({
     }
   }
 
-  const active = edits.find((edit) => edit.path === file) ?? edits[0];
+  const displayedPath = file || edits[0]?.path || "";
+  const displayedProposal = edits.find((edit) => edit.path === displayedPath) ?? null;
+  const isNewPendingFile = Boolean(displayedProposal && !displayedProposal.original && (!file || text === ""));
 
   return (
     <aside className="code-panel">
@@ -173,6 +229,14 @@ export function CodePanel({
       </div>
       {undoNote ? <p className="hint">{undoNote}</p> : null}
       <p className="hint">{chat.settings.workspace || "Pick a workspace folder. The model can read it and propose diffs."}</p>
+      <PendingEditsBar
+        edits={edits}
+        selectedPath={displayedPath}
+        busy={busyEdits}
+        onSelect={(edit) => void openPendingEdit(edit)}
+        onResolve={(edit, accept) => void resolve(edit, accept)}
+        onResolveAll={(accept) => void resolveAll(accept)}
+      />
       <div className="code-body">
         <ul className="code-tree">
           {treeNote ? <li className="muted">{treeNote}</li> : null}
@@ -181,22 +245,23 @@ export function CodePanel({
               key={node.path}
               node={node}
               depth={0}
-              selected={file}
+              selected={displayedPath}
               onOpen={(path) => void openFile(path)}
               onToggle={(path) => void toggleDir(path)}
             />
           ))}
         </ul>
         <div className="code-editor">
-          {file ? (
+          {displayedPath ? (
             <FileView
-              path={file}
-              text={text}
-              proposal={active && active.path === file ? active : null}
-              onOpenIde={() => void api.openInEditor(file).catch((reason: unknown) => onError(messageOf(reason)))}
-              onAttach={() => onAttach(file, text.slice(0, 1500))}
-              onAccept={active && active.path === file ? () => void resolve(active, true) : undefined}
-              onReject={active && active.path === file ? () => void resolve(active, false) : undefined}
+              path={displayedPath}
+              text={file ? text : (displayedProposal?.original ?? "")}
+              proposal={displayedProposal}
+              isNewFile={isNewPendingFile}
+              onOpenIde={() => void api.openInEditor(displayedPath).catch((reason: unknown) => onError(messageOf(reason)))}
+              onAttach={() => onAttach(displayedPath, text.slice(0, 1500))}
+              onAccept={displayedProposal ? () => void resolve(displayedProposal, true) : undefined}
+              onReject={displayedProposal ? () => void resolve(displayedProposal, false) : undefined}
             />
           ) : (
             <p className="muted">Click a file to read it.</p>
@@ -207,10 +272,86 @@ export function CodePanel({
   );
 }
 
+export function PendingEditsBar({
+  edits,
+  selectedPath,
+  busy,
+  onSelect,
+  onResolve,
+  onResolveAll,
+}: {
+  edits: CodeProposal[];
+  selectedPath: string;
+  busy: boolean;
+  onSelect: (edit: CodeProposal) => void;
+  onResolve: (edit: CodeProposal, accept: boolean) => void;
+  onResolveAll: (accept: boolean) => void;
+}) {
+  if (edits.length === 0) return null;
+  return (
+    <div className="code-pending-box">
+      <div className="code-pending-head">
+        <strong>Pending edits ({edits.length})</strong>
+        {edits.length > 1 ? (
+          <div className="choice-row">
+            <button
+              type="button"
+              className="primary row-btn"
+              disabled={busy}
+              onClick={() => onResolveAll(true)}
+            >
+              Accept all
+            </button>
+            <button
+              type="button"
+              className="secondary row-btn"
+              disabled={busy}
+              onClick={() => onResolveAll(false)}
+            >
+              Reject all
+            </button>
+          </div>
+        ) : null}
+      </div>
+      <ul className="code-pending-list">
+        {edits.map((edit) => (
+          <li key={edit.id} className="code-pending-row">
+            <button
+              type="button"
+              className={edit.path === selectedPath ? "linkish code-pending-name on" : "linkish code-pending-name"}
+              onClick={() => onSelect(edit)}
+            >
+              <span>{edit.path}</span>
+              {!edit.original ? <span className="code-pending-badge">New</span> : null}
+            </button>
+            <button
+              type="button"
+              className="primary row-btn"
+              disabled={busy}
+              onClick={() => onResolve(edit, true)}
+            >
+              Accept
+            </button>
+            <button
+              type="button"
+              className="secondary row-btn"
+              disabled={busy}
+              onClick={() => onResolve(edit, false)}
+            >
+              Reject
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 function FileView({
   path,
   text,
   proposal,
+  isNewFile,
   onOpenIde,
   onAttach,
   onAccept,
@@ -219,6 +360,7 @@ function FileView({
   path: string;
   text: string;
   proposal: CodeProposal | null;
+  isNewFile?: boolean;
   onOpenIde: () => void;
   onAttach: () => void;
   onAccept?: () => void;
@@ -230,14 +372,21 @@ function FileView({
     <>
       <div className="code-file-head">
         <strong>{path}</strong>
-        <button type="button" className="secondary row-btn" onClick={onOpenIde}>Open in VS Code</button>
-        <button type="button" className="secondary row-btn" onClick={onAttach}>Attach to chat as context</button>
+        {isNewFile ? <span className="code-pending-badge">New file</span> : null}
+        {!isNewFile ? (
+          <>
+            <button type="button" className="secondary row-btn" onClick={onOpenIde}>Open in VS Code</button>
+            <button type="button" className="secondary row-btn" onClick={onAttach}>Attach to chat as context</button>
+          </>
+        ) : null}
         {onAccept ? <button type="button" className="primary row-btn" onClick={onAccept}>Accept</button> : null}
         {onReject ? <button type="button" className="secondary row-btn" onClick={onReject}>Reject</button> : null}
       </div>
       {image ? <p className="hint">This is an image. Open it in VS Code or the Create tab to view it.</p> : null}
       {notice ? <p className="hint">{text}</p> : null}
-      {!image && !notice ? <pre className="code-view">{text || "This file is empty."}</pre> : null}
+      {!image && !notice && !(isNewFile && proposal) ? (
+        <pre className="code-view">{text || "This file is empty."}</pre>
+      ) : null}
       {proposal ? <pre className="code-view">{proposal.diff}</pre> : null}
     </>
   );
