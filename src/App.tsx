@@ -156,7 +156,7 @@ function StudioApp() {
     <div className="app">
       <header className="topnav">
         <div className="brand">
-          <span className="mark" aria-hidden="true" />
+          <img src="/app-logo.png" className="brand-logo" alt="" aria-hidden="true" />
           <strong>Central LLM Studio</strong>
         </div>
         <nav className="topnav-links" aria-label="Main navigation">

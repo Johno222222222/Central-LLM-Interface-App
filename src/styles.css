@@ -167,6 +167,15 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   flex: none;
 }
 
+.brand-logo {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  object-fit: contain;
+  flex: none;
+  display: block;
+}
+
 .brand strong {
   font-size: 13px;
   letter-spacing: -0.02em;
