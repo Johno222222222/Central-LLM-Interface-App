@@ -1,6 +1,6 @@
 [package]
 name = "central-llm-core"
-version = "1.3.2"
+version = "1.3.3"
 edition = "2021"
 description = "Chat, settings, and provider logic for Central LLM Interface App"
 license = "MIT"

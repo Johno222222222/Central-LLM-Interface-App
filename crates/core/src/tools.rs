@@ -945,7 +945,7 @@ pub fn mcp_initialize(id: i64) -> Value {
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "Central LLM Interface App", "version": "1.3.2"}
+            "clientInfo": {"name": "Central LLM Interface App", "version": "1.3.3"}
         }
     })
 }
