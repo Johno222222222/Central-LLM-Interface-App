@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState, type ClipboardEvent, type Dispatch, type DragEvent, type PointerEvent, type RefObject, type SetStateAction } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type Dispatch, type DragEvent, type PointerEvent, type RefObject, type SetStateAction, type WheelEvent } from "react";
 import { api, isTauri, onDesktopSession, onGlobalPttToggle, onSettingsChanged, subscribe } from "../api";
 import { AgentMenu } from "../components/AgentMenu";
 import { ContextLimitModal } from "../components/ContextLimitModal";
 import { DESKTOP_PREVIEW_SHOT, DesktopApproval, DesktopBanner } from "../components/DesktopApproval";
-import { ChatIcon, CodeIcon, DesktopIcon, MicIcon, PaperclipIcon, PlanIcon, PlusIcon, SlidersIcon, VolumeIcon } from "../components/Icons";
+import { ArrowDownIcon, ChatIcon, CodeIcon, DesktopIcon, MicIcon, PaperclipIcon, PlanIcon, PlusIcon, SlidersIcon, VolumeIcon } from "../components/Icons";
 import { KnowledgeMenu } from "../components/KnowledgeMenu";
 import { PersonaMenu } from "../components/PersonaMenu";
 import { contextSteps, mediaUrlForPath, MessageView } from "../components/MessageView";
@@ -14,6 +14,7 @@ import { ModelPicker } from "../components/ModelPicker";
 import { PillSelect } from "../components/PillSelect";
 import { SamplingPopover } from "../components/SamplingPopover";
 import { computeSlashSuggestions, SlashCommandMenu, type SlashSuggestion } from "../components/SlashCommandMenu";
+import { distanceFromBottom, NEAR_BOTTOM_PX, resolveScrollState } from "../lib/autoScroll";
 import { askDelete, deleteAfterYes } from "../lib/confirm";
 import {
   isVisionModel,
@@ -86,6 +87,112 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
   const modelsRef = useRef(models);
   modelsRef.current = models;
   const now = useTicker(Boolean(streamingId));
+  const messagesRef = useRef<HTMLDivElement | null>(null);
+  const messagesStackRef = useRef<HTMLDivElement | null>(null);
+  const autoScrollRef = useRef(true);
+  const programmaticScrollRef = useRef(false);
+  const smoothTimerRef = useRef<number | null>(null);
+  const lastScrollTopRef = useRef(0);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
+    if (smoothTimerRef.current !== null) {
+      window.clearTimeout(smoothTimerRef.current);
+      smoothTimerRef.current = null;
+    }
+    autoScrollRef.current = true;
+    setShowScrollToBottom(false);
+    const el = messagesRef.current;
+    if (!el) return;
+    programmaticScrollRef.current = true;
+    if (behavior === "smooth" && typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      smoothTimerRef.current = window.setTimeout(() => {
+        programmaticScrollRef.current = false;
+        smoothTimerRef.current = null;
+        if (messagesRef.current) {
+          lastScrollTopRef.current = messagesRef.current.scrollTop;
+        }
+      }, 500);
+      return;
+    }
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+    requestAnimationFrame(() => {
+      programmaticScrollRef.current = false;
+    });
+  }, []);
+
+  function handleMessagesWheel(event: WheelEvent<HTMLDivElement>) {
+    if (event.deltaY >= 0) return;
+    if (smoothTimerRef.current !== null) {
+      window.clearTimeout(smoothTimerRef.current);
+      smoothTimerRef.current = null;
+    }
+    programmaticScrollRef.current = false;
+    autoScrollRef.current = false;
+    const el = messagesRef.current;
+    if (el && distanceFromBottom(el) > NEAR_BOTTOM_PX) {
+      setShowScrollToBottom(true);
+    }
+  }
+
+  function handleMessagesScroll() {
+    const el = messagesRef.current;
+    if (!el) return;
+    const next = resolveScrollState({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      autoScroll: autoScrollRef.current,
+      programmatic: programmaticScrollRef.current,
+      lastScrollTop: lastScrollTopRef.current,
+    });
+    autoScrollRef.current = next.autoScroll;
+    setShowScrollToBottom(next.showButton);
+    lastScrollTopRef.current = el.scrollTop;
+  }
+
+  useEffect(() => {
+    const stack = messagesStackRef.current;
+    const viewport = messagesRef.current;
+    if (!stack || !viewport || typeof ResizeObserver === "undefined") {
+      return () => {
+        if (smoothTimerRef.current !== null) {
+          window.clearTimeout(smoothTimerRef.current);
+          smoothTimerRef.current = null;
+        }
+      };
+    }
+    const observer = new ResizeObserver(() => {
+      if (autoScrollRef.current) {
+        scrollToBottom("auto");
+      } else if (messagesRef.current) {
+        setShowScrollToBottom(distanceFromBottom(messagesRef.current) > NEAR_BOTTOM_PX);
+      }
+    });
+    observer.observe(stack);
+    observer.observe(viewport);
+    return () => {
+      observer.disconnect();
+      if (smoothTimerRef.current !== null) {
+        window.clearTimeout(smoothTimerRef.current);
+        smoothTimerRef.current = null;
+      }
+    };
+  }, [scrollToBottom]);
+
+  useLayoutEffect(() => {
+    autoScrollRef.current = true;
+    setShowScrollToBottom(false);
+    scrollToBottom("auto");
+  }, [chatId, scrollToBottom]);
+
+  useEffect(() => {
+    if (autoScrollRef.current) {
+      scrollToBottom("auto");
+    }
+  }, [chat?.messages.length, streamingId, scrollToBottom]);
 
   useEffect(() => {
     let alive = true;
@@ -733,6 +840,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
             messages: edited ? [...kept, edited, started.assistant] : [...current.messages, started.assistant],
           };
         });
+        scrollToBottom("auto");
         return;
       }
       const started = await api.sendMessage(
@@ -754,6 +862,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
         };
         return paint(withMessages, started.assistant.id, buffers.current);
       });
+      scrollToBottom("auto");
       const targetChatId = activeChat.id;
       setChats((list) =>
         list.map((item) => (item.id === targetChatId ? { ...item, title: started.title } : item)),
@@ -1067,6 +1176,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
           messages: [...kept, started.assistant],
         };
       });
+      scrollToBottom("auto");
     } catch (reason) {
       setStreamingId(null);
       setError(messageOf(reason));
@@ -1287,7 +1397,9 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
       </aside>
       <section className="thread">
         <div className={chat?.settings.code ? "thread-split" : "thread-split solo"}>
-        <div className="messages">
+        <div className="messages-wrap">
+        <div className="messages" ref={messagesRef} onScroll={handleMessagesScroll} onWheel={handleMessagesWheel}>
+          <div className="messages-stack" ref={messagesStackRef}>
           {chat && chat.messages.length > 0 ? (
             chat.messages.map((message: ChatMessage) => (
               <MessageView
@@ -1334,6 +1446,27 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
               <p className="muted">Pick a model, then send a message. Paste screenshots with Ctrl+V or drop images here.</p>
             </div>
           )}
+          </div>
+        </div>
+        {showScrollToBottom ? (
+          <button
+            type="button"
+            className={streamingId ? "scroll-bottom-btn streaming" : "scroll-bottom-btn"}
+            aria-label={streamingId ? "Jump to live output" : "Scroll to bottom"}
+            title={streamingId ? "Jump back to live auto-scroll" : "Scroll to bottom"}
+            onClick={() => scrollToBottom("smooth")}
+          >
+            {streamingId ? (
+              <>
+                <span className="scroll-live-dot" aria-hidden="true" />
+                <span>Live</span>
+                <ArrowDownIcon size={14} />
+              </>
+            ) : (
+              <ArrowDownIcon size={16} />
+            )}
+          </button>
+        ) : null}
         </div>
         {chat?.settings.code ? (
           <CodePanel

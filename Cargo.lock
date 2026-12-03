@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "central-llm-core"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "chrono",
  "flate2",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "central-llm-interface"
-version = "1.4.0"
+version = "1.4.2"
 dependencies = [
  "base64 0.22.1",
  "central-llm-core",
