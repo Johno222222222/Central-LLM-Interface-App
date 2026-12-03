@@ -231,6 +231,14 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
             }),
           };
         });
+        if (
+          event.step.status === "done" &&
+          (event.step.name === "code_edit" ||
+            event.step.name === "code_patch" ||
+            event.step.name === "run_comfy_workflow")
+        ) {
+          setCodePanelRevision((n) => n + 1);
+        }
         setPendingApprovals((queue) => {
           let next = queue;
           if (event.step.status === "approval") {

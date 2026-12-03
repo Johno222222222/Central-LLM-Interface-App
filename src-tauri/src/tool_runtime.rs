@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -324,7 +324,7 @@ async fn run_comfy_workflow_tool(
             preview: None,
         };
     }
-    let (workflow, fallback_hint, project_subfolder, latest_chat_image) = {
+    let (all_workflows, workflow, fallback_hint, project_subfolder, workspace_dir, latest_chat_image) = {
         let state = app.state::<AppState>();
         let Ok(store) = state.store.lock() else {
             return ToolExecution {
@@ -346,11 +346,24 @@ async fn run_comfy_workflow_tool(
             String::new()
         };
         let chat = store.get_chat(chat_id).ok();
-        let project_subfolder = chat
+        let project = chat
             .as_ref()
-            .and_then(|c| store.get_project(&c.project_id).ok().flatten())
-            .map(|proj| proj.comfy_subfolder)
+            .and_then(|c| store.get_project(&c.project_id).ok().flatten());
+        let project_subfolder = project
+            .as_ref()
+            .map(|proj| proj.comfy_subfolder.clone())
             .unwrap_or_default();
+        let workspace_dir = chat
+            .as_ref()
+            .map(|c| c.settings.workspace.trim().to_string())
+            .filter(|p| !p.is_empty() && Path::new(p).is_dir())
+            .or_else(|| {
+                project
+                    .as_ref()
+                    .map(|p| p.workspace.trim().to_string())
+                    .filter(|p| !p.is_empty() && Path::new(p).is_dir())
+            })
+            .map(PathBuf::from);
         let latest_chat_image = chat.and_then(|c| {
             c.messages.iter().rev().find_map(|msg| {
                 msg.attachments.iter().rev().find_map(|att| {
@@ -363,7 +376,14 @@ async fn run_comfy_workflow_tool(
                 })
             })
         });
-        (found, hint, project_subfolder, latest_chat_image)
+        (
+            workflows,
+            found,
+            hint,
+            project_subfolder,
+            workspace_dir,
+            latest_chat_image,
+        )
     };
     let Some(workflow) = workflow else {
         let suffix = if fallback_hint.is_empty() {
@@ -384,6 +404,12 @@ async fn run_comfy_workflow_tool(
         .max(1);
     let normalized_args =
         normalize_comfy_tool_args(&workflow, args, latest_chat_image.as_deref());
+    if let Err(reason) = validate_comfy_image_requirement(&workflow, &normalized_args, &all_workflows) {
+        return ToolExecution {
+            text: reason,
+            preview: None,
+        };
+    }
     let overrides: Vec<InputValue> =
         central_llm_core::build_comfy_tool_overrides(&workflow, &normalized_args, Some(random_seed));
 
@@ -422,12 +448,22 @@ async fn run_comfy_workflow_tool(
                 .iter()
                 .map(|o| format!("{} ({}) -> {}", o.filename, o.kind, o.path))
                 .collect();
-            let text = format!(
+            let mut text = format!(
                 "ComfyUI workflow \"{}\" finished and produced {} output(s):\n{}",
                 workflow.name,
                 run.outputs.len(),
                 paths.join("\n")
             );
+            if let Some(ws) = workspace_dir.as_deref() {
+                let mirrored = mirror_comfy_outputs_to_workspace(ws, subfolder, &run.outputs);
+                if !mirrored.is_empty() {
+                    let mirror_lines: Vec<String> = mirrored
+                        .iter()
+                        .map(|(rel, full)| format!("{rel} -> {}", full.display()))
+                        .collect();
+                    text.push_str(&format!("\n\nSaved to workspace:\n{}", mirror_lines.join("\n")));
+                }
+            }
             ToolExecution {
                 text,
                 preview: Some(preview_json),
@@ -1262,6 +1298,13 @@ fn truncate(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn comfy_workflow_needs_image(workflow: &central_llm_core::StoredWorkflow) -> bool {
+    matches!(
+        workflow.sub_mode.to_ascii_lowercase().as_str(),
+        "edit" | "cutout" | "upscale" | "pose" | "mesh" | "splat"
+    ) || workflow.inputs.iter().any(|input| input.kind == "image")
+}
+
 fn normalize_comfy_tool_args(
     workflow: &central_llm_core::StoredWorkflow,
     args: &Value,
@@ -1272,19 +1315,24 @@ fn normalize_comfy_tool_args(
         map.remove("input_file");
         return Value::Object(map);
     }
-    let needs_image = matches!(
-        workflow.sub_mode.to_ascii_lowercase().as_str(),
-        "edit" | "cutout" | "upscale" | "pose" | "mesh" | "splat"
-    ) || workflow.inputs.iter().any(|input| input.kind == "image");
-    if needs_image {
+    if comfy_workflow_needs_image(workflow) {
         let current = map
             .get("input_file")
             .and_then(|value| value.as_str())
             .map(str::trim)
             .unwrap_or("");
-        let current_exists = !current.is_empty() && Path::new(current).exists();
+        let current_exists = !current.is_empty() && Path::new(current).is_file();
         if !current_exists {
-            if let Some(attached) = latest_chat_image.map(str::trim).filter(|p| !p.is_empty()) {
+            let fallback_key_path = ["image", "image_path"].iter().find_map(|key| {
+                map.get(*key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty() && Path::new(p).is_file())
+                    .map(str::to_string)
+            });
+            if let Some(alt_path) = fallback_key_path {
+                map.insert("input_file".into(), Value::String(alt_path));
+            } else if let Some(attached) = latest_chat_image.map(str::trim).filter(|p| !p.is_empty()) {
                 if Path::new(attached).exists() {
                     map.insert("input_file".into(), Value::String(attached.to_string()));
                 }
@@ -1292,6 +1340,141 @@ fn normalize_comfy_tool_args(
         }
     }
     Value::Object(map)
+}
+
+fn validate_comfy_image_requirement(
+    workflow: &central_llm_core::StoredWorkflow,
+    normalized_args: &Value,
+    all_workflows: &[central_llm_core::StoredWorkflow],
+) -> Result<(), String> {
+    if !comfy_workflow_needs_image(workflow) {
+        return Ok(());
+    }
+    let has_valid_input = normalized_args
+        .get("input_file")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|p| !p.is_empty() && Path::new(p).is_file());
+    if has_valid_input {
+        return Ok(());
+    }
+    let gen_suggestion = all_workflows
+        .iter()
+        .enumerate()
+        .find(|(_, wf)| {
+            wf.kind.eq_ignore_ascii_case(&workflow.kind)
+                && wf.sub_mode.eq_ignore_ascii_case("generate")
+        })
+        .or_else(|| {
+            all_workflows
+                .iter()
+                .enumerate()
+                .find(|(_, wf)| wf.sub_mode.eq_ignore_ascii_case("generate"))
+        });
+    let guidance = match gen_suggestion {
+        Some((idx, gen_wf)) => {
+            let one_based = idx + 1;
+            format!(
+                "To generate a new image from text alone, call [{one_based}] \"{}\" (`workflow=\"{one_based}\"`).",
+                gen_wf.name
+            )
+        }
+        None => "Pass a Text-to-Image (`generate`) workflow instead of an image-editing workflow."
+            .to_string(),
+    };
+    Err(format!(
+        "Workflow \"{}\" ({}/{}) requires an existing `input_file` image path, and no image is attached to this chat. Do not run it without a real input image. Pass a valid local `input_file`, or choose a generation workflow. {guidance}",
+        workflow.name, workflow.kind, workflow.sub_mode
+    ))
+}
+
+fn sanitize_path_component(segment: &str) -> String {
+    segment
+        .trim()
+        .chars()
+        .map(|ch| match ch {
+            ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => ch,
+        })
+        .collect::<String>()
+        .trim_matches('.')
+        .trim()
+        .to_string()
+}
+
+fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("output");
+    let ext = Path::new(filename).extension().and_then(|s| s.to_str());
+    for n in 2..=9999 {
+        let next_name = match ext {
+            Some(ext) if !ext.is_empty() => format!("{stem}-{n}.{ext}"),
+            _ => format!("{stem}-{n}"),
+        };
+        let next = dir.join(next_name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
+fn mirror_comfy_outputs_to_workspace(
+    workspace: &Path,
+    subfolder: Option<&str>,
+    outputs: &[central_llm_core::CreateOutput],
+) -> Vec<(String, PathBuf)> {
+    if !workspace.is_dir() || outputs.is_empty() {
+        return Vec::new();
+    }
+    let mut dest_dir = workspace.join("Art_Assets");
+    if let Some(sub) = subfolder {
+        for raw_seg in sub.split(['/', '\\']) {
+            let trimmed = raw_seg.trim();
+            if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.ends_with(':') {
+                continue;
+            }
+            let clean = sanitize_path_component(trimmed);
+            if !clean.is_empty() {
+                dest_dir.push(clean);
+            }
+        }
+    }
+    if std::fs::create_dir_all(&dest_dir).is_err() {
+        return Vec::new();
+    }
+    let mut saved = Vec::new();
+    for output in outputs {
+        let src = Path::new(&output.path);
+        if !src.is_file() {
+            continue;
+        }
+        let base_name = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(output.filename.as_str());
+        let clean_name = sanitize_path_component(base_name);
+        if clean_name.is_empty() {
+            continue;
+        }
+        let dest = unique_dest_path(&dest_dir, &clean_name);
+        if std::fs::copy(src, &dest).is_ok() {
+            let rel = dest
+                .strip_prefix(workspace)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| clean_name);
+            saved.push((rel, dest));
+        }
+    }
+    saved
 }
 
 #[cfg(test)]
@@ -1360,6 +1543,73 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&temp_img);
+    }
+
+    #[test]
+    fn validate_comfy_image_requirement_blocks_edit_without_image_and_suggests_t2i() {
+        let mut t2i = test_wf("generate", false);
+        t2i.name = "Image-Qwen 2.1 Turbo (Text-to-Image)".into();
+        let mut edit = test_wf("edit", true);
+        edit.name = "Image-Qwen 2.1 Turbo (Image Edit)".into();
+        let catalog = vec![t2i.clone(), edit.clone()];
+
+        assert!(validate_comfy_image_requirement(&t2i, &json!({"workflow": "1", "prompt": "city"}), &catalog).is_ok());
+
+        let err = validate_comfy_image_requirement(
+            &edit,
+            &json!({"workflow": "2", "prompt": "manga page 1"}),
+            &catalog,
+        )
+        .unwrap_err();
+        assert!(err.contains("requires an existing `input_file`"));
+        assert!(err.contains("[1] \"Image-Qwen 2.1 Turbo (Text-to-Image)\""));
+
+        let temp_img = std::env::temp_dir().join(format!("cllm-comfy-req-{}.png", std::process::id()));
+        std::fs::write(&temp_img, b"png").unwrap();
+        assert!(validate_comfy_image_requirement(
+            &edit,
+            &json!({"workflow": "2", "input_file": temp_img.to_string_lossy()}),
+            &catalog,
+        )
+        .is_ok());
+        let _ = std::fs::remove_file(&temp_img);
+    }
+
+    #[test]
+    fn mirror_comfy_outputs_copies_into_workspace_sanitizes_subfolder_and_avoids_overwrite() {
+        let root = std::env::temp_dir().join(format!("cllm-mirror-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let src_dir = root.join("src");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let src_img = src_dir.join("Qwen_001.png");
+        std::fs::write(&src_img, b"png-1").unwrap();
+        let out = central_llm_core::CreateOutput {
+            filename: "Qwen_001.png".into(),
+            kind: "image".into(),
+            path: src_img.to_string_lossy().into_owned(),
+            subfolder: String::new(),
+            folder_type: "output".into(),
+            node_id: "1".into(),
+            class_type: "SaveImage".into(),
+            preview: false,
+        };
+
+        let first = mirror_comfy_outputs_to_workspace(&ws, Some("../rough_sketches"), &[out.clone()]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, "Art_Assets/rough_sketches/Qwen_001.png");
+        assert!(first[0].1.starts_with(ws.join("Art_Assets").join("rough_sketches")));
+
+        std::fs::write(&src_img, b"png-2").unwrap();
+        let second = mirror_comfy_outputs_to_workspace(&ws, Some("rough_sketches"), &[out]);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].0, "Art_Assets/rough_sketches/Qwen_001-2.png");
+        assert_eq!(std::fs::read(&first[0].1).unwrap(), b"png-1");
+        assert_eq!(std::fs::read(&second[0].1).unwrap(), b"png-2");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

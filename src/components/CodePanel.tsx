@@ -26,6 +26,17 @@ export function CodePanel({
   const [checkpoints, setCheckpoints] = useState<CodeCheckpoint[]>([]);
   const [undoNote, setUndoNote] = useState("");
 
+  async function refreshTree() {
+    if (!chat.settings.workspace) {
+      setTree([]);
+      setTreeNote("");
+      return;
+    }
+    const entries = await api.listCodeTree(chat.id, "");
+    setTree(entries.map((entry) => ({ ...entry })));
+    setTreeNote("");
+  }
+
   useEffect(() => {
     if (!chat.settings.workspace) {
       setTree([]);
@@ -113,7 +124,10 @@ export function CodePanel({
       await api.resolveCodeEdit(chat.id, edit.id, accept, hunks);
       setEdits(await api.listCodeEdits(chat.id));
       setCheckpoints(await api.listCodeCheckpoints(chat.id));
-      if (accept && file === edit.path) setText(await api.readCodeFile(chat.id, edit.path));
+      if (accept) {
+        await refreshTree();
+        if (file === edit.path) setText(await api.readCodeFile(chat.id, edit.path));
+      }
     } catch (reason) {
       onError(messageOf(reason));
     }
@@ -125,6 +139,7 @@ export function CodePanel({
       setUndoNote(msg);
       const next = await api.listCodeCheckpoints(chat.id);
       setCheckpoints(next);
+      await refreshTree();
       if (file) {
         setText(await api.readCodeFile(chat.id, file));
       }

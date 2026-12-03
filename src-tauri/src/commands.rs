@@ -1365,10 +1365,11 @@ async fn run_stream(
     let mut force_answer = false;
     let mut json_tool_retries = 0u8;
     let halt = Arc::new(AtomicBool::new(false));
+    let configured_cap = settings.agent_step_cap.clamp(1, 100) as usize;
     let step_cap = if request.settings.code {
-        MAX_TOOL_STEPS
+        configured_cap.max(MAX_TOOL_STEPS)
     } else {
-        settings.agent_step_cap.clamp(1, 100) as usize
+        configured_cap
     };
     for _ in 0..step_cap {
         if flag.load(Ordering::Relaxed) {

@@ -11,7 +11,7 @@ use crate::ToolToggles;
 pub const BRAVE_SEARCH_ACCOUNT: &str = "web-search";
 pub const MAX_TOOL_ROUNDS: u32 = 12;
 pub const MAX_TOOL_STEPS: usize = 12;
-pub const ALREADY_READ: &str = "You already read this; its content is above. Answer now or read a different file.";
+pub const ALREADY_READ: &str = "You already ran this exact tool call; its result is above. Continue with a different step or answer the user now.";
 pub const STEP_LIMIT_REACHED: &str = "Tool step limit reached. Answer now from what you already have. Do not call another tool.";
 
 #[derive(Debug, Clone, PartialEq)]

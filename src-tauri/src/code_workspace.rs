@@ -84,27 +84,63 @@ pub fn outline_workspace_file(root: &Path, relative: &str) -> String {
     extract_code_outline(relative, &text)
 }
 
-pub fn propose_edit(app: &AppHandle, chat_id: &str, root: &Path, relative: &str, content: &str) -> String {
-    let path = match workspace_file(root, relative) {
-        Ok(path) => path,
-        Err(error) => return error,
-    };
+pub fn build_code_proposal(root: &Path, relative: &str, content: &str) -> Result<CodeProposal, String> {
+    let path = workspace_file(root, relative)?;
     if path.is_dir() {
-        return "Choose a file, not a folder.".into();
+        return Err("Choose a file, not a folder.".into());
+    }
+    if let Some(ext) = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+    {
+        if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "pdf") {
+            let rel_clean = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let suggested = path
+                .with_extension("md")
+                .strip_prefix(root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| format!("{rel_clean}.md"));
+            return Err(format!(
+                "Cannot write binary format '.{ext}' with code_edit because it writes plain text. Use a Markdown (.md) or text (.txt) file instead (for example '{suggested}')."
+            ));
+        }
     }
     let original = fs::read_to_string(&path).unwrap_or_default();
     if original == content {
-        return "That file already has those contents.".into();
+        return Err("That file already has those contents.".into());
     }
-    let display = relative.trim().trim_start_matches(['/', '\\']);
-    let (diff, hunks) = unified_diff(display, &original, content);
-    let proposal = CodeProposal {
+    let display = path
+        .strip_prefix(root)
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| {
+            relative
+                .trim()
+                .trim_start_matches(['/', '\\'])
+                .replace('\\', "/")
+        });
+    if display.is_empty() {
+        return Err("Choose a file, not a folder.".into());
+    }
+    let (diff, hunks) = unified_diff(&display, &original, content);
+    Ok(CodeProposal {
         id: central_llm_core::new_bench_id(),
-        path: display.to_string(),
+        path: display,
         diff,
         hunks: hunks.into_iter().map(store_hunk).collect(),
         original,
         proposed: content.to_string(),
+    })
+}
+
+pub fn propose_edit(app: &AppHandle, chat_id: &str, root: &Path, relative: &str, content: &str) -> String {
+    let proposal = match build_code_proposal(root, relative, content) {
+        Ok(proposal) => proposal,
+        Err(error) => return error,
     };
     if let Err(error) = write_proposal(app, chat_id, &proposal) {
         return error;
@@ -229,8 +265,12 @@ pub fn project_brief(root: &Path, budget_chars: usize) -> String {
         }
     }
     text.push_str("Tree:\n");
-    text.push_str(&tree.join("\n"));
-    text.push_str("\n");
+    if tree.is_empty() {
+        text.push_str("(empty workspace — no files exist yet; do not call code_list repeatedly)\n");
+    } else {
+        text.push_str(&tree.join("\n"));
+        text.push('\n');
+    }
     for path in files {
         if text.len() >= budget_chars {
             text.push_str("\n…more files were left out so this fits the context. Call code_read with any path listed in Tree: above to inspect files past the excerpt cutoff.\n");
@@ -854,6 +894,35 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "fn v1() {}\n");
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&cp_dir);
+    }
+
+    #[test]
+    fn build_code_proposal_rejects_binary_docs_and_normalizes_in_workspace_absolute_paths() {
+        let dir = std::env::temp_dir().join(format!("cllm-prop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let docx_err = build_code_proposal(
+            &dir,
+            "Chapter 00/PILOT/Script.docx",
+            "# Chapter 00\n",
+        )
+        .unwrap_err();
+        assert!(docx_err.contains(".docx"));
+        assert!(docx_err.contains("Chapter 00/PILOT/Script.md"));
+
+        let abs_md = dir.join("Chapter 00").join("PILOT").join("Script.md");
+        let proposal = build_code_proposal(
+            &dir,
+            &abs_md.to_string_lossy(),
+            "# Chapter 00\n",
+        )
+        .unwrap();
+        assert_eq!(proposal.path, "Chapter 00/PILOT/Script.md");
+
+        let brief = project_brief(&dir, 4_000);
+        assert!(brief.contains("empty workspace"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

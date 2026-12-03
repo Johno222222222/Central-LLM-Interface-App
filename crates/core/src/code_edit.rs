@@ -16,18 +16,75 @@ pub struct DiffHunk {
 }
 
 pub fn workspace_file(root: &Path, relative: &str) -> Result<PathBuf, String> {
-    let relative = relative.trim().trim_start_matches(['/', '\\']);
-    if relative.is_empty() {
+    let raw = relative.trim();
+    if raw.is_empty() || matches!(raw, "." | "./" | ".\\") {
         return Ok(root.to_path_buf());
     }
-    if relative.contains("..") || Path::new(relative).is_absolute() {
-        return Err("Stay inside the workspace.".into());
+    let stay_inside_err = || {
+        "Stay inside the workspace. Pass a path relative to the workspace root (e.g. \"README.md\" or \".\").".to_string()
+    };
+    let looks_rooted = raw.starts_with('/')
+        || raw.starts_with('\\')
+        || is_windows_drive_path(raw)
+        || Path::new(raw).is_absolute();
+    if looks_rooted {
+        let root_str = root.to_string_lossy();
+        let root_segs = split_path_segments(&root_str);
+        let raw_segs = split_path_segments(raw);
+        if raw_segs.iter().any(|seg| *seg == "..") {
+            return Err(stay_inside_err());
+        }
+        let prefix_matches = !root_segs.is_empty()
+            && raw_segs.len() >= root_segs.len()
+            && raw_segs[..root_segs.len()]
+                .iter()
+                .zip(root_segs.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b));
+        if !prefix_matches || !crate::paths_contain(&root_str, raw) {
+            return Err(stay_inside_err());
+        }
+        let mut full = root.to_path_buf();
+        for seg in &raw_segs[root_segs.len()..] {
+            if *seg != "." {
+                full.push(seg);
+            }
+        }
+        if !crate::path_is_inside(root, &full) {
+            return Err(stay_inside_err());
+        }
+        return Ok(full);
     }
-    let full = root.join(relative);
+    let rel_trimmed = raw.trim_start_matches(['/', '\\']);
+    let mut full = root.to_path_buf();
+    for seg in rel_trimmed.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(stay_inside_err());
+        }
+        full.push(seg);
+    }
     if !crate::path_is_inside(root, &full) {
         return Err("That path is outside the workspace.".into());
     }
     Ok(full)
+}
+
+fn is_windows_drive_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn split_path_segments(raw: &str) -> Vec<&str> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("\\\\?\\")
+        .unwrap_or_else(|| raw.trim());
+    trimmed
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty())
+        .collect()
 }
 
 pub fn unified_diff(path: &str, old: &str, new: &str) -> (String, Vec<DiffHunk>) {
@@ -380,7 +437,23 @@ mod tests {
     fn a_relative_path_stays_in_the_workspace() {
         let root = Path::new("/work");
         assert!(workspace_file(root, "../secret").is_err());
-        assert_eq!(workspace_file(root, "src/main.rs").unwrap(), PathBuf::from("/work/src/main.rs"));
+        assert_eq!(workspace_file(root, ".").unwrap(), root);
+        assert_eq!(workspace_file(root, "src/main.rs").unwrap(), PathBuf::from("/work").join("src").join("main.rs"));
+        assert_eq!(workspace_file(root, "/work/src/main.rs").unwrap(), PathBuf::from("/work").join("src").join("main.rs"));
+        assert!(workspace_file(root, "/etc/passwd").is_err());
+
+        let win_root = Path::new(r"C:\Users\borna\Desktop\Manga concept");
+        assert_eq!(workspace_file(win_root, r"C:\Users\borna\Desktop\Manga concept").unwrap(), win_root);
+        assert_eq!(
+            workspace_file(win_root, r"c:/users/borna/desktop/manga concept/").unwrap(),
+            win_root
+        );
+        assert_eq!(
+            workspace_file(win_root, r"C:\Users\borna\Desktop\Manga concept\Chapter 00\Script.md").unwrap(),
+            win_root.join("Chapter 00").join("Script.md")
+        );
+        assert!(workspace_file(win_root, r"C:\Users\borna\Desktop\Manga concept 2\secret.md").is_err());
+        assert!(workspace_file(win_root, r"C:\Windows\System32\cmd.exe").is_err());
     }
 
     #[test]
