@@ -832,7 +832,7 @@ pub fn tool_guidance(approved_folders: &[String], include_app: bool) -> String {
 
 pub fn comfy_tool_guidance(has_run: bool) -> &'static str {
     if has_run {
-        "ComfyUI workflows are already imported inside this app. When asked to list or run a ComfyUI workflow (image, video, music, or 3D), call list_comfy_workflows first and then call run_comfy_workflow using the workflow's 1-based index (e.g. \"1\") or exact name plus a top-level prompt field. Never use shell or PowerShell to search disk for workflow JSON files."
+        "ComfyUI workflows are already imported inside this app. When asked to generate images/audio/video/3D, call list_comfy_workflows first, then call run_comfy_workflow with the workflow 1-based index (e.g. \"5\") and a concise top-level prompt. If asked for multiple variations (e.g. 5 designs), call run_comfy_workflow one clean short JSON call per step and omit input_file unless explicitly editing an existing image file path. Never use shell or PowerShell to search disk for workflow JSON files."
     } else {
         "ComfyUI workflows are already imported inside this app. Call list_comfy_workflows to inspect real workflow indices, names, and inputs; do not use shell or scripts to search disk for workflow files."
     }
@@ -871,7 +871,7 @@ pub fn mcp_initialize(id: i64) -> Value {
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "Central LLM Interface App", "version": "1.3.0"}
+            "clientInfo": {"name": "Central LLM Interface App", "version": "1.3.1"}
         }
     })
 }

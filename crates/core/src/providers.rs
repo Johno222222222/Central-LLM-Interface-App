@@ -175,14 +175,22 @@ fn openai_body(request: &CompletionRequest) -> Value {
         } else {
             json!("none")
         };
-        // Keep a local model from looping the same sentence until max tokens.
-        body["repeat_penalty"] = json!(1.1);
-        body["frequency_penalty"] = json!(0.4);
-        body["presence_penalty"] = json!(0.2);
-        body["dry_multiplier"] = json!(0.8);
-        body["dry_base"] = json!(1.75);
-        body["dry_allowed_length"] = json!(2);
-        body["dry_penalty_last_n"] = json!(256);
+        if !request.tools.is_empty() {
+            // Keep tool-calling JSON syntax clean: aggressive DRY/frequency penalties corrupt quotes and colons into backticks.
+            body["repeat_penalty"] = json!(1.03);
+            body["frequency_penalty"] = json!(0.0);
+            body["presence_penalty"] = json!(0.0);
+            body["dry_multiplier"] = json!(0.0);
+        } else {
+            // Keep a local text-only model from looping the same sentence until max tokens.
+            body["repeat_penalty"] = json!(1.1);
+            body["frequency_penalty"] = json!(0.4);
+            body["presence_penalty"] = json!(0.2);
+            body["dry_multiplier"] = json!(0.8);
+            body["dry_base"] = json!(1.75);
+            body["dry_allowed_length"] = json!(2);
+            body["dry_penalty_last_n"] = json!(256);
+        }
     } else if request.settings.think {
         body["reasoning_effort"] = json!(request.settings.effort.api_value());
     }
@@ -382,48 +390,64 @@ fn merge_custom(body: &mut Value, settings: &ChatSettings, locked: &[&str]) {
 }
 
 fn openai_messages(messages: &[OutgoingMessage]) -> Value {
-    let items = messages
-        .iter()
-        .map(|message| {
-            if message.role == "tool" {
-                return json!({
-                    "role": "tool",
-                    "tool_call_id": message.tool_call_id.clone().unwrap_or_default(),
-                    "content": message.content,
-                });
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut non_system = Vec::new();
+    for message in messages {
+        if message.role == "system" {
+            let trimmed = message.content.trim();
+            if !trimmed.is_empty() {
+                system_parts.push(trimmed.to_string());
             }
-            if !message.tool_calls.is_empty() {
-                return json!({
-                    "role": "assistant",
-                    "content": message.content,
-                    "tool_calls": message.tool_calls.iter().map(|call| json!({
-                        "id": call.id,
-                        "type": "function",
-                        "function": {"name": call.name, "arguments": call.arguments}
-                    })).collect::<Vec<_>>()
-                });
+            continue;
+        }
+        if message.role == "tool" {
+            non_system.push(json!({
+                "role": "tool",
+                "tool_call_id": message.tool_call_id.clone().unwrap_or_default(),
+                "content": message.content,
+            }));
+            continue;
+        }
+        if !message.tool_calls.is_empty() {
+            non_system.push(json!({
+                "role": "assistant",
+                "content": message.content,
+                "tool_calls": message.tool_calls.iter().map(|call| json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": call.arguments}
+                })).collect::<Vec<_>>()
+            }));
+            continue;
+        }
+        if message.images.is_empty() {
+            non_system.push(json!({
+                "role": message.role,
+                "content": message.content,
+            }));
+        } else {
+            let mut parts = Vec::new();
+            if !message.content.is_empty() {
+                parts.push(json!({"type": "text", "text": message.content}));
             }
-            if message.images.is_empty() {
-                json!({
-                    "role": message.role,
-                    "content": message.content,
-                })
-            } else {
-                let mut parts = Vec::new();
-                if !message.content.is_empty() {
-                    parts.push(json!({"type": "text", "text": message.content}));
-                }
-                for image in &message.images {
-                    let url = format!("data:{};base64,{}", image.mime, image.data_base64);
-                    parts.push(json!({
-                        "type": "image_url",
-                        "image_url": {"url": url}
-                    }));
-                }
-                json!({"role": message.role, "content": parts})
+            for image in &message.images {
+                let url = format!("data:{};base64,{}", image.mime, image.data_base64);
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": {"url": url}
+                }));
             }
-        })
-        .collect::<Vec<_>>();
+            non_system.push(json!({"role": message.role, "content": parts}));
+        }
+    }
+    let mut items = Vec::with_capacity(non_system.len() + 1);
+    if !system_parts.is_empty() {
+        items.push(json!({
+            "role": "system",
+            "content": system_parts.join("\n\n"),
+        }));
+    }
+    items.extend(non_system);
     Value::Array(items)
 }
 
@@ -1078,5 +1102,39 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("Ollama is not running"), "{error}");
+    }
+
+    #[test]
+    fn openai_messages_merges_multiple_system_messages_into_single_leading_message() {
+        let mut request = text_request(ProviderId::Local);
+        request.messages = vec![
+            OutgoingMessage::text("system", "First system rule."),
+            OutgoingMessage::text("user", "Hello"),
+            OutgoingMessage::text("system", "Trailing system note."),
+            OutgoingMessage::text("assistant", "Hi there"),
+        ];
+        let body = build_body(&request);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "system");
+        assert!(msgs[0]["content"].as_str().unwrap().contains("First system rule."));
+        assert!(msgs[0]["content"].as_str().unwrap().contains("Trailing system note."));
+        assert_eq!(
+            msgs.iter().filter(|m| m["role"] == "system").count(),
+            1,
+            "All system messages must be merged at index 0"
+        );
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[2]["role"], "assistant");
+    }
+
+    #[test]
+    fn local_tool_calls_disable_aggressive_dry_and_frequency_penalties() {
+        let mut request = text_request(ProviderId::Local);
+        request.tools = crate::comfy_tools();
+        let body = build_body(&request);
+        assert_eq!(body["repeat_penalty"], 1.03);
+        assert_eq!(body["frequency_penalty"], 0.0);
+        assert_eq!(body["presence_penalty"], 0.0);
+        assert_eq!(body["dry_multiplier"], 0.0);
     }
 }

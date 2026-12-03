@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { BenchResult, BenchWinner, CatalogModel } from "../types";
 import {
+  isCloudProvider,
   matchesModelFilter,
   modelSpeedKey,
   resolveAutoLocalModel,
@@ -158,5 +159,33 @@ describe("modelCatalog sorting, filtering, pinning, and auto-router", () => {
         planMode: false,
       })?.id,
     ).toBe("Qwen-Fast-4B.gguf");
+
+    // Vision auto-router prefers Agent/tools-capable vision model over non-tool tiny vision model
+    const visionList: CatalogModel[] = [
+      sampleModel({
+        id: "Qwen2.5-Omni-3B-Q4_K_M.gguf",
+        name: "Qwen2.5-Omni-3B-Q4_K_M.gguf",
+        mmprojPath: "mmproj-omni.gguf",
+        tags: ["Sees images", "Small and fast"],
+      }),
+      sampleModel({
+        id: "gemma-4-12B-agentic.gguf",
+        name: "gemma-4-12B-agentic.gguf",
+        mmprojPath: "mmproj-gemma4.gguf",
+        tags: ["Sees images", "Agent/tools"],
+      }),
+    ];
+    expect(
+      resolveAutoLocalModel(visionList, [], new Map(), {
+        hasImages: true,
+        codeMode: false,
+        planMode: false,
+      })?.id,
+    ).toBe("gemma-4-12B-agentic.gguf");
+
+    expect(isCloudProvider("local")).toBe(false);
+    expect(isCloudProvider("ollama")).toBe(false);
+    expect(isCloudProvider("openai")).toBe(true);
+    expect(isCloudProvider("ollama-cloud")).toBe(true);
   });
 });

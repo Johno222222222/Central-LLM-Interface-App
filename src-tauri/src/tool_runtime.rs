@@ -289,7 +289,7 @@ fn list_comfy_workflows_tool(app: &AppHandle) -> String {
             let inputs: Vec<String> = visible
                 .into_iter()
                 .map(|input| format!("{} ({})", input.label, input.kind))
-                .take(8)
+                .take(4)
                 .collect();
             json!({
                 "index": idx + 1,

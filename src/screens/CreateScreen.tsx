@@ -68,7 +68,7 @@ function isLocalPath(path: string): boolean {
   return /^[a-zA-Z]:[\\/]/.test(path) || path.startsWith("\\\\") || (path.startsWith("/") && !path.startsWith("//"));
 }
 
-export function CreateScreen() {
+export function CreateScreen({ active = true }: { active?: boolean } = {}) {
   const [kind, setKind] = useState<CreateKind>(() => {
     const saved = localStorage.getItem("create-kind");
     if (saved === "image" || saved === "video" || saved === "music" || saved === "3d") return saved;
@@ -94,7 +94,6 @@ export function CreateScreen() {
   const [livePreview, setLivePreview] = useState("");
   const [inputDir, setInputDir] = useState("");
   const [comfyOrigin, setComfyOrigin] = useState("http://127.0.0.1:8188");
-  const [compare, setCompare] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState("");
   const selected = workflows.find((item) => item.id === selectedId) ?? null;
@@ -108,6 +107,11 @@ export function CreateScreen() {
     localStorage.setItem("create-kind", kind);
     setSubMode("all");
   }, [kind]);
+
+  useEffect(() => {
+    if (!active) return;
+    void api.comfyStatus().then(setStatus).catch(() => undefined);
+  }, [active]);
 
   useEffect(() => {
     void refresh();
@@ -140,7 +144,6 @@ export function CreateScreen() {
   }
 
   function choose(workflow: StoredWorkflow) {
-    setCompare(false);
     setOutputs([]);
     setShown(0);
     setLivePreview("");
@@ -214,6 +217,7 @@ export function CreateScreen() {
       setShown(0);
       setLivePreview("");
       setProgress("Create finished.");
+      void api.comfyStatus().then(setStatus).catch(() => undefined);
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : String(reason);
       setNotice(message);
@@ -325,32 +329,57 @@ export function CreateScreen() {
             ))}
           </div>
         </div>
-        <SourcePreview
-          source={source}
-          compare={compare}
-          onCompare={() => source?.path && setCompare((value) => !value)}
-        />
       </div>
-      <section className="viewport" aria-label="Latest output">
-        <div className={compare && source?.path && viewport ? "viewport-compare" : "viewport-stage"}>
-          {compare && source?.path ? (
-            <figure>
-              <SafeMedia path={source.path} fallbackPath={source.localPath} kind={source.kind} busy={false} alt={source.name} compact />
-              <figcaption>Source · {source.name}</figcaption>
-            </figure>
-          ) : null}
-          {viewport ? (
-            <SafeMedia
-              path={viewport.path}
-              kind={(viewport.kind === "video" || viewport.kind === "audio" || viewport.kind === "3d" ? viewport.kind : "image")}
-              busy={busy}
-              alt={viewport.filename}
-              mesh={viewport.kind === "3d"}
-              filename={viewport.filename}
-            />
-          ) : live ? (
-            <div>
-              <p className="hint">Preview (in progress)</p>
+      <section className="create-dual-stage" aria-label="Source and final output comparison">
+        <div className="stage-card">
+          <div className="stage-card-head">
+            <strong>Source</strong>
+            <span className="hint stage-filename" title={source?.path || undefined}>
+              {source?.path
+                ? source.name.startsWith("data:")
+                  ? "Embedded source preview"
+                  : source.name
+                : source
+                  ? "Choose a file"
+                  : "No source input"}
+            </span>
+          </div>
+          <div className="stage-box">
+            {source?.path ? (
+              <SafeMedia path={source.path} fallbackPath={source.localPath} kind={source.kind} busy={false} alt={source.name} />
+            ) : (
+              <div className="media-placeholder">
+                {source ? "Select or drop a source file in inputs below." : "Text-to-output workflow (no source file needed)."}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="stage-card">
+          <div className="stage-card-head">
+            <strong>Final Output</strong>
+            <div className="stage-card-actions">
+              <span className="hint">
+                {viewport ? viewport.filename : live ? "Preview (in progress)" : busy ? progress : "No output yet"}
+              </span>
+              {viewport ? (
+                <button type="button" className="secondary row-btn" onClick={() => void api.revealInFolder(viewport.path)}>
+                  Reveal in folder
+                </button>
+              ) : null}
+            </div>
+          </div>
+          <div className="stage-box">
+            {viewport ? (
+              <SafeMedia
+                path={viewport.path}
+                kind={(viewport.kind === "video" || viewport.kind === "audio" || viewport.kind === "3d" ? viewport.kind : "image")}
+                busy={busy}
+                alt={viewport.filename}
+                mesh={viewport.kind === "3d"}
+                filename={viewport.filename}
+              />
+            ) : live ? (
               <SafeMedia
                 path={livePreview}
                 kind={livePreview.includes(".mp4") || livePreview.includes(".webm") ? "video" : livePreview.includes(".mp3") || livePreview.includes(".wav") || livePreview.includes(".flac") ? "audio" : "image"}
@@ -358,40 +387,23 @@ export function CreateScreen() {
                 alt="Preview"
                 filename={livePreview}
               />
-            </div>
-          ) : busy ? (
-            <div className="media-placeholder">{progress}</div>
-          ) : (
-            <p className="muted">The latest image, video, audio, or 3D file for this workflow shows up here.</p>
-          )}
+            ) : (
+              <div className="media-placeholder">
+                {busy ? progress : "Generated images, video, audio, or 3D models appear here."}
+              </div>
+            )}
+          </div>
         </div>
-        {viewport ? (
-          <div className="output-row">
-            <span>{viewport.filename}</span>
-            <button type="button" className="secondary row-btn" onClick={() => void api.revealInFolder(viewport.path)}>
-              Reveal in folder
-            </button>
-            {source?.path ? (
-              <button type="button" className="secondary row-btn" onClick={() => setCompare((value) => !value)}>
-                {compare ? "Single view" : "Compare"}
-              </button>
-            ) : null}
-          </div>
-        ) : live ? (
-          <p className="hint">Preview (in progress)</p>
-        ) : (
-          <p className="hint">{busy ? progress : "No output yet"}</p>
-        )}
-        {outputs.length > 1 ? (
-          <div className="choice-row">
-            {outputs.map((item, index) => (
-              <button key={`${item.path}-${index}`} type="button" className={index === shown ? "choice on" : "choice"} onClick={() => setShown(index)}>
-                {item.filename}
-              </button>
-            ))}
-          </div>
-        ) : null}
       </section>
+      {outputs.length > 1 ? (
+        <div className="choice-row stage-output-tabs">
+          {outputs.map((item, index) => (
+            <button key={`${item.path}-${index}`} type="button" className={index === shown ? "choice on" : "choice"} onClick={() => setShown(index)}>
+              {item.filename}
+            </button>
+          ))}
+        </div>
+      ) : null}
       <div className="create-layout">
         <section className="card">
           <h2>Workflows</h2>
@@ -680,35 +692,6 @@ function joinInput(inputDir: string, raw: string): string {
 function fileName(path: string): string {
   const parts = path.split(/[\\/]/);
   return parts[parts.length - 1] || path;
-}
-
-function SourcePreview({
-  source,
-  compare,
-  onCompare,
-}: {
-  source: { path: string; kind: SourceKind; name: string; localPath: string } | null;
-  compare: boolean;
-  onCompare: () => void;
-}) {
-  const ready = Boolean(source?.path);
-  return (
-    <button
-      type="button"
-      className={ready ? "source-preview" : "source-preview empty"}
-      onClick={onCompare}
-      disabled={!ready}
-      aria-pressed={compare}
-      title={ready ? "Show this source beside the output" : undefined}
-    >
-      <span>Source</span>
-      {ready && source ? (
-        <SafeMedia path={source.path} fallbackPath={source.localPath} kind={source.kind} busy={false} alt={source.name} compact />
-      ) : (
-        <em>{source ? "Choose a file" : "No source file"}</em>
-      )}
-    </button>
-  );
 }
 
 function ArrowIcon({ up = false }: { up?: boolean }) {

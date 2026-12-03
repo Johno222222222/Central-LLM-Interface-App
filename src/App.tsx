@@ -230,10 +230,10 @@ function StudioApp() {
           <ChatScreen active={screen === "chat"} />
         </div>
         <div hidden={screen !== "create"}>
-          <CreateScreen />
+          <CreateScreen active={screen === "create"} />
         </div>
         <div hidden={screen !== "benchmark"}>
-          <BenchmarkScreen />
+          <BenchmarkScreen active={screen === "benchmark"} />
         </div>
         <div hidden={screen !== "models"}>
           <ModelsScreen />

@@ -64,7 +64,12 @@ fn is_length_finish(reason: &str) -> bool {
 }
 
 fn context_error(message: &str) -> bool {
-    let text = message.to_lowercase();
+    // Only inspect the headline error, never the appended <details-log> server tail (which prints n_ctx_slot on startup).
+    let headline = message.split("<details-log>").next().unwrap_or(message);
+    let text = headline.to_lowercase();
+    if text.contains("jinja exception") || text.contains("failed to parse tool call") {
+        return false;
+    }
     text.contains("n_ctx")
         || text.contains("maximum context")
         || text.contains("context window")
@@ -135,5 +140,17 @@ mod tests {
         let other = classify_reply(false, Some("llama-server connection reset"), None, None, None, 1024, 16384);
         assert_eq!(other.status, "error");
         assert!(other.reason.contains("connection reset"));
+    }
+
+    #[test]
+    fn jinja_error_with_n_ctx_in_server_log_is_not_classified_as_context_limit() {
+        let msg = "The provider had an internal error (500). Jinja Exception: System message must be at the beginning\n\n<details-log>\ninitializing n_ctx_slot = 131072\n</details-log>";
+        let end = classify_reply(false, Some(msg), None, None, None, 4096, 131072);
+        assert_eq!(end.status, "error");
+        assert!(!end.reason.contains("context limit"));
+
+        let json_err = "The provider had an internal error (500). Failed to parse tool call arguments as JSON\n\n<details-log>\nn_ctx_slot = 32768\n</details-log>";
+        let end2 = classify_reply(false, Some(json_err), None, None, None, 4096, 32768);
+        assert_eq!(end2.status, "error");
     }
 }

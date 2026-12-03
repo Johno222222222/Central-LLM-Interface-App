@@ -1,4 +1,8 @@
-import type { BenchResult, BenchWinner, CatalogModel } from "../types";
+import type { BenchResult, BenchWinner, CatalogModel, ProviderId } from "../types";
+
+export function isCloudProvider(provider: ProviderId | string): boolean {
+  return provider !== "local" && provider !== "ollama";
+}
 
 export type ModelRoleFilter =
   | "all"
@@ -198,6 +202,9 @@ export function resolveAutoLocalModel(
     if (vision.length > 0) {
       return [...vision].sort((a, b) => {
         if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+        const aa = a.tags?.includes("Agent/tools") ? 1 : 0;
+        const ab = b.tags?.includes("Agent/tools") ? 1 : 0;
+        if (aa !== ab) return ab - aa;
         if (Boolean(a.mmprojPath) !== Boolean(b.mmprojPath)) return a.mmprojPath ? -1 : 1;
         return speedOf(b) - speedOf(a) || a.name.localeCompare(b.name);
       })[0];

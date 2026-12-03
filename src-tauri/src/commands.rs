@@ -293,7 +293,13 @@ pub async fn list_models(state: State<'_, AppState>) -> Result<Vec<CatalogModel>
     let mut local = runtime::prepared_models_with_quant(&settings, &overrides, &kv_overrides);
     let origin = local_origin(&state).unwrap_or_default();
     if !origin.is_empty() {
-        if let Ok(response) = state.client.get(format!("{origin}/models")).send().await {
+        if let Ok(response) = state
+            .client
+            .get(format!("{origin}/models"))
+            .timeout(Duration::from_millis(800))
+            .send()
+            .await
+        {
             if let Ok(body) = response.json::<Value>().await {
                 let router = parse_router_models(&body);
                 for model in &mut local {
@@ -321,7 +327,12 @@ pub async fn list_models(state: State<'_, AppState>) -> Result<Vec<CatalogModel>
         local.extend(ollama);
     }
     if let Ok(Some(key)) = KeychainStore.get_key(ProviderId::OllamaCloud.slug()) {
-        if let Ok(text) = get_text(&state, "https://ollama.com/api/tags", &key).await {
+        if let Ok(Ok(text)) = tokio::time::timeout(
+            Duration::from_secs(3),
+            get_text(&state, "https://ollama.com/api/tags", &key),
+        )
+        .await
+        {
             let mut cloud = central_llm_core::ollama_models(ProviderId::OllamaCloud, &text);
             if !cloud.is_empty() {
                 hosted.retain(|model| model.provider != ProviderId::OllamaCloud);
@@ -592,46 +603,50 @@ pub async fn unload_all_models(state: State<'_, AppState>) -> Result<String, Str
     let response = state
         .client
         .get(format!("{origin}/models"))
+        .timeout(Duration::from_millis(800))
         .send()
-        .await
-        .map_err(|_| "The local llama-server is not running. Check Settings, or point at a server that is already up.".to_string())?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "The local server returned HTTP {} when listing models.",
-            response.status()
-        ));
-    }
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|_| "The local server did not return a model list.".to_string())?;
-    let ids = loaded_ids(&parse_router_models(&body));
-    if ids.is_empty() {
-        return Ok("No models are loaded.".into());
-    }
-    let mut unloaded = 0;
+        .await;
+    let mut unloaded = 0usize;
     let mut errors = Vec::new();
-    for id in ids {
-        match state
-            .client
-            .post(format!("{origin}/models/unload"))
-            .json(&serde_json::json!({ "model": id }))
-            .send()
-            .await
-        {
-            Ok(response) if response.status().is_success() => unloaded += 1,
-            Ok(response) => errors.push(format!("{id} ({})", response.status())),
-            Err(error) => errors.push(format!("{id} ({error})")),
+    if let Ok(response) = response {
+        if response.status().is_success() {
+            if let Ok(body) = response.json::<Value>().await {
+                let ids = loaded_ids(&parse_router_models(&body));
+                for id in ids {
+                    match state
+                        .client
+                        .post(format!("{origin}/models/unload"))
+                        .json(&serde_json::json!({ "model": id }))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => unloaded += 1,
+                        Ok(resp) => errors.push(format!("{id} ({})", resp.status())),
+                        Err(error) => errors.push(format!("{id} ({error})")),
+                    }
+                }
+            }
         }
+    }
+    if let Ok(mut process) = state.llama.lock() {
+        if process.mode == "bundled" && process.running {
+            runtime::release_for_other_model(&mut process);
+            if unloaded == 0 {
+                unloaded = 1;
+            }
+        }
+    }
+    if unloaded == 0 && errors.is_empty() {
+        return Ok("No models are loaded.".into());
     }
     if unloaded == 0 {
         return Err(format!("Could not unload models. {}", errors.join(", ")));
     }
     if errors.is_empty() {
-        Ok(format!("Unloaded {unloaded} model(s)."))
+        Ok(format!("Unloaded {unloaded} model(s) and freed GPU VRAM."))
     } else {
         Ok(format!(
-            "Unloaded {unloaded} model(s). Some stayed loaded: {}",
+            "Unloaded {unloaded} model(s). Note: {}",
             errors.join(", ")
         ))
     }
@@ -1267,6 +1282,7 @@ async fn run_stream(
     let mut repeats = RepeatGuard::default();
     let mut steps_used = 0usize;
     let mut force_answer = false;
+    let mut json_tool_retries = 0u8;
     let halt = Arc::new(AtomicBool::new(false));
     let step_cap = if request.settings.code {
         MAX_TOOL_STEPS
@@ -1353,11 +1369,19 @@ async fn run_stream(
                 }),
         };
         if tool_json_parse_err && !request.tools.is_empty() && !flag.load(Ordering::Relaxed) {
+            if request.provider == ProviderId::Local && json_tool_retries < 1 {
+                json_tool_retries += 1;
+                request.messages.push(OutgoingMessage::text(
+                    "user",
+                    "Your previous tool call had invalid JSON. Emit one concise, valid JSON tool call using a workflow index (e.g. \"5\") and a short prompt, or answer in plain text.",
+                ));
+                continue;
+            }
             let tool_names: Vec<String> = request.tools.iter().map(|t| t.name.clone()).collect();
             let mut fallback_req = request.clone();
             fallback_req.tools.clear();
             fallback_req.messages.push(OutgoingMessage::text(
-                "system",
+                "user",
                 format!(
                     "Native tool-call JSON failed to parse. Reply cleanly in plain text, OR if you need to call one tool ({}), output ONLY a single valid JSON object like {{\"name\":\"list_comfy_workflows\",\"arguments\":{{}}}} with properly escaped quotes.",
                     tool_names.join(", ")

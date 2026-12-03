@@ -816,6 +816,30 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   padding: 10px;
 }
 
+.picker.picker-wide {
+  width: min(620px, calc(100vw - 36px));
+  height: min(74vh, 680px);
+  max-height: calc(100vh - 125px);
+  bottom: 96px;
+  background: var(--bg-glass);
+  backdrop-filter: blur(16px);
+}
+
+.picker-scroll {
+  flex: 1;
+  min-height: 220px;
+  overflow-y: auto;
+  margin-top: 8px;
+}
+
+.picker-empty-filter {
+  padding: 18px 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
 .picker input, .field input, .field textarea, .provider-card input {
   width: 100%;
   border-radius: 10px;
@@ -2479,4 +2503,193 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   border-top: 1px solid var(--line);
   font-size: 12px;
   color: var(--muted);
+}
+
+/* v1.3.1 Create Equal Dual Stage & Benchmark Split Viewport */
+.create-dual-stage {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  margin-bottom: 14px;
+}
+
+.stage-card {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--bg-sunken);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.stage-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 28px;
+}
+
+.stage-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.stage-card-actions .hint,
+.stage-filename {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  max-width: 240px;
+}
+
+.stage-box {
+  height: 360px;
+  border-radius: 12px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.stage-box img,
+.stage-box video,
+.stage-box .mesh-view {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.stage-box .media-placeholder {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  padding: 16px;
+  text-align: center;
+}
+
+.stage-output-tabs {
+  margin-bottom: 14px;
+}
+
+@media (max-width: 900px) {
+  .create-dual-stage {
+    grid-template-columns: 1fr;
+  }
+  .stage-box {
+    height: 260px;
+  }
+}
+
+.page.bench-page {
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 24px;
+}
+
+.bench-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  flex: none;
+}
+
+.bench-header h1,
+.bench-header p {
+  margin: 0;
+}
+
+.bench-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(320px, 36%) minmax(0, 64%);
+  gap: 16px;
+  align-items: stretch;
+}
+
+.card.bench-card {
+  margin-top: 0;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: hidden;
+}
+
+.bench-card-head {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.bench-card-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bench-summaries {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bench-summaries p {
+  margin: 0;
+}
+
+.bench-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding-right: 4px;
+}
+
+.bench-scroll .bench-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-elev);
+  z-index: 2;
+}
+
+.bench-card-foot {
+  flex: none;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+@media (max-width: 900px) {
+  .page.bench-page {
+    overflow: auto;
+    height: auto;
+  }
+  .bench-split {
+    grid-template-columns: 1fr;
+  }
+  .bench-scroll {
+    max-height: 360px;
+  }
 }

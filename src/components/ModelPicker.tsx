@@ -6,6 +6,7 @@ import { PillSelect } from "./PillSelect";
 import { chatPickerModels, formatTokens, providerLabel } from "../lib/chatText";
 import {
   formatShortBytes,
+  isCloudProvider,
   matchesModelFilter,
   maxContextOf,
   modelSpeedKey,
@@ -43,12 +44,21 @@ export function ModelPicker({
   const [query, setQuery] = useState("");
   const [role, setRole] = useState<ModelRoleFilter>("all");
   const [sort, setSort] = useState<ModelSortMode>("recommended");
-  const [customProvider, setCustomProvider] = useState<ProviderId>("openai");
+  const [showCloud, setShowCloud] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("cllm-picker-show-cloud") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const [customProvider, setCustomProvider] = useState<ProviderId>("local");
   const [customId, setCustomId] = useState("");
   const [note, setNote] = useState<string | null>(null);
   const [recommended, setRecommended] = useState<Set<string>>(new Set());
   const [speeds, setSpeeds] = useState<Map<string, SpeedStats>>(new Map());
   const selected = models.find((model) => model.id === selectedId);
+  const onModelsRef = useRef(onModels);
+  onModelsRef.current = onModels;
 
   useEffect(() => {
     if (!open) return;
@@ -61,12 +71,35 @@ export function ModelPicker({
         setRecommended(new Set());
         setSpeeds(new Map());
       });
+    void api
+      .listModels()
+      .then((fresh) => {
+        if (fresh.length > 0) onModelsRef.current(fresh);
+      })
+      .catch(() => undefined);
   }, [open]);
 
+  function toggleShowCloud() {
+    setShowCloud((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("cllm-picker-show-cloud", next ? "1" : "0");
+      } catch {
+        // Ignore storage quota errors in sandbox
+      }
+      if (!next && isCloudProvider(customProvider)) {
+        setCustomProvider("local");
+      }
+      return next;
+    });
+  }
+
   const filteredSorted = useMemo(() => {
-    const visible = chatPickerModels(models).filter((model) => matchesModelFilter(model, role, query));
+    const visible = chatPickerModels(models).filter(
+      (model) => (showCloud || !isCloudProvider(model.provider)) && matchesModelFilter(model, role, query),
+    );
     return sortCatalogModels(visible, sort, recommended, speeds);
-  }, [models, role, query, sort, recommended, speeds]);
+  }, [models, showCloud, role, query, sort, recommended, speeds]);
 
   const sections = useMemo(() => {
     if (sort === "role") {
@@ -245,49 +278,73 @@ export function ModelPicker({
                 })}
               </section>
             ))}
-            {sections.length === 0 ? <p className="hint">No models match that filter.</p> : null}
+            {sections.length === 0 ? (
+              <div className="picker-empty-filter">
+                <p className="hint">No models match the active filter.</p>
+                <button
+                  type="button"
+                  className="secondary small"
+                  onClick={() => {
+                    setQuery("");
+                    setRole("all");
+                  }}
+                >
+                  Reset filters
+                </button>
+              </div>
+            ) : null}
           </div>
-          <div className="custom-model">
-            <PillSelect
-              label="Provider for a custom model id"
-              value={customProvider}
-              options={(["local", "openai", "anthropic", "gemini", "deepseek", "openrouter"] as ProviderId[]).map(
-                (provider) => ({ id: provider, label: providerLabel(provider) }),
-              )}
-              onChange={(id) => setCustomProvider(id as ProviderId)}
-            />
-            <input
-              aria-label="Custom model id"
-              value={customId}
-              placeholder="Custom model id"
-              onChange={(event) => setCustomId(event.target.value)}
-            />
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => {
-                const id = customId.trim();
-                if (!id) return;
-                onToggleAuto?.(false);
-                onSelect({
-                  id,
-                  name: id,
-                  provider: customProvider,
-                  family: "Custom",
-                  contextLimit: customProvider === "local" ? 8192 : 128000,
-                  installed: true,
-                  loaded: false,
-                  keySaved: true,
-                });
-                setOpen(false);
-              }}
-            >
-              Use
-            </button>
-          </div>
+          {showCloud ? (
+            <div className="custom-model">
+              <PillSelect
+                label="Provider for a custom model id"
+                value={customProvider}
+                options={(["local", "openai", "anthropic", "gemini", "deepseek", "openrouter"] as ProviderId[]).map(
+                  (provider) => ({ id: provider, label: providerLabel(provider) }),
+                )}
+                onChange={(id) => setCustomProvider(id as ProviderId)}
+              />
+              <input
+                aria-label="Custom model id"
+                value={customId}
+                placeholder="Custom model id"
+                onChange={(event) => setCustomId(event.target.value)}
+              />
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  const id = customId.trim();
+                  if (!id) return;
+                  onToggleAuto?.(false);
+                  onSelect({
+                    id,
+                    name: id,
+                    provider: customProvider,
+                    family: "Custom",
+                    contextLimit: customProvider === "local" ? 8192 : 128000,
+                    installed: true,
+                    loaded: false,
+                    keySaved: true,
+                  });
+                  setOpen(false);
+                }}
+              >
+                Use
+              </button>
+            </div>
+          ) : null}
           <div className="picker-foot">
             <button type="button" className="secondary" onClick={() => void unload()}>
               Unload all models
+            </button>
+            <button
+              type="button"
+              className={showCloud ? "chip on" : "chip"}
+              title={showCloud ? "Hide hosted cloud models from list" : "Show hosted cloud models in list"}
+              onClick={toggleShowCloud}
+            >
+              {showCloud ? "Cloud: On" : "Cloud: Off"}
             </button>
             {note ? <span className="hint">{note}</span> : null}
           </div>

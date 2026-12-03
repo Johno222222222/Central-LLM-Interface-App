@@ -34,7 +34,7 @@ function eligible(model: CatalogModel, includeCloud: boolean): boolean {
   return includeCloud && model.provider === "ollama-cloud";
 }
 
-export function BenchmarkScreen() {
+export function BenchmarkScreen({ active = true }: { active?: boolean } = {}) {
   const [models, setModels] = useState<CatalogModel[]>([]);
   const [rows, setRows] = useState<BenchResult[]>([]);
   const [board, setBoard] = useState<BenchBoard>({ winners: [], summaries: [] });
@@ -72,6 +72,12 @@ export function BenchmarkScreen() {
     });
     return () => stop();
   }, []);
+
+  useEffect(() => {
+    if (active) {
+      void reload().catch(() => undefined);
+    }
+  }, [active]);
 
   const choices = models.filter((model) => eligible(model, includeCloud));
   const sorted = useMemo(() => {
@@ -135,103 +141,147 @@ export function BenchmarkScreen() {
   }
 
   return (
-    <main className="page">
-      <p className="eyebrow">Benchmark</p>
-      <h1>Benchmark</h1>
-      <p className="muted">
-        Times local chat models one at a time on this 12 GB card, then unloads each one. Non-chat files such as chatterbox are skipped.
-        Ollama Cloud stays off unless you opt in.
-      </p>
-      <section className="card">
-        <h2>Models</h2>
-        <label className="check-line">
-          <input type="checkbox" checked={includeCloud} onChange={(event) => setIncludeCloud(event.target.checked)} />
-          Include Ollama Cloud
-        </label>
-        {choices.length === 0 ? (
-          <p className="muted">No local chat models yet. Download a GGUF or start Ollama.</p>
-        ) : (
-          <ul className="model-list">
-            {choices.map((model) => {
-              const key = `${model.provider}:${model.id}`;
-              return (
-                <li key={key}>
-                  <label className="check-line">
-                    <input type="checkbox" checked={picked.includes(key)} onChange={() => toggleModel(key)} />
-                    <strong>{model.name}</strong>
-                  </label>
-                  <span>{model.provider === "local" ? "GGUF" : model.provider === "ollama" ? "Ollama" : "Ollama Cloud"}</span>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-        <div className="choice-row">
-          <button type="button" className="primary" disabled={running} onClick={() => void run()}>
-            Run selected
-          </button>
-          <button type="button" className="secondary" disabled={!running} onClick={() => void api.cancelBenchmark()}>
-            Cancel
-          </button>
+    <main className="page bench-page">
+      <div className="bench-header">
+        <div>
+          <p className="eyebrow">Benchmark</p>
+          <h1>Benchmark</h1>
         </div>
-        {running ? <p className="hint">{label ? `Running ${label}.` : "Starting the next model."} One model stays loaded at a time.</p> : null}
-        {notice ? <p className="hint">{notice}</p> : null}
-      </section>
-      <section className="card">
-        <h2>Results</h2>
-        {board.summaries.length === 0 ? (
-          <p className="muted">Run a model to see which one is fastest for each job.</p>
-        ) : (
-          board.summaries.map((line) => (
-            <p key={line} className="hint">
-              {line}
-            </p>
-          ))
-        )}
-        {sorted.length === 0 ? null : (
-          <table className="bench-table">
-            <thead>
-              <tr>
-                <th><button type="button" onClick={() => toggleSort("modelName")}>Model</button></th>
-                <th><button type="button" onClick={() => toggleSort("task")}>Task</button></th>
-                <th><button type="button" onClick={() => toggleSort("genTps")}>Gen tok/s</button></th>
-                <th><button type="button" onClick={() => toggleSort("promptTps")}>Prompt tok/s</button></th>
-                <th><button type="button" onClick={() => toggleSort("ttftMs")}>First token</button></th>
-                <th><button type="button" onClick={() => toggleSort("loadMs")}>Load</button></th>
-                <th><button type="button" onClick={() => toggleSort("vramMib")}>VRAM</button></th>
-                <th>Tool call</th>
-                <th><button type="button" onClick={() => toggleSort("createdAt")}>When</button></th>
-              </tr>
-            </thead>
-            <tbody>
-              {sorted.map((row) => (
-                <tr key={row.id}>
-                  <td>
-                    {row.modelName}
-                    {row.status === "failed" || row.status === "error" ? <div className="hint">Failed · {row.error || "the model did not answer"}</div> : null}
-                  </td>
-                  <td>{row.task}</td>
-                  <td title={row.error || undefined}>{row.status === "failed" || row.status === "error" ? "Failed" : row.genTps > 0 ? rate(row.genTps) : "—"}</td>
-                  <td>{row.status === "failed" || row.status === "error" ? "Failed" : rate(row.promptTps)}</td>
-                  <td>{row.status === "failed" || row.status === "error" ? "Failed" : ms(row.ttftMs)}</td>
-                  <td>{row.status === "failed" || row.status === "error" ? "Failed" : loadLabel(row.loadMs)}</td>
-                  <td>{vram(row.vramMib)}</td>
-                  <td>{row.task === "tools" ? (row.status === "failed" || row.status === "error" ? "Failed" : row.toolOk ? "Yes" : "No") : "—"}</td>
-                  <td>{row.createdAt.slice(0, 16).replace("T", " ")}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-        {rows.length > 0 ? (
-          <button type="button" className="secondary" onClick={() => void clearHistory()}>
-            Clear history
-          </button>
-        ) : null}
-        {sorted.some((row) => row.error) ? (
-          <p className="hint">{sorted.find((row) => row.error)?.error}</p>
-        ) : null}
-      </section>
+        <p className="muted">
+          Times local chat models one at a time on your 12 GB GPU, then unloads each one. Scroll independently inside Models or Results.
+        </p>
+      </div>
+      <div className="bench-split">
+        <section className="card bench-card">
+          <div className="bench-card-head">
+            <div className="bench-card-title-row">
+              <h2>Models ({choices.length})</h2>
+              <div className="button-row">
+                <button
+                  type="button"
+                  className="secondary small"
+                  disabled={choices.length === 0}
+                  onClick={() => setPicked(choices.map((m) => `${m.provider}:${m.id}`))}
+                >
+                  Select all
+                </button>
+                <button
+                  type="button"
+                  className="secondary small"
+                  disabled={picked.length === 0}
+                  onClick={() => setPicked([])}
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+            <label className="check-line">
+              <input type="checkbox" checked={includeCloud} onChange={(event) => setIncludeCloud(event.target.checked)} />
+              Include Ollama Cloud
+            </label>
+          </div>
+          <div className="bench-scroll">
+            {choices.length === 0 ? (
+              <p className="muted">No local chat models yet. Download a GGUF or start Ollama.</p>
+            ) : (
+              <ul className="model-list">
+                {choices.map((model) => {
+                  const key = `${model.provider}:${model.id}`;
+                  return (
+                    <li key={key}>
+                      <label className="check-line">
+                        <input type="checkbox" checked={picked.includes(key)} onChange={() => toggleModel(key)} />
+                        <strong>{model.name}</strong>
+                      </label>
+                      <span>{model.provider === "local" ? "GGUF" : model.provider === "ollama" ? "Ollama" : "Ollama Cloud"}</span>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+          <div className="bench-card-foot">
+            <div className="choice-row">
+              <button type="button" className="primary" disabled={running} onClick={() => void run()}>
+                Run selected ({picked.length})
+              </button>
+              <button type="button" className="secondary" disabled={!running} onClick={() => void api.cancelBenchmark()}>
+                Cancel
+              </button>
+            </div>
+            {running ? <p className="hint">{label ? `Running ${label}.` : "Starting the next model."} One model stays loaded at a time.</p> : null}
+            {notice ? <p className="hint">{notice}</p> : null}
+          </div>
+        </section>
+
+        <section className="card bench-card">
+          <div className="bench-card-head">
+            <div className="bench-card-title-row">
+              <h2>Results ({sorted.length})</h2>
+              {rows.length > 0 ? (
+                <button type="button" className="secondary small" onClick={() => void clearHistory()}>
+                  Clear history
+                </button>
+              ) : null}
+            </div>
+            {board.summaries.length === 0 ? (
+              <p className="muted">Run a model to see which one is fastest for each job.</p>
+            ) : (
+              <div className="bench-summaries">
+                {board.summaries.map((line) => (
+                  <p key={line} className="hint">
+                    {line}
+                  </p>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="bench-scroll">
+            {sorted.length === 0 ? (
+              <p className="hint">No benchmark runs recorded yet.</p>
+            ) : (
+              <table className="bench-table">
+                <thead>
+                  <tr>
+                    <th><button type="button" onClick={() => toggleSort("modelName")}>Model</button></th>
+                    <th><button type="button" onClick={() => toggleSort("task")}>Task</button></th>
+                    <th><button type="button" onClick={() => toggleSort("genTps")}>Gen tok/s</button></th>
+                    <th><button type="button" onClick={() => toggleSort("promptTps")}>Prompt tok/s</button></th>
+                    <th><button type="button" onClick={() => toggleSort("ttftMs")}>First token</button></th>
+                    <th><button type="button" onClick={() => toggleSort("loadMs")}>Load</button></th>
+                    <th><button type="button" onClick={() => toggleSort("vramMib")}>VRAM</button></th>
+                    <th>Tool call</th>
+                    <th><button type="button" onClick={() => toggleSort("createdAt")}>When</button></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sorted.map((row) => (
+                    <tr key={row.id}>
+                      <td>
+                        {row.modelName}
+                        {row.status === "failed" || row.status === "error" ? <div className="hint">Failed · {row.error || "the model did not answer"}</div> : null}
+                      </td>
+                      <td>{row.task}</td>
+                      <td title={row.error || undefined}>{row.status === "failed" || row.status === "error" ? "Failed" : row.genTps > 0 ? rate(row.genTps) : "—"}</td>
+                      <td>{row.status === "failed" || row.status === "error" ? "Failed" : rate(row.promptTps)}</td>
+                      <td>{row.status === "failed" || row.status === "error" ? "Failed" : ms(row.ttftMs)}</td>
+                      <td>{row.status === "failed" || row.status === "error" ? "Failed" : loadLabel(row.loadMs)}</td>
+                      <td>{vram(row.vramMib)}</td>
+                      <td>{row.task === "tools" ? (row.status === "failed" || row.status === "error" ? "Failed" : row.toolOk ? "Yes" : "No") : "—"}</td>
+                      <td>{row.createdAt.slice(0, 16).replace("T", " ")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+          {sorted.some((row) => row.error) ? (
+            <div className="bench-card-foot">
+              <p className="hint">{sorted.find((row) => row.error)?.error}</p>
+            </div>
+          ) : null}
+        </section>
+      </div>
     </main>
   );
 }
