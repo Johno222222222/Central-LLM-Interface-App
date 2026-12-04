@@ -1012,17 +1012,26 @@ async function sendMessage(
   return invoke("send_message", { chatId, content, attachmentPaths });
 }
 
-async function summarizeAndContinueChat(chatId: string): Promise<ContinuedChatStarted> {
+async function summarizeAndContinueChat(chatId: string, replayLast = true): Promise<ContinuedChatStarted> {
   if (!isTauri()) {
     const source = mustChat(chatId);
     const created = await createChat(source.provider, source.modelId, source.projectId);
-    created.title = `${source.title} (continued)`;
-    created.settings = structuredClone(source.settings);
+    const live = mustChat(created.id);
+    live.title = `${source.title.replace(/ \(continued\)$/i, "").trim() || "Continued chat"} (continued)`;
+    live.settings = structuredClone(source.settings);
+    if (!replayLast) {
+      const handover = message("user", "Context handover from earlier in this conversation:\n\nSummary of prior messages.", []);
+      const ack = message("assistant", "Got it — I have the context summary above and am ready to continue.", []);
+      ack.provider = source.provider;
+      ack.modelId = source.modelId;
+      live.messages.push(handover, ack);
+      return { chat: await getChat(created.id), started: null };
+    }
     const lastUser = [...source.messages].reverse().find((m) => m.role === "user");
     const started = await previewSend(created.id, lastUser?.content || "Continue from summary.", []);
     return { chat: await getChat(created.id), started };
   }
-  return invoke("summarize_and_continue_chat", { chatId });
+  return invoke("summarize_and_continue_chat", { chatId, replayLast });
 }
 
 async function resolveToolApproval(

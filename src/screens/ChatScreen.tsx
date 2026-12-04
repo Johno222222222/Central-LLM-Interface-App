@@ -669,6 +669,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
     setError(null);
     let text = rawText;
     const trimmed = text.trim();
+    let isReviewTurn = false;
 
     if (/^\/unload(?:\s|$)/i.test(trimmed)) {
       setDraft("");
@@ -683,7 +684,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
 
     if (/^\/compact(?:\s|$)/i.test(trimmed)) {
       setDraft("");
-      await handleSummarizeContinue();
+      await handleSummarizeContinue(false);
       return;
     }
 
@@ -784,6 +785,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
     }
 
     if (/^\/review(?:\s|$)/i.test(trimmed)) {
+      isReviewTurn = true;
       const focusArg = trimmed.replace(/^\/review\s*/i, "").trim();
       if (!activeChat.settings.plan) {
         const nextSettings = { ...activeChat.settings, plan: true };
@@ -856,19 +858,25 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
         text,
         pending.map((file) => file.path),
       );
+      if (isReviewTurn) {
+        void api.setMessagePlanState(started.assistant.id, "audit").catch(() => undefined);
+      }
+      const assistantMsg = isReviewTurn
+        ? { ...started.assistant, planMode: true, planState: "audit" }
+        : started.assistant;
       setDraft("");
       setPending([]);
       spoken.current = "";
       stopSpeech.current = false;
-      setStreamingId(started.assistant.id);
+      setStreamingId(assistantMsg.id);
       setChat((current) => {
         if (!current) return current;
         const withMessages: Chat = {
           ...current,
           title: started.title,
-          messages: [...current.messages, started.user, started.assistant],
+          messages: [...current.messages, started.user, assistantMsg],
         };
-        return paint(withMessages, started.assistant.id, buffers.current);
+        return paint(withMessages, assistantMsg.id, buffers.current);
       });
       scrollToBottom("auto");
       const targetChatId = activeChat.id;
@@ -1224,16 +1232,19 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
     });
   }
 
-  async function handleSummarizeContinue() {
+  async function handleSummarizeContinue(replayLast = true) {
     if (!chat || contextActionBusy) return;
     setContextActionBusy(true);
     setError(null);
     try {
-      const res = await api.summarizeAndContinueChat(chat.id);
+      const res = await api.summarizeAndContinueChat(chat.id, replayLast);
       setContextLimitNotice(null);
       setChats((list) => [res.chat, ...list.filter((item) => item.id !== res.chat.id)]);
       setChat(res.chat);
-      setStreamingId(res.started.assistant.id);
+      setStreamingId(res.started ? res.started.assistant.id : null);
+      if (!res.started) {
+        setSmartContextNote("Compacted into a fresh thread — ready for your next message.");
+      }
       setDraft("");
       setPending([]);
     } catch (reason) {

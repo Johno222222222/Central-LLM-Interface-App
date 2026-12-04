@@ -608,7 +608,7 @@ export interface ContextLimitNotice {
 
 export interface ContinuedChatStarted {
   chat: Chat;
-  started: SendStarted;
+  started?: SendStarted | null;
 }
 
 export interface SendStarted {

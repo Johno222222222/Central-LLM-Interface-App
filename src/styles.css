@@ -1301,6 +1301,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   border-color: var(--accent);
   color: var(--accent);
 }
+.audit-card {
+  border: 1px solid color-mix(in srgb, var(--ok) 55%, var(--line));
+}
+.audit-badge {
+  border-color: var(--ok);
+  color: var(--ok);
+}
 .plan-card-actions {
   margin-top: 12px;
   padding-top: 10px;

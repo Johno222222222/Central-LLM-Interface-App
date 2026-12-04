@@ -19,6 +19,36 @@ export function contextSteps(max: number): number[] {
   return steps.length ? steps : [2048];
 }
 
+export interface PlanCardMeta {
+  isAudit: boolean;
+  label: string;
+  showActions: boolean;
+}
+
+export function planCardMeta(planMode?: boolean, planState?: string, streaming?: boolean): PlanCardMeta | null {
+  if (!planMode) return null;
+  if (planState === "audit") {
+    return {
+      isAudit: true,
+      label: streaming ? "Audit · Inspecting (read-only)" : "Audit · Complete",
+      showActions: false,
+    };
+  }
+  const suffix =
+    planState === "approved"
+      ? "Approved"
+      : planState === "revised"
+        ? "Revised"
+        : streaming
+          ? "Investigating (read-only)"
+          : "Ready for review";
+  return {
+    isAudit: false,
+    label: `Plan · ${suffix}`,
+    showActions: !streaming && planState !== "approved",
+  };
+}
+
 export function mediaUrlForPath(path: string): string {
   if (!path) return "";
   if (path.startsWith("data:") || path.startsWith("blob:") || path.startsWith("http://") || path.startsWith("https://")) {
@@ -63,6 +93,7 @@ export function MessageView({
   onLearnRule?: (text: string) => void;
 }) {
   const user = message.role === "user";
+  const cardMeta = planCardMeta(!user && message.planMode, message.planState, streaming);
   const body = message.content || (streaming ? (message.provider === "local" ? "Loading model…" : "…") : "");
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -203,18 +234,11 @@ export function MessageView({
           </>
         )}
       </div>
-      <div className={!user && message.planMode ? "bubble plan-card" : "bubble"}>
-        {!user && message.planMode ? (
+      <div className={cardMeta ? (cardMeta.isAudit ? "bubble plan-card audit-card" : "bubble plan-card") : "bubble"}>
+        {cardMeta ? (
           <div className="plan-card-head">
-            <span className="tag-bubble plan-badge">
-              Plan ·{" "}
-              {message.planState === "approved"
-                ? "Approved"
-                : message.planState === "revised"
-                  ? "Revised"
-                  : streaming
-                    ? "Investigating (read-only)"
-                    : "Ready for review"}
+            <span className={cardMeta.isAudit ? "tag-bubble audit-badge" : "tag-bubble plan-badge"}>
+              {cardMeta.label}
             </span>
           </div>
         ) : null}
@@ -285,7 +309,7 @@ export function MessageView({
             ),
           )
         )}
-        {!user && message.planMode && !streaming && message.planState !== "approved" ? (
+        {cardMeta?.showActions ? (
           <div className="plan-card-actions">
             <div className="choice-row">
               <button

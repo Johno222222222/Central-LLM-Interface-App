@@ -870,8 +870,8 @@ function LibraryPanel({
       />
       {items.length === 0 ? <p className="muted">Nothing in this library yet.</p> : null}
       <div className="library-list">
-        {items.map((item) => (
-          <article key={item.path}>
+        {items.map((item, index) => (
+          <article key={`${item.filename}-${item.path}-${index}`}>
             <ItemRow
               name={item.filename}
               onOpen={() => onOpen(item)}

@@ -3054,7 +3054,7 @@ pub async fn set_model_context(
 #[serde(rename_all = "camelCase")]
 pub struct ContinuedChatStarted {
     pub chat: Chat,
-    pub started: SendStarted,
+    pub started: Option<SendStarted>,
 }
 
 fn try_smart_context_upgrade(
@@ -3157,33 +3157,41 @@ fn try_smart_context_upgrade(
     decision
 }
 
-#[tauri::command]
-pub async fn summarize_and_continue_chat(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    chat_id: String,
-) -> Result<ContinuedChatStarted, String> {
-    let source = guard(&state.store)?
-        .get_chat(&chat_id)
-        .map_err(|error| error.to_string())?;
-    let last_user_idx = source.messages.iter().rposition(|m| m.role == "user");
-    let (earlier, pending_user) = match last_user_idx {
-        Some(idx) => {
-            let prior = source.messages[..idx].to_vec();
-            let user_msg = source.messages[idx].clone();
-            (prior, user_msg)
-        }
+fn select_compaction_messages(
+    messages: &[ChatMessage],
+    replay_last: bool,
+) -> (Vec<ChatMessage>, Option<ChatMessage>) {
+    if !replay_last {
+        return (messages.to_vec(), None);
+    }
+    let last_user_idx = messages.iter().rposition(|m| m.role == "user");
+    match last_user_idx {
+        Some(idx) => (messages[..idx].to_vec(), Some(messages[idx].clone())),
         None => (
-            source.messages.clone(),
-            new_message(
+            messages.to_vec(),
+            Some(new_message(
                 "user",
                 "Continue from the conversation summary above.",
                 Vec::new(),
                 None,
                 None,
-            ),
+            )),
         ),
-    };
+    }
+}
+
+#[tauri::command]
+pub async fn summarize_and_continue_chat(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    chat_id: String,
+    replay_last: Option<bool>,
+) -> Result<ContinuedChatStarted, String> {
+    let source = guard(&state.store)?
+        .get_chat(&chat_id)
+        .map_err(|error| error.to_string())?;
+    let should_replay = replay_last.unwrap_or(true);
+    let (earlier, pending_user) = select_compaction_messages(&source.messages, should_replay);
 
     let transcript_budget = (source.context_limit as usize)
         .saturating_mul(2)
@@ -3279,26 +3287,32 @@ pub async fn summarize_and_continue_chat(
             Some(source.provider),
             Some(source.model_id.clone()),
         );
-        let next_user = new_message(
-            "user",
-            &pending_user.content,
-            pending_user.attachments.clone(),
-            None,
-            None,
-        );
         store
             .insert_message(&created.id, &handover_user)
             .map_err(|error| error.to_string())?;
         store
             .insert_message(&created.id, &handover_ack)
             .map_err(|error| error.to_string())?;
-        store
-            .insert_message(&created.id, &next_user)
-            .map_err(|error| error.to_string())?;
+        if let Some(pending) = pending_user.as_ref() {
+            let next_user = new_message(
+                "user",
+                &pending.content,
+                pending.attachments.clone(),
+                None,
+                None,
+            );
+            store
+                .insert_message(&created.id, &next_user)
+                .map_err(|error| error.to_string())?;
+        }
         created.id
     };
 
-    let started = spawn_reply(app.clone(), &state, &new_chat_id)?;
+    let started = if pending_user.is_some() {
+        Some(spawn_reply(app.clone(), &state, &new_chat_id)?)
+    } else {
+        None
+    };
     let chat = guard(&state.store)?
         .get_chat(&new_chat_id)
         .map_err(|error| error.to_string())?;
@@ -3540,5 +3554,27 @@ fn mime_for(path: &Path) -> Option<&'static str> {
         Some("gif") => Some("image/gif"),
         Some("webp") => Some("image/webp"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_compaction_messages_skips_replay_for_compact_and_keeps_for_recovery() {
+        let m1 = new_message("user", "Build a script", Vec::new(), None, None);
+        let m2 = new_message("assistant", "Done.", Vec::new(), None, None);
+        let m3 = new_message("user", "Generate pages 1-4", Vec::new(), None, None);
+        let m4 = new_message("assistant", "Pages 1-4 ready.", Vec::new(), None, None);
+        let history = vec![m1, m2, m3, m4];
+
+        let (no_replay_hist, no_replay_next) = select_compaction_messages(&history, false);
+        assert_eq!(no_replay_hist.len(), 4);
+        assert!(no_replay_next.is_none());
+
+        let (replay_hist, replay_next) = select_compaction_messages(&history, true);
+        assert_eq!(replay_hist.len(), 2);
+        assert_eq!(replay_next.unwrap().content, "Generate pages 1-4");
     }
 }
