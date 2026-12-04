@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "central-llm-interface"
-version = "1.4.5"
+version = "1.4.6"
 dependencies = [
  "base64 0.22.1",
  "central-llm-core",

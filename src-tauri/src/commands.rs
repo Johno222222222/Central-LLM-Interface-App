@@ -920,9 +920,7 @@ pub async fn send_message(
                 images.push(image);
             }
         }
-        let mut item = OutgoingMessage::text(message.role.clone(), message.content.clone());
-        item.images = images;
-        outgoing.push(item);
+        push_history_message(&mut outgoing, message, images);
     }
     let has_new_images = !user_images.is_empty();
     let mut user_turn = OutgoingMessage::text("user", content.clone());
@@ -1051,6 +1049,138 @@ fn title_from_message_if_needed(chat: &Chat, content: &str) -> String {
     } else {
         chat.title.clone()
     }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut iter = text.chars();
+    let head: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn compact_tool_args_json(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        match val {
+            Value::Object(map) => {
+                if trimmed.len() <= 1_200 {
+                    return trimmed.to_string();
+                }
+                let mut compact = serde_json::Map::new();
+                for (k, v) in map {
+                    if let Some(s) = v.as_str() {
+                        if s.chars().count() > 400 {
+                            let excerpt = truncate_chars(s, 360);
+                            compact.insert(k, Value::String(format!("{excerpt} (truncated in history)")));
+                            continue;
+                        }
+                    }
+                    compact.insert(k, v);
+                }
+                return serde_json::to_string(&Value::Object(compact)).unwrap_or_else(|_| "{}".into());
+            }
+            other => {
+                if trimmed.len() <= 1_200 {
+                    return serde_json::to_string(&other).unwrap_or_else(|_| "{}".into());
+                }
+                return serde_json::json!({ "summary": truncate_chars(trimmed, 300) }).to_string();
+            }
+        }
+    }
+    if trimmed.is_empty() {
+        "{}".into()
+    } else {
+        serde_json::json!({ "summary": truncate_chars(trimmed, 300) }).to_string()
+    }
+}
+
+fn compact_tool_result_text(result: Option<&str>) -> String {
+    let trimmed = result.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        "done".into()
+    } else {
+        truncate_chars(trimmed, 450)
+    }
+}
+
+fn push_history_message(
+    outgoing: &mut Vec<OutgoingMessage>,
+    message: &ChatMessage,
+    images: Vec<ImagePart>,
+) {
+    let mut replayed_calls = false;
+    if message.role == "assistant" && !message.tool_steps.is_empty() {
+        let usable: Vec<(usize, &ToolStep)> = message
+            .tool_steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| !step.name.trim().is_empty() && step.status != "running")
+            .collect();
+        if !usable.is_empty() {
+            replayed_calls = true;
+            let mut calls = Vec::with_capacity(usable.len());
+            let mut tool_replies = Vec::with_capacity(usable.len());
+            for (idx, step) in usable {
+                let id = if step.id.trim().is_empty() {
+                    format!("hist-{}-{idx}", message.id)
+                } else {
+                    step.id.clone()
+                };
+                calls.push(ToolCall {
+                    index: idx as u32,
+                    id: id.clone(),
+                    name: step.name.clone(),
+                    arguments: compact_tool_args_json(&step.arguments),
+                });
+                let mut tool_msg = OutgoingMessage::text(
+                    "tool",
+                    compact_tool_result_text(step.result.as_deref()),
+                );
+                tool_msg.tool_call_id = Some(id);
+                tool_msg.tool_name = Some(step.name.clone());
+                tool_replies.push(tool_msg);
+            }
+            let mut call_msg = OutgoingMessage::text("assistant", String::new());
+            call_msg.tool_calls = calls;
+            outgoing.push(call_msg);
+            outgoing.extend(tool_replies);
+        }
+    }
+    if replayed_calls && message.content.trim().is_empty() && images.is_empty() {
+        return;
+    }
+    let mut item = OutgoingMessage::text(message.role.clone(), message.content.clone());
+    item.images = images;
+    outgoing.push(item);
+}
+
+fn looks_like_fabricated_media_reply(
+    text: &str,
+    comfy_enabled: bool,
+    steps_taken: usize,
+) -> bool {
+    if !comfy_enabled || steps_taken > 0 {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    let names_media_file = [".png", ".jpg", ".jpeg", ".webp", ".mp4", "qwen_image_"]
+        .iter()
+        .any(|pat| lower.contains(pat));
+    let claims_generation = [
+        "generated",
+        "all files saved",
+        "saved to",
+        "rough sketches complete",
+        "generation complete",
+        "output file",
+        "art_assets",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat));
+    names_media_file && claims_generation
 }
 
 pub(crate) async fn stream_until_loaded<F>(
@@ -1364,6 +1494,8 @@ async fn run_stream(
     let mut steps_used = 0usize;
     let mut force_answer = false;
     let mut json_tool_retries = 0u8;
+    let mut fabrication_retries = 0u8;
+    let comfy_tool_available = request.tools.iter().any(|t| t.name == "run_comfy_workflow");
     let halt = Arc::new(AtomicBool::new(false));
     let configured_cap = settings.agent_step_cap.clamp(1, 100) as usize;
     let step_cap = if request.settings.code {
@@ -1577,6 +1709,26 @@ async fn run_stream(
         }
         let (calls, cleaned) = calls_from_outcome(&outcome.tool_calls, &final_text);
         if calls.is_empty() {
+            if fabrication_retries == 0
+                && looks_like_fabricated_media_reply(&final_text, comfy_tool_available, steps.len())
+            {
+                fabrication_retries += 1;
+                let _ = app.emit(
+                    "chat-stream-reset",
+                    serde_json::json!({
+                        "chatId": chat_id,
+                        "messageId": assistant_id,
+                        "contextLimit": limit,
+                        "note": "Caught unexecuted image summary — retrying with real ComfyUI tool calls…",
+                    }),
+                );
+                request.messages.push(OutgoingMessage::text("assistant", final_text.clone()));
+                request.messages.push(OutgoingMessage::text(
+                    "user",
+                    "STOP: You claimed image files were generated or saved without calling `run_comfy_workflow` (0 tool calls were executed). Do NOT fabricate filenames or summary tables. Invoke `run_comfy_workflow` right now to generate the real images.",
+                ));
+                continue;
+            }
             break;
         }
         final_text = cleaned;
@@ -3376,9 +3528,7 @@ fn spawn_reply(app: AppHandle, state: &AppState, chat_id: &str) -> Result<SendSt
                 images.push(image);
             }
         }
-        let mut item = OutgoingMessage::text(message.role.clone(), message.content.clone());
-        item.images = images;
-        outgoing.push(item);
+        push_history_message(&mut outgoing, message, images);
     }
     let mut assistant = new_message(
         "assistant",
@@ -3576,5 +3726,77 @@ mod tests {
         let (replay_hist, replay_next) = select_compaction_messages(&history, true);
         assert_eq!(replay_hist.len(), 2);
         assert_eq!(replay_next.unwrap().content, "Generate pages 1-4");
+    }
+
+    #[test]
+    fn push_history_message_replays_prior_tool_calls_with_valid_compact_json() {
+        let mut msg = new_message("assistant", "Pages 1-2 generated and Script saved.", Vec::new(), None, None);
+        let huge_script = "# Script\n".repeat(300);
+        msg.tool_steps = vec![
+            ToolStep {
+                id: "tc-1".into(),
+                name: "run_comfy_workflow".into(),
+                arguments: r#"{"workflow":"5","prompt":"seinen manga page 1","subfolder":"Chapter_00_Roughs"}"#.into(),
+                result: Some("ComfyUI workflow finished: Qwen_image_2.1_00033.png".into()),
+                status: "done".into(),
+                started_at: None,
+                finished_at: None,
+                preview: None,
+                children: Vec::new(),
+            },
+            ToolStep {
+                id: "tc-2".into(),
+                name: "run_comfy_workflow".into(),
+                arguments: r#"{"workflow":"5","prompt":"seinen manga page 2","subfolder":"Chapter_00_Roughs"}"#.into(),
+                result: Some("ComfyUI workflow finished: Qwen_image_2.1_00034.png".into()),
+                status: "done".into(),
+                started_at: None,
+                finished_at: None,
+                preview: None,
+                children: Vec::new(),
+            },
+            ToolStep {
+                id: "tc-3".into(),
+                name: "code_edit".into(),
+                arguments: serde_json::json!({"path": "Chapter_00_Pilot/Script.md", "content": huge_script}).to_string(),
+                result: Some("Proposed edit for Chapter_00_Pilot/Script.md".into()),
+                status: "done".into(),
+                started_at: None,
+                finished_at: None,
+                preview: None,
+                children: Vec::new(),
+            },
+        ];
+
+        let mut outgoing = Vec::new();
+        push_history_message(&mut outgoing, &msg, Vec::new());
+
+        assert_eq!(outgoing.len(), 5);
+        assert_eq!(outgoing[0].role, "assistant");
+        assert_eq!(outgoing[0].tool_calls.len(), 3);
+        for call in &outgoing[0].tool_calls {
+            let parsed: Value = serde_json::from_str(&call.arguments).expect("valid JSON");
+            assert!(parsed.is_object());
+        }
+        assert!(outgoing[0].tool_calls[2].arguments.contains("truncated in history"));
+        assert_eq!(outgoing[1].role, "tool");
+        assert_eq!(outgoing[1].tool_call_id.as_deref(), Some("tc-1"));
+        assert_eq!(outgoing[2].role, "tool");
+        assert_eq!(outgoing[3].role, "tool");
+        assert_eq!(outgoing[4].role, "assistant");
+        assert_eq!(outgoing[4].content, "Pages 1-2 generated and Script saved.");
+    }
+
+    #[test]
+    fn looks_like_fabricated_media_reply_catches_fake_tables_and_ignores_normal_or_real_runs() {
+        let fake = "✅ Pages 17-20 Rough Sketches - Generation Complete\n| 17 | Reality warping | Qwen_image_2.1_00041.png |\nAll files saved to: C:\\Users\\borna\\Desktop\\Manga concept\\Art_Assets\\Chapter_00_Roughs\\";
+        assert!(looks_like_fabricated_media_reply(fake, true, 0));
+        assert!(!looks_like_fabricated_media_reply(fake, true, 4));
+        assert!(!looks_like_fabricated_media_reply(fake, false, 0));
+        assert!(!looks_like_fabricated_media_reply(
+            "What style should we use for Page 17 before I run it?",
+            true,
+            0
+        ));
     }
 }

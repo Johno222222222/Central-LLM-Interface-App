@@ -27,7 +27,7 @@ import { usePopoverDismiss } from "../lib/usePopoverDismiss";
 import { previewHash, previewSearch } from "../lib/studioPreview";
 import { assistantErrorText, chatPickerModels, cycleEffort, dequeueApproval, effortLabel, enqueueApproval, estimateTokens, formatContext } from "../lib/chatText";
 import { encodeWav, wavBase64 } from "../lib/wav";
-import type { AgentProfile, AppSettings, Attachment, BenchBoard, BenchResult, CatalogModel, Chat, ChatMessage, ChatSearchHit, ChatSummary, ContextLimitNotice, Project, SkillSummary } from "../types";
+import type { AgentProfile, AppSettings, Attachment, BenchBoard, BenchResult, CatalogModel, Chat, ChatMessage, ChatSearchHit, ChatSummary, ContextLimitNotice, Project, ProviderId, SkillSummary } from "../types";
 
 export function ChatScreen({ active = true }: { active?: boolean } = {}) {
   const [chats, setChats] = useState<ChatSummary[]>([]);
@@ -51,6 +51,13 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
   const [sampling, setSampling] = useState(false);
   const [studioOpen, setStudioOpen] = useState(false);
   const [codePanelRevision, setCodePanelRevision] = useState(0);
+  const reviewRestoreRef = useRef<{
+    chatId: string;
+    messageId: string;
+    prevProvider: ProviderId;
+    prevModelId: string;
+    prevPlan: boolean;
+  } | null>(null);
   const [benchBoard, setBenchBoard] = useState<BenchBoard>({ winners: [], summaries: [] });
   const [benchResults, setBenchResults] = useState<BenchResult[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<string[]>([]);
@@ -327,6 +334,58 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
         }
         const finished = buffers.current.get(event.messageId)?.text ?? "";
         for (const sentence of takeSentences(spoken, finished, true)) sayRef.current(sentence);
+        const restore = reviewRestoreRef.current;
+        if (restore && restore.messageId === event.messageId) {
+          reviewRestoreRef.current = null;
+          void (async () => {
+            try {
+              const live = chatRef.current;
+              let nextChat = live && live.id === restore.chatId ? live : null;
+              let restoredProvider = nextChat?.provider ?? restore.prevProvider;
+              let restoredModelId = nextChat?.modelId ?? restore.prevModelId;
+              let restoredLimit = nextChat?.contextLimit;
+              let restoredSettings = nextChat?.settings;
+              if (nextChat && nextChat.settings.plan !== restore.prevPlan) {
+                restoredSettings = { ...nextChat.settings, plan: restore.prevPlan };
+                await api.updateChatSettings(restore.chatId, restoredSettings);
+              }
+              if (
+                restore.prevModelId &&
+                (restore.prevModelId !== nextChat?.modelId || restore.prevProvider !== nextChat?.provider)
+              ) {
+                const updated = await api.updateChatModel(
+                  restore.chatId,
+                  restore.prevProvider,
+                  restore.prevModelId,
+                );
+                restoredProvider = updated.provider;
+                restoredModelId = updated.modelId;
+                restoredLimit = updated.contextLimit;
+                restoredSettings = updated.settings;
+              }
+              setChat((current) => {
+                if (!current || current.id !== restore.chatId) return current;
+                return {
+                  ...current,
+                  provider: restoredProvider,
+                  modelId: restoredModelId,
+                  contextLimit: restoredLimit ?? current.contextLimit,
+                  settings: restoredSettings ?? { ...current.settings, plan: restore.prevPlan },
+                };
+              });
+              setChats((list) =>
+                list.map((item) =>
+                  item.id === restore.chatId
+                    ? { ...item, provider: restoredProvider, modelId: restoredModelId }
+                    : item,
+                ),
+              );
+              setSmartContextNote("Audit complete — restored previous model and mode.");
+            } catch {
+              // ignore non-critical restore failure
+            }
+          })();
+        }
       },
     }).then((unlisten) => {
       if (!alive) unlisten();
@@ -670,6 +729,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
     let text = rawText;
     const trimmed = text.trim();
     let isReviewTurn = false;
+    let reviewSnapshot: { prevProvider: ProviderId; prevModelId: string; prevPlan: boolean } | null = null;
 
     if (/^\/unload(?:\s|$)/i.test(trimmed)) {
       setDraft("");
@@ -786,6 +846,11 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
 
     if (/^\/review(?:\s|$)/i.test(trimmed)) {
       isReviewTurn = true;
+      reviewSnapshot = {
+        prevProvider: activeChat.provider,
+        prevModelId: activeChat.modelId,
+        prevPlan: Boolean(activeChat.settings.plan),
+      };
       const focusArg = trimmed.replace(/^\/review\s*/i, "").trim();
       if (!activeChat.settings.plan) {
         const nextSettings = { ...activeChat.settings, plan: true };
@@ -860,6 +925,13 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
       );
       if (isReviewTurn) {
         void api.setMessagePlanState(started.assistant.id, "audit").catch(() => undefined);
+        if (reviewSnapshot) {
+          reviewRestoreRef.current = {
+            chatId: activeChat.id,
+            messageId: started.assistant.id,
+            ...reviewSnapshot,
+          };
+        }
       }
       const assistantMsg = isReviewTurn
         ? { ...started.assistant, planMode: true, planState: "audit" }
