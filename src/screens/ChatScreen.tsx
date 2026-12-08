@@ -3,7 +3,7 @@ import { api, isTauri, onDesktopSession, onGlobalPttToggle, onSettingsChanged, s
 import { AgentMenu } from "../components/AgentMenu";
 import { ContextLimitModal } from "../components/ContextLimitModal";
 import { DESKTOP_PREVIEW_SHOT, DesktopApproval, DesktopBanner } from "../components/DesktopApproval";
-import { ArrowDownIcon, ChatIcon, CodeIcon, DesktopIcon, MicIcon, PaperclipIcon, PlanIcon, PlusIcon, SlidersIcon, VolumeIcon } from "../components/Icons";
+import { ArrowDownIcon, ChatIcon, CodeIcon, DesktopIcon, MicIcon, OrchestratorIcon, PaperclipIcon, PlanIcon, PlusIcon, SlidersIcon, VolumeIcon } from "../components/Icons";
 import { KnowledgeMenu } from "../components/KnowledgeMenu";
 import { PersonaMenu } from "../components/PersonaMenu";
 import { contextSteps, mediaUrlForPath, MessageView } from "../components/MessageView";
@@ -556,8 +556,13 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
   }
 
   async function newChat() {
-    const provider = chat?.provider ?? "local";
-    const modelId = chat?.modelId || chatPickerModels(models).find((model) => model.provider === "local")?.id || "";
+    let provider: ProviderId = chat?.provider ?? "local";
+    let modelId = chat?.modelId || chatPickerModels(models).find((model) => model.provider === "local")?.id || "";
+    if (appSettings?.defaultOrchestratorMode && appSettings.orchestratorModelId) {
+      const matched = models.find((m) => m.id === appSettings.orchestratorModelId);
+      modelId = matched?.id ?? appSettings.orchestratorModelId;
+      provider = (matched?.provider ?? (appSettings.orchestratorProvider as ProviderId) ?? provider) || "local";
+    }
     const created = await api.createChat(provider, modelId, activeProjectId || undefined);
     setChats((list) => [created, ...list.filter((item) => item.id !== created.id)]);
     setChat(created);
@@ -697,20 +702,40 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
     }
   }
 
-  function setActiveMode(mode: "chat" | "plan" | "code" | "desktop") {
+  function setActiveMode(mode: "chat" | "plan" | "code" | "desktop" | "orchestrator") {
     if (!chat) return;
+    const isOrch = mode === "orchestrator";
     const nextSettings = {
       ...chat.settings,
       plan: mode === "plan",
-      code: mode === "code" ? true : mode === "chat" ? false : chat.settings.code,
+      orchestrator: isOrch,
+      code: mode === "code" ? true : mode === "chat" || isOrch ? false : chat.settings.code,
       desktop: mode === "desktop",
+      tools: isOrch
+        ? {
+            ...chat.settings.tools,
+            webSearch: true,
+            webFetch: true,
+            files: true,
+            shell: true,
+            desktopControl: true,
+            comfy: true,
+            engine: true,
+            mcp: true,
+            app: true,
+          }
+        : mode === "desktop"
+          ? { ...chat.settings.tools, desktopControl: true }
+          : chat.settings.tools,
     };
     void saveSettings(nextSettings).then(async () => {
       let currentChat: Chat = { ...chat, settings: nextSettings };
-      if (mode === "plan" && appSettings?.plannerModelId) {
+      if (isOrch && appSettings?.orchestratorModelId) {
+        currentChat = await switchChatToConfiguredModel(currentChat, appSettings.orchestratorModelId, "Orchestrator");
+      } else if (mode === "plan" && appSettings?.plannerModelId && !chat.settings.orchestrator) {
         currentChat = await switchChatToConfiguredModel(currentChat, appSettings.plannerModelId, "Planner");
       }
-      if (nextSettings.autoRoute) {
+      if (nextSettings.autoRoute && !isOrch) {
         const hasImages = pending.length > 0 || currentChat.messages.some((m) => m.attachments.length > 0);
         void applyAutoRouteIfEnabled(
           currentChat,
@@ -980,7 +1005,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
       };
       setChat(nextChat);
       chatRef.current = nextChat;
-      if (appSettings?.executorModelId) {
+      if (!nextChat.settings.orchestrator && appSettings?.executorModelId) {
         nextChat = await switchChatToConfiguredModel(nextChat, appSettings.executorModelId, "Executor");
       }
       await sendText("Approved. Execute the plan above now.", nextChat);
@@ -1586,7 +1611,7 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
             <div className="mode-segmented" role="group" aria-label="Chat mode">
               <button
                 type="button"
-                className={!chat?.settings.plan && !chat?.settings.code && !chat?.settings.desktop ? "mode-seg on" : "mode-seg"}
+                className={!chat?.settings.plan && !chat?.settings.code && !chat?.settings.desktop && !chat?.settings.orchestrator ? "mode-seg on" : "mode-seg"}
                 disabled={!chat}
                 onClick={() => setActiveMode("chat")}
               >
@@ -1616,10 +1641,31 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
                 type="button"
                 className={chat?.settings.desktop || desktopPreview ? "mode-seg on" : "mode-seg"}
                 disabled={!chat}
-                onClick={() => chat && void saveSettings({ ...chat.settings, desktop: !chat.settings.desktop })}
+                title="Enable hybrid mouse & keyboard Computer Use tools (Windows UI Automation + screenshot grid) alongside all chat tools"
+                onClick={() =>
+                  chat &&
+                  void saveSettings({
+                    ...chat.settings,
+                    desktop: !chat.settings.desktop,
+                    tools: {
+                      ...chat.settings.tools,
+                      desktopControl: !chat.settings.desktop ? true : chat.settings.tools.desktopControl,
+                    },
+                  })
+                }
               >
                 <DesktopIcon size={13} />
                 <span>Desktop</span>
+              </button>
+              <button
+                type="button"
+                className={chat?.settings.orchestrator ? "mode-seg mode-seg-orch on" : "mode-seg mode-seg-orch"}
+                disabled={!chat}
+                title="Autonomous Orchestrator Mode: single model plans, delegates to subagents, writes files, downloads, runs ComfyUI & controls mouse/keyboard automatically (destructive OS commands still prompt)"
+                onClick={() => setActiveMode(chat?.settings.orchestrator ? "chat" : "orchestrator")}
+              >
+                <OrchestratorIcon size={13} />
+                <span>Orchestrator</span>
               </button>
             </div>
             <ModelPicker

@@ -151,6 +151,60 @@ pub fn propose_edit(app: &AppHandle, chat_id: &str, root: &Path, relative: &str,
     )
 }
 
+/// Apply a file edit immediately on disk (used by Orchestrator Mode) while still recording a rollback checkpoint.
+pub fn apply_direct_edit(app: &AppHandle, chat_id: &str, root: &Path, relative: &str, content: &str) -> String {
+    let proposal = match build_code_proposal(root, relative, content) {
+        Ok(proposal) => proposal,
+        Err(error) => return error,
+    };
+    let target = match workspace_file(root, &proposal.path) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let existed_before = target.is_file();
+    let _ = save_checkpoint(app, chat_id, &proposal.path, existed_before, &proposal.original);
+    if let Some(parent) = target.parent() {
+        if let Err(error) = fs::create_dir_all(parent) {
+            return format!("Could not create parent folder for {}: {error}", proposal.path);
+        }
+    }
+    if let Err(error) = fs::write(&target, &proposal.proposed) {
+        return format!("Could not write {}: {error}", proposal.path);
+    }
+    format!(
+        "Applied edit directly to {} ({} bytes, checkpoint saved).\n{}",
+        proposal.path,
+        proposal.proposed.len(),
+        proposal.diff
+    )
+}
+
+/// Apply a surgical search-and-replace patch immediately on disk (used by Orchestrator Mode).
+pub fn apply_direct_patch(
+    app: &AppHandle,
+    chat_id: &str,
+    root: &Path,
+    relative: &str,
+    target: &str,
+    replacement: &str,
+) -> String {
+    let path = match workspace_file(root, relative) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    if !path.is_file() {
+        return missing_file(root, relative);
+    }
+    let original = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => return format!("Could not read {relative}: {error}"),
+    };
+    match apply_search_replace(&original, target, replacement) {
+        Ok(updated) => apply_direct_edit(app, chat_id, root, relative, &updated),
+        Err(error) => error,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeEntry {

@@ -23,6 +23,7 @@ export function SchedulesCard({
   const [dailyTime, setDailyTime] = useState("09:00");
   const [modelKey, setModelKey] = useState("");
   const [projectId, setProjectId] = useState("");
+  const [orchestratorMode, setOrchestratorMode] = useState(false);
   const [runningId, setRunningId] = useState<string | null>(null);
 
   async function reload() {
@@ -78,9 +79,11 @@ export function SchedulesCard({
         lastOutput: "",
         lastChatId: "",
         createdAt: "",
+        orchestratorMode,
       });
       setName("");
       setPrompt("");
+      setOrchestratorMode(false);
       await reload();
       onNotice("Scheduled task saved.");
     } catch (reason) {
@@ -123,7 +126,7 @@ export function SchedulesCard({
     <section className="card" data-setting="schedules">
       <h2>Scheduled tasks &amp; system tray</h2>
       <p className="hint">
-        Recurring tasks run quietly in the background with read-only tools only — unattended runs can never edit files, run shell commands, or control the desktop.
+        Recurring tasks run in the background. Standard schedules stay strictly read-only; enable <strong>Orchestrator Mode</strong> on a schedule to allow autonomous file creation, scripts, ComfyUI batches, and subagents (destructive OS commands remain blocked unattended).
       </p>
       <label className="check">
         <input
@@ -167,6 +170,9 @@ export function SchedulesCard({
                       : `Every ${task.intervalMinutes} min`}
                   </span>
                   <span className="tag-bubble">{task.modelId}</span>
+                  <span className="tag-bubble">
+                    {task.orchestratorMode ? "Orchestrator" : "Read-only"}
+                  </span>
                   <button
                     type="button"
                     className="secondary row-btn"
@@ -280,6 +286,14 @@ export function SchedulesCard({
             />
           </label>
         </div>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={orchestratorMode}
+            onChange={(event) => setOrchestratorMode(event.target.checked)}
+          />
+          Run in Orchestrator Mode (autonomous file writes, ComfyUI, scripts &amp; subagents; destructive OS commands blocked unattended)
+        </label>
         <button type="button" className="primary" onClick={() => void addTask()}>
           Add schedule
         </button>

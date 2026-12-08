@@ -246,6 +246,26 @@ impl Store {
             "local_subagent_vram_swap INTEGER NOT NULL DEFAULT 1",
         )?;
         self.ensure_column(
+            "settings",
+            "orchestrator_model_id",
+            "orchestrator_model_id TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "settings",
+            "orchestrator_provider",
+            "orchestrator_provider TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "settings",
+            "default_orchestrator_mode",
+            "default_orchestrator_mode INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.ensure_column(
+            "settings",
+            "orchestrator_step_cap",
+            "orchestrator_step_cap INTEGER NOT NULL DEFAULT 200",
+        )?;
+        self.ensure_column(
             "chats",
             "project_id",
             "project_id TEXT NOT NULL DEFAULT ''",
@@ -459,6 +479,11 @@ impl Store {
             "file_mtime",
             "file_mtime INTEGER NOT NULL DEFAULT 0",
         )?;
+        self.ensure_column(
+            "schedules",
+            "orchestrator_mode",
+            "orchestrator_mode INTEGER NOT NULL DEFAULT 0",
+        )?;
         // Backfill FTS5 index if chunks already existed before v1.2.0
         let fts_count: i64 = self
             .conn
@@ -526,7 +551,7 @@ impl Store {
 
     pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
         self.conn.query_row(
-            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray, theme_palette, global_ptt_enabled, global_ptt_hotkey, planner_model_id, executor_model_id, reviewer_model_id, local_subagent_vram_swap FROM settings WHERE id = 1",
+            "SELECT llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray, theme_palette, global_ptt_enabled, global_ptt_hotkey, planner_model_id, executor_model_id, reviewer_model_id, local_subagent_vram_swap, orchestrator_model_id, orchestrator_provider, default_orchestrator_mode, orchestrator_step_cap FROM settings WHERE id = 1",
             [],
             |row| {
                 let appearance: String = row.get(6)?;
@@ -547,6 +572,10 @@ impl Store {
                 let executor_model_id: String = row.get(33)?;
                 let reviewer_model_id: String = row.get(34)?;
                 let local_subagent_vram_swap: i64 = row.get(35)?;
+                let orchestrator_model_id: String = row.get(36)?;
+                let orchestrator_provider: String = row.get(37)?;
+                let default_orchestrator_mode: i64 = row.get(38)?;
+                let orchestrator_step_cap: u32 = row.get(39)?;
                 Ok(AppSettings {
                     llama_server_url: row.get(0)?,
                     comfy_host: row.get(1)?,
@@ -588,6 +617,10 @@ impl Store {
                     executor_model_id,
                     reviewer_model_id,
                     local_subagent_vram_swap: local_subagent_vram_swap != 0,
+                    orchestrator_model_id,
+                    orchestrator_provider,
+                    default_orchestrator_mode: default_orchestrator_mode != 0,
+                    orchestrator_step_cap: orchestrator_step_cap.clamp(25, 500),
                 })
             },
         ).map_err(CoreError::from)
@@ -600,8 +633,8 @@ impl Store {
             settings.global_ptt_hotkey.trim().to_string()
         };
         self.conn.execute(
-            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray, theme_palette, global_ptt_enabled, global_ptt_hotkey, planner_model_id, executor_model_id, reviewer_model_id, local_subagent_vram_swap)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36)
+            "INSERT INTO settings (id, llama_server_url, comfy_host, comfy_port, comfy_path, models_dir, output_dir, appearance, context_length, gpu_layers, extra_model_dirs, approved_folders, mcp_servers_json, ollama_url, ollama_enabled, image_models_dir, video_models_dir, lora_models_dir, comfy_models_dir, speak_replies, voice_auto_send, stt_model, tts_voice, mic_device, desktop_step_cap, calculator_enabled, weather_enabled, memory_auto, agent_step_cap, minimize_to_tray, theme_palette, global_ptt_enabled, global_ptt_hotkey, planner_model_id, executor_model_id, reviewer_model_id, local_subagent_vram_swap, orchestrator_model_id, orchestrator_provider, default_orchestrator_mode, orchestrator_step_cap)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40)
              ON CONFLICT(id) DO UPDATE SET
                 llama_server_url = excluded.llama_server_url,
                 comfy_host = excluded.comfy_host,
@@ -638,7 +671,11 @@ impl Store {
                 planner_model_id = excluded.planner_model_id,
                 executor_model_id = excluded.executor_model_id,
                 reviewer_model_id = excluded.reviewer_model_id,
-                local_subagent_vram_swap = excluded.local_subagent_vram_swap",
+                local_subagent_vram_swap = excluded.local_subagent_vram_swap,
+                orchestrator_model_id = excluded.orchestrator_model_id,
+                orchestrator_provider = excluded.orchestrator_provider,
+                default_orchestrator_mode = excluded.default_orchestrator_mode,
+                orchestrator_step_cap = excluded.orchestrator_step_cap",
             params![
                 settings.llama_server_url,
                 settings.comfy_host,
@@ -676,6 +713,10 @@ impl Store {
                 settings.executor_model_id.trim(),
                 settings.reviewer_model_id.trim(),
                 if settings.local_subagent_vram_swap { 1 } else { 0 },
+                settings.orchestrator_model_id.trim(),
+                settings.orchestrator_provider.trim(),
+                if settings.default_orchestrator_mode { 1 } else { 0 },
+                settings.orchestrator_step_cap.clamp(25, 500),
             ],
         )?;
         Ok(())
@@ -1673,11 +1714,12 @@ impl Store {
 
     pub fn list_schedules(&self) -> Result<Vec<ScheduledTask>, CoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, prompt, schedule_kind, interval_minutes, daily_time, provider, model_id, project_id, agent_id, enabled, last_run_at, last_status, last_output, last_chat_id, created_at
+            "SELECT id, name, prompt, schedule_kind, interval_minutes, daily_time, provider, model_id, project_id, agent_id, enabled, last_run_at, last_status, last_output, last_chat_id, created_at, orchestrator_mode
              FROM schedules ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let enabled: i64 = row.get(10)?;
+            let orchestrator_mode: i64 = row.get(16)?;
             Ok(ScheduledTask {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -1695,6 +1737,7 @@ impl Store {
                 last_output: row.get(13)?,
                 last_chat_id: row.get(14)?,
                 created_at: row.get(15)?,
+                orchestrator_mode: orchestrator_mode != 0,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
@@ -1712,8 +1755,8 @@ impl Store {
             "interval"
         };
         self.conn.execute(
-            "INSERT INTO schedules (id, name, prompt, schedule_kind, interval_minutes, daily_time, provider, model_id, project_id, agent_id, enabled, last_run_at, last_status, last_output, last_chat_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            "INSERT INTO schedules (id, name, prompt, schedule_kind, interval_minutes, daily_time, provider, model_id, project_id, agent_id, enabled, last_run_at, last_status, last_output, last_chat_id, created_at, orchestrator_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 prompt = excluded.prompt,
@@ -1724,7 +1767,8 @@ impl Store {
                 model_id = excluded.model_id,
                 project_id = excluded.project_id,
                 agent_id = excluded.agent_id,
-                enabled = excluded.enabled",
+                enabled = excluded.enabled,
+                orchestrator_mode = excluded.orchestrator_mode",
             params![
                 task.id,
                 task.name,
@@ -1742,6 +1786,7 @@ impl Store {
                 task.last_output,
                 task.last_chat_id,
                 created,
+                if task.orchestrator_mode { 1 } else { 0 },
             ],
         )?;
         Ok(())
@@ -2396,6 +2441,7 @@ mod tests {
             last_output: String::new(),
             last_chat_id: String::new(),
             created_at: String::new(),
+            orchestrator_mode: true,
         };
         store.save_schedule(&task).unwrap();
         store

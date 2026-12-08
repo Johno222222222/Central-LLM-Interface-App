@@ -7,9 +7,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use central_llm_core::{
-    apply_project_defaults, is_schedule_due, new_id, new_message, normalize_daily_time,
-    schedule_safe_tools, ChatSettings, CompletionRequest, OutgoingMessage, ProviderId,
-    ScheduledTask, SecretStore,
+    apply_project_defaults, is_destructive_command, is_schedule_due, new_id, new_message,
+    normalize_daily_time, orchestrator_mode_instructions, schedule_safe_tools, ChatSettings,
+    CompletionRequest, OutgoingMessage, ProviderId, ScheduledTask, SecretStore,
 };
 use chrono::{DateTime, Local, Utc};
 use tauri::{AppHandle, Emitter, Manager};
@@ -17,7 +17,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::commands::stream_until_loaded;
 use crate::helpers::{origin_for, studio_notes};
 use crate::keychain::KeychainStore;
-use crate::tool_runtime::{collect_tools, run_tool_with_preview};
+use crate::tool_runtime::{collect_tools, run_tool_full};
 use crate::AppState;
 
 pub fn start(app: AppHandle) {
@@ -219,7 +219,16 @@ async fn execute_task(app: &AppHandle, task: &ScheduledTask) -> Result<(), Strin
 
     let mut chat_settings = ChatSettings::default();
     chat_settings.agent_id = task.agent_id.clone();
-    chat_settings.tools.comfy = false;
+    chat_settings.orchestrator = task.orchestrator_mode;
+    chat_settings.tools.comfy = task.orchestrator_mode;
+    if task.orchestrator_mode {
+        chat_settings.tools.files = true;
+        chat_settings.tools.shell = true;
+        chat_settings.tools.web_search = true;
+        chat_settings.tools.web_fetch = true;
+        chat_settings.tools.desktop_control = true;
+        chat_settings.tools.mcp = true;
+    }
     if let Some(proj) = project.as_ref() {
         apply_project_defaults(&mut chat_settings, proj);
     }
@@ -251,33 +260,57 @@ async fn execute_task(app: &AppHandle, task: &ScheduledTask) -> Result<(), Strin
         (chat.id, assistant_msg.id)
     };
 
-    let safe_tools = schedule_safe_tools(collect_tools(&chat_settings, &settings));
+    let all_tools = collect_tools(&chat_settings, &settings);
+    let active_tools = if task.orchestrator_mode {
+        all_tools
+    } else {
+        schedule_safe_tools(all_tools)
+    };
+    let workspace = chat_settings.workspace.clone();
     let mut request = CompletionRequest {
         provider,
         model: task.model_id.clone(),
         messages: vec![OutgoingMessage::text("user", task.prompt.clone())],
         settings: chat_settings,
         origin: origin_for(&settings, provider),
-        tools: safe_tools,
+        tools: active_tools,
     };
     for note in studio_notes(app, &state.client, &settings, &request, &chat_id).await {
         request
             .messages
             .insert(0, OutgoingMessage::text("system", note));
     }
-    request.messages.insert(
-        0,
-        OutgoingMessage::text(
-            "system",
-            "Scheduled unattended run. Read-only tools only. Be concise and direct.",
-        ),
-    );
+    if task.orchestrator_mode {
+        request.messages.insert(
+            0,
+            OutgoingMessage::text(
+                "system",
+                format!(
+                    "{}\n\nScheduled unattended Orchestrator run: execute autonomously end-to-end. Destructive OS commands are blocked unattended.",
+                    orchestrator_mode_instructions(&workspace)
+                ),
+            ),
+        );
+    } else {
+        request.messages.insert(
+            0,
+            OutgoingMessage::text(
+                "system",
+                "Scheduled unattended run. Read-only tools only. Be concise and direct.",
+            ),
+        );
+    }
 
     let flag = AtomicBool::new(false);
     let halt = AtomicBool::new(false);
     let mut reply = String::new();
     let mut status = "done";
-    for _ in 0..4 {
+    let max_rounds = if task.orchestrator_mode {
+        settings.orchestrator_step_cap.clamp(25, 250) as usize
+    } else {
+        4
+    };
+    for _ in 0..max_rounds {
         match stream_until_loaded(&state.client, &request, &key, &flag, &halt, |_| {}).await {
             Ok(outcome) => {
                 if let Some(err) = outcome.error.filter(|_| outcome.tool_calls.is_empty()) {
@@ -285,15 +318,15 @@ async fn execute_task(app: &AppHandle, task: &ScheduledTask) -> Result<(), Strin
                     status = "error";
                     break;
                 }
-                reply = outcome.text;
-                if outcome.tool_calls.is_empty() {
+                let (calls, cleaned) = crate::commands::calls_from_outcome(&outcome.tool_calls, &outcome.text);
+                reply = cleaned;
+                if calls.is_empty() {
                     break;
                 }
                 let mut assistant = OutgoingMessage::text("assistant", reply.clone());
-                assistant.tool_calls = outcome.tool_calls.clone();
+                assistant.tool_calls = calls.clone();
                 request.messages.push(assistant);
-                for call in outcome.tool_calls {
-                    // Double-check safety before executing any tool unattended
+                for call in calls {
                     if !request.tools.iter().any(|t| t.name == call.name) {
                         let mut blocked =
                             OutgoingMessage::text("tool", "Blocked in unattended scheduled run.");
@@ -302,9 +335,46 @@ async fn execute_task(app: &AppHandle, task: &ScheduledTask) -> Result<(), Strin
                         request.messages.push(blocked);
                         continue;
                     }
-                    let outcome =
-                        run_tool_with_preview(app, &call.name, &call.arguments, &settings, &chat_id)
-                            .await;
+                    if let Some(reason) = is_destructive_command(&call.name, &call.arguments, &workspace) {
+                        let mut blocked = OutgoingMessage::text(
+                            "tool",
+                            format!("Blocked destructive command during unattended schedule: {reason}"),
+                        );
+                        blocked.tool_call_id = Some(call.id);
+                        blocked.tool_name = Some(call.name);
+                        request.messages.push(blocked);
+                        continue;
+                    }
+                    if call.name == "spawn_subagent" && task.orchestrator_mode {
+                        let out = crate::helpers::run_helper(
+                            app,
+                            &state.client,
+                            &request,
+                            &key,
+                            &flag,
+                            &settings,
+                            &chat_id,
+                            &call.arguments,
+                            12,
+                            |_| {},
+                        )
+                        .await;
+                        let mut tool_msg = OutgoingMessage::text("tool", out.text);
+                        tool_msg.tool_call_id = Some(call.id);
+                        tool_msg.tool_name = Some(call.name);
+                        request.messages.push(tool_msg);
+                        continue;
+                    }
+                    let outcome = run_tool_full(
+                        app,
+                        &call.name,
+                        &call.arguments,
+                        &settings,
+                        &chat_id,
+                        &flag,
+                        task.orchestrator_mode,
+                    )
+                    .await;
                     let mut tool_msg = OutgoingMessage::text("tool", outcome.text);
                     tool_msg.tool_call_id = Some(call.id);
                     tool_msg.tool_name = Some(call.name);

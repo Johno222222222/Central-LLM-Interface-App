@@ -2047,6 +2047,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   font-weight: 650;
 }
 
+.mode-seg-orch.on {
+  background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 75%, #00e5ff));
+  color: var(--accent-ink);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
 .active-ctx-pill {
   font-size: 11px;
   font-weight: 600;
@@ -3252,6 +3258,31 @@ code.model-info-v {
   margin: 0;
 }
 
+.orchestrator-banner-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-sunken);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+}
+
+.orchestrator-banner-head strong {
+  display: block;
+  margin-bottom: 4px;
+}
+
+.orchestrator-banner-head p {
+  margin: 0;
+}
+
+.orchestration-selects-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
 .orchestration-selects {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -3369,6 +3400,7 @@ code.model-info-v {
 
 @media (max-width: 1080px) {
   .orchestration-selects,
+  .orchestration-selects-2,
   .agent-roster-grid {
     grid-template-columns: 1fr;
   }

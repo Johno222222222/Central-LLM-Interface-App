@@ -262,13 +262,27 @@ fn object(properties: serde_json::Value, required: &[&str]) -> serde_json::Value
     })
 }
 
-/// Shell, desktop, settings changes, and any tool that writes or runs a command
-/// wait for the existing approval card. Reads do not.
+/// Shell, mutating desktop actions, settings changes, and any tool that writes or runs a command
+/// wait for the approval card outside Orchestrator Mode. Pure read/inspect tools do not.
 pub fn needs_each_call(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
+    if matches!(
+        n.as_str(),
+        "desktop_screenshot" | "desktop_windows" | "desktop_wait"
+    ) {
+        return false;
+    }
     matches!(
         n.as_str(),
-        "shell" | "update_settings" | "desktop_click" | "desktop_type" | "desktop_key"
+        "shell"
+            | "update_settings"
+            | "file_write"
+            | "file_download"
+            | "desktop_click"
+            | "desktop_type"
+            | "desktop_key"
+            | "desktop_scroll"
+            | "desktop_open"
     ) || n.contains("write")
         || n.contains("delete")
         || n.contains("shell")

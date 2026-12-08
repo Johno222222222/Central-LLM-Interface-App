@@ -71,6 +71,22 @@ export function DesktopIcon({ size = 14, ...rest }: IconProps) {
   );
 }
 
+export function OrchestratorIcon({ size = 14, ...rest }: IconProps) {
+  return (
+    <svg {...svg(size, rest)}>
+      <circle cx="12" cy="12" r="3" />
+      <circle cx="5" cy="6" r="2" />
+      <circle cx="19" cy="6" r="2" />
+      <circle cx="5" cy="18" r="2" />
+      <circle cx="19" cy="18" r="2" />
+      <line x1="6.7" y1="7.3" x2="9.7" y2="10.1" />
+      <line x1="17.3" y1="7.3" x2="14.3" y2="10.1" />
+      <line x1="6.7" y1="16.7" x2="9.7" y2="13.9" />
+      <line x1="17.3" y1="16.7" x2="14.3" y2="13.9" />
+    </svg>
+  );
+}
+
 export function CpuGpuIcon({ size = 14, ...rest }: IconProps) {
   return (
     <svg {...svg(size, rest)}>

@@ -21,6 +21,16 @@ const TOOL_CHOICES: { id: string; label: string }[] = [
   { id: "read_skill", label: "read_skill" },
   { id: "shell", label: "shell" },
   { id: "files", label: "files" },
+  { id: "file_write", label: "file_write" },
+  { id: "file_download", label: "file_download" },
+  { id: "desktop_screenshot", label: "desktop_screenshot" },
+  { id: "desktop_click", label: "desktop_click" },
+  { id: "desktop_type", label: "desktop_type" },
+  { id: "desktop_key", label: "desktop_key" },
+  { id: "desktop_scroll", label: "desktop_scroll" },
+  { id: "desktop_windows", label: "desktop_windows" },
+  { id: "desktop_open", label: "desktop_open" },
+  { id: "desktop_wait", label: "desktop_wait" },
   { id: "web_search", label: "web_search" },
   { id: "web_fetch", label: "web_fetch" },
   { id: "mcp", label: "mcp" },
@@ -147,6 +157,69 @@ export function OrchestrationCard({
         >
           + New agent
         </button>
+      </div>
+
+      <div className="orchestrator-banner-box">
+        <div className="orchestrator-banner-head">
+          <div>
+            <strong>Orchestrator Mode (Autonomous Single Point of Contact)</strong>
+            <p className="hint">
+              One main model plans, executes, delegates to specialist subagents, runs ComfyUI/scripts/downloads, and controls mouse &amp; keyboard via Windows UI Automation + screenshot grid. Destructive OS commands still prompt for confirmation.
+            </p>
+          </div>
+        </div>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={Boolean(settings.defaultOrchestratorMode)}
+            onChange={(event) =>
+              void persist(
+                { defaultOrchestratorMode: event.target.checked },
+                event.target.checked
+                  ? "New chats will start in Orchestrator Mode by default."
+                  : "New chats will start in standard Chat mode.",
+              )
+            }
+          />
+          Default all new chats to Orchestrator Mode (Unrestricted + Destructive OS Guard)
+        </label>
+        <div className="orchestration-selects-2">
+          <label className="field">
+            Main Orchestrator Model (Local or Cloud)
+            <PillSelect
+              label="Main Orchestrator Model"
+              value={settings.orchestratorModelId || ""}
+              options={roleOptions}
+              onChange={(id) => {
+                const matched = models.find((m) => m.id === id);
+                void persist(
+                  {
+                    orchestratorModelId: id,
+                    orchestratorProvider: matched?.provider ?? "",
+                  },
+                  id
+                    ? `Main Orchestrator set to ${matched ? modelDisplayName(matched, true) : id}.`
+                    : "Orchestrator will use the active chat model.",
+                );
+              }}
+            />
+            <span className="hint">Provider-agnostic: pick your strongest local agentic model (e.g. Gemma 4 12B) or any cloud model.</span>
+          </label>
+          <label className="field">
+            Orchestrator Step Budget (25–500)
+            <input
+              type="number"
+              min={25}
+              max={500}
+              value={settings.orchestratorStepCap ?? 200}
+              onChange={(event) => {
+                const cap = Math.min(500, Math.max(25, Number(event.target.value) || 200));
+                void persist({ orchestratorStepCap: cap }, `Orchestrator step cap set to ${cap}.`);
+              }}
+            />
+            <span className="hint">Tool &amp; subagent calls allowed per Orchestrator turn before pausing (default 200).</span>
+          </label>
+        </div>
       </div>
 
       <label className="check">

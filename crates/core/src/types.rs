@@ -160,6 +160,10 @@ pub struct ChatSettings {
     /// See the screen and act, one approved action at a time.
     #[serde(default)]
     pub desktop: bool,
+    /// Unrestricted Orchestrator Mode: single point of contact, auto-executes non-destructive
+    /// tools (including hybrid mouse/keyboard computer use, file writes, downloads, ComfyUI, and subagents).
+    #[serde(default)]
+    pub orchestrator: bool,
     /// Folder Code mode may read and edit.
     #[serde(default)]
     pub workspace: String,
@@ -210,6 +214,9 @@ pub struct ToolToggles {
     /// Engine Bridge tools: read-only Local Asset Vault search, headless Blender 5.3 mesh pipeline, and UE 5.8 UBT/log doctor.
     #[serde(default = "default_true")]
     pub engine: bool,
+    /// Hybrid mouse/keyboard computer use (Windows UI Automation + annotated screenshot grid).
+    #[serde(default)]
+    pub desktop_control: bool,
 }
 
 impl Default for ToolToggles {
@@ -224,6 +231,7 @@ impl Default for ToolToggles {
             comfy: true,
             app: true,
             engine: true,
+            desktop_control: false,
         }
     }
 }
@@ -300,6 +308,7 @@ impl Default for ChatSettings {
             code: false,
             plan: false,
             desktop: false,
+            orchestrator: false,
             workspace: String::new(),
             voice: false,
             think: false,
@@ -404,6 +413,22 @@ pub struct AppSettings {
     /// Allow sequential 12 GB GPU VRAM swaps when a local sub-agent specifies a different local model.
     #[serde(default = "default_true")]
     pub local_subagent_vram_swap: bool,
+    /// Dedicated main Orchestrator model (provider-agnostic; empty uses current chat model).
+    #[serde(default)]
+    pub orchestrator_model_id: String,
+    /// Provider slug for orchestrator_model_id (empty infers from catalog / local).
+    #[serde(default)]
+    pub orchestrator_provider: String,
+    /// Default all new chats into Orchestrator Mode.
+    #[serde(default)]
+    pub default_orchestrator_mode: bool,
+    /// Maximum tool/subagent steps per Orchestrator turn (default 200, range 25..=500).
+    #[serde(default = "default_orchestrator_cap")]
+    pub orchestrator_step_cap: u32,
+}
+
+fn default_orchestrator_cap() -> u32 {
+    200
 }
 
 fn default_theme_palette() -> String {
@@ -465,6 +490,10 @@ impl AppSettings {
             executor_model_id: String::new(),
             reviewer_model_id: String::new(),
             local_subagent_vram_swap: true,
+            orchestrator_model_id: String::new(),
+            orchestrator_provider: String::new(),
+            default_orchestrator_mode: false,
+            orchestrator_step_cap: default_orchestrator_cap(),
         }
     }
 }

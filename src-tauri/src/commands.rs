@@ -27,7 +27,7 @@ use crate::keychain::KeychainStore;
 use crate::runtime::{
     self, apply_health, health_snapshot, probe_origin, sync_runtime, validate_origin,
 };
-use crate::tool_runtime::{collect_tools, run_tool_with_preview, tool_needs_approval};
+use crate::tool_runtime::{approval_reason_for_call, collect_tools, run_tool_full};
 use crate::AppState;
 use central_llm_core::SecretStore;
 
@@ -731,14 +731,30 @@ pub fn create_chat(
     let mut chat = store
         .create_chat(provider, &model_id, limit)
         .map_err(|error| error.to_string())?;
+    let mut settings_dirty = false;
+    if settings.default_orchestrator_mode {
+        chat.settings.orchestrator = true;
+        chat.settings.tools.desktop_control = true;
+        chat.settings.tools.files = true;
+        chat.settings.tools.shell = true;
+        chat.settings.tools.web_search = true;
+        chat.settings.tools.web_fetch = true;
+        chat.settings.tools.comfy = true;
+        chat.settings.tools.engine = true;
+        chat.settings.tools.mcp = true;
+        settings_dirty = true;
+    }
     if let Some(pid) = project_id.filter(|value| !value.trim().is_empty()) {
         store
             .set_chat_project(&chat.id, &pid)
             .map_err(|error| error.to_string())?;
         if let Ok(Some(project)) = store.get_project(&pid) {
             central_llm_core::apply_project_defaults(&mut chat.settings, &project);
-            let _ = store.update_chat_settings(&chat.id, &chat.settings);
+            settings_dirty = true;
         }
+    }
+    if settings_dirty {
+        let _ = store.update_chat_settings(&chat.id, &chat.settings);
         chat = store.get_chat(&chat.id).map_err(|error| error.to_string())?;
     }
     Ok(chat)
@@ -1106,6 +1122,26 @@ fn compact_tool_result_text(result: Option<&str>) -> String {
     }
 }
 
+/// Compact older tool results in long Orchestrator runs so multi-phase jobs do not overflow 32k context.
+fn compact_old_tool_messages(messages: &mut [OutgoingMessage], keep_recent: usize) {
+    let total = messages.len();
+    if total <= keep_recent {
+        return;
+    }
+    let cutoff = total.saturating_sub(keep_recent);
+    for msg in messages.iter_mut().take(cutoff) {
+        if msg.role == "tool" && msg.content.chars().count() > 320 {
+            msg.content = format!(
+                "{} [compacted older tool output]",
+                truncate_chars(&msg.content, 260)
+            );
+        }
+        if msg.role == "user" && msg.content.starts_with("[Desktop visual observation]") {
+            msg.images.clear();
+        }
+    }
+}
+
 fn push_history_message(
     outgoing: &mut Vec<OutgoingMessage>,
     message: &ChatMessage,
@@ -1309,10 +1345,19 @@ async fn run_stream(
     for note in crate::helpers::studio_notes(&app, &client, &settings, &request, &chat_id).await {
         request.messages.insert(0, OutgoingMessage::text("system", note));
     }
-    if request.settings.plan {
+    if request.settings.plan && !request.settings.orchestrator {
         request.messages.insert(
             0,
             OutgoingMessage::text("system", central_llm_core::plan_mode_instructions()),
+        );
+    }
+    if request.settings.orchestrator {
+        request.messages.insert(
+            0,
+            OutgoingMessage::text(
+                "system",
+                central_llm_core::orchestrator_mode_instructions(&request.settings.workspace),
+            ),
         );
     }
     if request.settings.code || !request.settings.workspace.trim().is_empty() {
@@ -1456,7 +1501,14 @@ async fn run_stream(
         }
     }
 
-    if !still_loading && request.settings.desktop {
+    if !still_loading {
+    app.state::<AppState>()
+        .desktop_stop
+        .store(false, Ordering::Relaxed);
+    if let Ok(mut slot) = app.state::<AppState>().desktop_chat.lock() {
+        *slot = Some(chat_id.clone());
+    }
+    let model_can_see_images = if request.provider == ProviderId::Local {
         let overrides = app
             .state::<AppState>()
             .store
@@ -1464,32 +1516,14 @@ async fn run_stream(
             .ok()
             .and_then(|store| store.model_context_overrides().ok())
             .unwrap_or_default();
-        let has_mmproj = runtime::prepared_models(&settings, &overrides)
+        runtime::prepared_models(&settings, &overrides)
             .into_iter()
             .find(|model| model.id == request.model)
             .and_then(|model| model.mmproj_path)
-            .is_some();
-        let session = crate::desktop::run_session(
-            &app,
-            &client,
-            &mut request,
-            &key,
-            &flag,
-            &chat_id,
-            &assistant_id,
-            settings.desktop_step_cap,
-            has_mmproj,
-        )
-        .await;
-        final_text = session.text;
-        final_thinking.clear();
-        steps = session.steps;
-        cancelled = session.cancelled;
-        error = session.error;
-        if let Ok(store) = app.state::<AppState>().store.lock() {
-            let _ = store.save_tool_steps(&assistant_id, &final_text, None, &steps);
-        }
-    } else if !still_loading {
+            .is_some()
+    } else {
+        central_llm_core::desktop_can_see(request.provider, &request.model, true).is_ok()
+    };
     let mut repeats = RepeatGuard::default();
     let mut steps_used = 0usize;
     let mut force_answer = false;
@@ -1498,15 +1532,23 @@ async fn run_stream(
     let comfy_tool_available = request.tools.iter().any(|t| t.name == "run_comfy_workflow");
     let halt = Arc::new(AtomicBool::new(false));
     let configured_cap = settings.agent_step_cap.clamp(1, 100) as usize;
-    let step_cap = if request.settings.code {
+    let step_cap = if request.settings.orchestrator {
+        settings.orchestrator_step_cap.clamp(25, 500) as usize
+    } else if request.settings.code {
         configured_cap.max(MAX_TOOL_STEPS)
     } else {
         configured_cap
     };
     for _ in 0..step_cap {
-        if flag.load(Ordering::Relaxed) {
+        if flag.load(Ordering::Relaxed)
+            || app.state::<AppState>().desktop_stop.load(Ordering::Relaxed)
+        {
             cancelled = true;
             break;
+        }
+        // Keep long Orchestrator runs within context by compacting older tool outputs between phases.
+        if request.settings.orchestrator && steps_used > 0 && steps_used % 12 == 0 {
+            compact_old_tool_messages(&mut request.messages, 10);
         }
         if force_answer {
             request.tools.clear();
@@ -1738,6 +1780,7 @@ async fn run_stream(
         request.messages.push(assistant_turn);
         let mut recap = String::from("Tool results. Use these and do not read the same path again.\n");
         let mut pending_cloud_spawns: Vec<ToolCall> = Vec::new();
+        let mut pending_visual_image: Option<central_llm_core::ImagePart> = None;
         let total_calls = calls.len();
         for (call_idx, call) in calls.into_iter().enumerate() {
             if call.name == "spawn_subagent"
@@ -1802,7 +1845,12 @@ async fn run_stream(
                 preview: None,
                 children: Vec::new(),
             };
-            if tool_needs_approval(&settings, &call.name) {
+            if let Some(reason) = approval_reason_for_call(
+                &settings,
+                &request.settings,
+                &call.name,
+                &call.arguments,
+            ) {
                 if call.name == "update_settings" {
                     match crate::app_tools::describe_setting_change(&app, &chat_id, &call.arguments)
                     {
@@ -1820,6 +1868,8 @@ async fn run_stream(
                             continue;
                         }
                     }
+                } else if request.settings.orchestrator {
+                    step.arguments = format!("⚠ {reason}\n{}", step.arguments);
                 }
                 step.status = "approval".into();
                 emit_step(&app, &chat_id, &assistant_id, &step);
@@ -1840,7 +1890,7 @@ async fn run_stream(
                     continue;
                 }
             }
-            if call.name == "remember" && !settings.memory_auto {
+            if call.name == "remember" && !settings.memory_auto && !request.settings.orchestrator {
                 if let Ok(fact) = central_llm_core::fact_text(&call.arguments) {
                     step.arguments = format!("Remember \"{fact}\"");
                 }
@@ -1910,9 +1960,19 @@ async fn run_stream(
             let (result_text, result_preview) = match decision {
                 RepeatDecision::Run => {
                     emit_step(&app, &chat_id, &assistant_id, &step);
-                    let outcome =
-                        run_tool_with_preview(&app, &call.name, &call.arguments, &settings, &chat_id)
-                            .await;
+                    let outcome = run_tool_full(
+                        &app,
+                        &call.name,
+                        &call.arguments,
+                        &settings,
+                        &chat_id,
+                        flag.as_ref(),
+                        request.settings.orchestrator,
+                    )
+                    .await;
+                    if let Some(img) = outcome.image {
+                        pending_visual_image = Some(img);
+                    }
                     (outcome.text, outcome.preview)
                 }
                 RepeatDecision::AlreadySeen => (ALREADY_READ.to_string(), None),
@@ -1963,6 +2023,22 @@ async fn run_stream(
         if from_text {
             request.messages.push(OutgoingMessage::text("user", recap));
         }
+        if let Some(img) = pending_visual_image.take() {
+            if model_can_see_images {
+                // Prune older desktop screenshot images so repeated screen inspections never blow VRAM/context.
+                for msg in &mut request.messages {
+                    if msg.role == "user" && msg.content.starts_with("[Desktop visual observation]") {
+                        msg.images.clear();
+                    }
+                }
+                let mut obs = OutgoingMessage::text(
+                    "user",
+                    "[Desktop visual observation] Here is the latest annotated desktop screenshot (cyan coordinate grid + amber UIA element numbers matching the list above). Continue executing the task.",
+                );
+                obs.images = vec![img];
+                request.messages.push(obs);
+            }
+        }
         if let Ok(store) = app.state::<AppState>().store.lock() {
             let _ = store.save_tool_steps(
                 &assistant_id,
@@ -1974,6 +2050,15 @@ async fn run_stream(
                 },
                 &steps,
             );
+        }
+    }
+    crate::desktop::end_desktop_banner(&app);
+    app.state::<AppState>()
+        .desktop_stop
+        .store(false, Ordering::Relaxed);
+    if let Ok(mut slot) = app.state::<AppState>().desktop_chat.lock() {
+        if slot.as_deref() == Some(chat_id.as_str()) {
+            *slot = None;
         }
     }
     }

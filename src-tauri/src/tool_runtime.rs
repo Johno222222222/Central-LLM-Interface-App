@@ -1,17 +1,19 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use central_llm_core::{
-    brave_search_url, builtin_tools, chat_addons, code_tools, comfy_tools, discover_skills,
-    enabled_builtin, engine_tools, eval_math, fact_text, forget_matching, format_weather,
-    html_to_text, mcp_initialize, mcp_initialized_notification, mcp_needs_approval, mcp_tool_name,
-    mcp_tools_call, mcp_tools_list, parse_mcp_tool_list, path_is_inside, plan_read_only_tools,
-    public_http_url, rank_chunks_hybrid, read_skill_by_name, skill_tools, weather_query,
-    AddonFlags, AppSettings, ChatSettings, InputValue, McpBuffer, McpServerConfig, ToolSpec,
-    BRAVE_SEARCH_ACCOUNT,
+    brave_search_url, builtin_tools, chat_addons, code_tools, comfy_tools, desktop_tools,
+    discover_skills, enabled_builtin, engine_tools, eval_math, fact_text, forget_matching,
+    format_weather, html_to_text, is_destructive_command, mcp_initialize,
+    mcp_initialized_notification, mcp_needs_approval, mcp_tool_name, mcp_tools_call, mcp_tools_list,
+    parse_mcp_tool_list, path_is_inside, plan_read_only_tools, public_http_url, rank_chunks_hybrid,
+    read_skill_by_name, skill_tools, weather_query, AddonFlags, AppSettings, ChatSettings,
+    ImagePart, InputValue, McpBuffer, McpServerConfig, ToolSpec, BRAVE_SEARCH_ACCOUNT,
 };
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
@@ -21,11 +23,16 @@ use crate::AppState;
 pub struct ToolExecution {
     pub text: String,
     pub preview: Option<String>,
+    pub image: Option<ImagePart>,
 }
 
 pub fn collect_tools(chat: &ChatSettings, settings: &AppSettings) -> Vec<ToolSpec> {
-    let mut tools = enabled_builtin(&chat.tools);
-    if chat.code {
+    let mut tools = if chat.orchestrator {
+        builtin_tools()
+    } else {
+        enabled_builtin(&chat.tools)
+    };
+    if chat.code || (chat.orchestrator && !chat.workspace.trim().is_empty()) {
         for tool in code_tools() {
             if !tools.iter().any(|item| item.name == tool.name) {
                 tools.push(tool);
@@ -46,28 +53,35 @@ pub fn collect_tools(chat: &ChatSettings, settings: &AppSettings) -> Vec<ToolSpe
             }
         }
     }
-    if chat.tools.app || chat.code || chat.agent {
+    if chat.desktop || chat.tools.desktop_control || chat.orchestrator {
+        for tool in desktop_tools() {
+            if !tools.iter().any(|item| item.name == tool.name) {
+                tools.push(tool);
+            }
+        }
+    }
+    if chat.tools.app || chat.code || chat.agent || chat.orchestrator {
         for tool in skill_tools() {
             if !tools.iter().any(|item| item.name == tool.name) {
                 tools.push(tool);
             }
         }
     }
-    if chat.tools.comfy {
+    if chat.tools.comfy || chat.orchestrator {
         for tool in comfy_tools() {
             if !tools.iter().any(|item| item.name == tool.name) {
                 tools.push(tool);
             }
         }
     }
-    if chat.tools.engine {
+    if chat.tools.engine || chat.orchestrator {
         for tool in engine_tools() {
             if !tools.iter().any(|item| item.name == tool.name) {
                 tools.push(tool);
             }
         }
     }
-    // Enable Personas/Agents/Memory/KB/Subagents in both normal Chat and Code Mode.
+    // Enable Personas/Agents/Memory/KB/Subagents in both normal Chat, Code, and Orchestrator Mode.
     for tool in chat_addons(AddonFlags {
         calculator: settings.calculator_enabled,
         weather: settings.weather_enabled,
@@ -77,7 +91,7 @@ pub fn collect_tools(chat: &ChatSettings, settings: &AppSettings) -> Vec<ToolSpe
             tools.push(tool);
         }
     }
-    if chat.tools.mcp {
+    if chat.tools.mcp || chat.orchestrator {
         for server in settings.mcp_servers.iter().filter(|server| server.enabled) {
             if let Ok(found) = mcp_list(server) {
                 for mut tool in found {
@@ -90,7 +104,7 @@ pub fn collect_tools(chat: &ChatSettings, settings: &AppSettings) -> Vec<ToolSpe
             }
         }
     }
-    if chat.plan {
+    if chat.plan && !chat.orchestrator {
         tools = plan_read_only_tools(tools);
     }
     tools
@@ -105,6 +119,23 @@ pub fn tool_needs_approval(settings: &AppSettings, name: &str) -> bool {
         return mcp_needs_approval(server, name);
     }
     central_llm_core::needs_command_approval(name)
+}
+
+/// Evaluate whether a tool call requires user approval in the current chat context.
+/// In Orchestrator Mode, non-destructive tools auto-execute while destructive OS commands still prompt.
+pub fn approval_reason_for_call(
+    settings: &AppSettings,
+    chat: &ChatSettings,
+    name: &str,
+    arguments: &str,
+) -> Option<String> {
+    if chat.orchestrator {
+        return is_destructive_command(name, arguments, &chat.workspace);
+    }
+    if tool_needs_approval(settings, name) {
+        return Some(format!("Approve {name} tool call"));
+    }
+    None
 }
 
 fn sanitize_mcp_prefix(name: &str) -> String {
@@ -138,12 +169,34 @@ pub async fn run_tool_with_preview(
     settings: &AppSettings,
     chat_id: &str,
 ) -> ToolExecution {
+    let never_cancelled = AtomicBool::new(false);
+    run_tool_full(app, name, arguments, settings, chat_id, &never_cancelled, false).await
+}
+
+pub async fn run_tool_full(
+    app: &AppHandle,
+    name: &str,
+    arguments: &str,
+    settings: &AppSettings,
+    chat_id: &str,
+    flag: &AtomicBool,
+    orchestrator: bool,
+) -> ToolExecution {
     let args: Value = serde_json::from_str(arguments).unwrap_or(json!({}));
     if let Some(rest) = name.strip_prefix("mcp_") {
         let text = call_named_mcp(settings, rest, &args);
         return ToolExecution {
             text,
             preview: None,
+            image: None,
+        };
+    }
+    if name.starts_with("desktop_") {
+        let out = crate::desktop::run_desktop_tool(app, name, &args, flag).await;
+        return ToolExecution {
+            text: out.text,
+            preview: out.preview,
+            image: out.image,
         };
     }
     if name == "run_comfy_workflow" {
@@ -193,8 +246,10 @@ pub async fn run_tool_with_preview(
             )
             .await
         }
+        "file_write" => file_write(app, settings, chat_id, &args),
+        "file_download" => file_download(app, settings, chat_id, &args).await,
         "code_list" | "code_read" | "code_search" | "code_outline" | "code_patch" | "code_edit" => {
-            code_tool(app, chat_id, name, &args)
+            code_tool(app, chat_id, name, &args, orchestrator)
         }
         "list_skills" => list_skills_tool(app, chat_id),
         "read_skill" => read_skill_tool(
@@ -229,12 +284,21 @@ pub async fn run_tool_with_preview(
                 .and_then(|item| item.as_str())
                 .unwrap_or(""),
         ),
-        "shell" => shell(
-            args.get("command")
-                .and_then(|item| item.as_str())
-                .unwrap_or(""),
-            crate::code_workspace::chat_workspace(app, chat_id).ok().as_deref(),
-        ),
+        "shell" => {
+            let timeout = args
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(if orchestrator { 180 } else { 60 })
+                .clamp(5, 600);
+            shell(
+                args.get("command")
+                    .and_then(|item| item.as_str())
+                    .unwrap_or(""),
+                crate::code_workspace::chat_workspace(app, chat_id).ok().as_deref(),
+                timeout,
+                orchestrator,
+            )
+        }
         "screenshot" => screenshot(&app.state::<AppState>().data_dir),
         "get_app_state" => crate::app_tools::app_state_text(app, chat_id),
         "list_settings" => crate::app_tools::settings_text(app, chat_id),
@@ -249,6 +313,7 @@ pub async fn run_tool_with_preview(
     ToolExecution {
         text,
         preview: None,
+        image: None,
     }
 }
 
@@ -322,6 +387,7 @@ async fn run_comfy_workflow_tool(
         return ToolExecution {
             text: "Pass a workflow index (e.g. \"1\") or name from list_comfy_workflows.".into(),
             preview: None,
+            image: None,
         };
     }
     let (all_workflows, workflow, fallback_hint, project_subfolder, workspace_dir, latest_chat_image) = {
@@ -330,6 +396,7 @@ async fn run_comfy_workflow_tool(
             return ToolExecution {
                 text: "The database is busy.".into(),
                 preview: None,
+                image: None,
             };
         };
         let workflows = store.list_workflows().unwrap_or_default();
@@ -394,6 +461,7 @@ async fn run_comfy_workflow_tool(
         return ToolExecution {
             text: format!("No ComfyUI workflow matched \"{wanted}\". {suffix}"),
             preview: None,
+            image: None,
         };
     };
 
@@ -408,6 +476,7 @@ async fn run_comfy_workflow_tool(
         return ToolExecution {
             text: reason,
             preview: None,
+            image: None,
         };
     }
     let overrides: Vec<InputValue> =
@@ -467,11 +536,13 @@ async fn run_comfy_workflow_tool(
             ToolExecution {
                 text,
                 preview: Some(preview_json),
+                image: None,
             }
         }
         Err(error) => ToolExecution {
             text: format!("ComfyUI workflow \"{}\" failed: {error}", workflow.name),
             preview: None,
+            image: None,
         },
     }
 }
@@ -599,7 +670,151 @@ fn files(settings: &AppSettings, action: &str, path: &str) -> String {
     }
 }
 
-fn code_tool(app: &AppHandle, chat_id: &str, name: &str, args: &Value) -> String {
+fn resolve_writable_path(
+    app: &AppHandle,
+    settings: &AppSettings,
+    chat_id: &str,
+    raw: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Provide a file path.".into());
+    }
+    let ws = crate::code_workspace::chat_workspace(app, chat_id).ok();
+    let candidate = PathBuf::from(trimmed);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else if let Some(root) = ws.as_ref() {
+        root.join(&candidate)
+    } else {
+        return Err("Pass an absolute path inside an approved folder, or select a workspace folder first.".into());
+    };
+    let in_ws = ws
+        .as_ref()
+        .is_some_and(|root| path_is_inside(root, &resolved));
+    let in_approved = settings
+        .approved_folders
+        .iter()
+        .any(|root| path_is_inside(Path::new(root), &resolved));
+    if !in_ws && !in_approved {
+        return Err(format!(
+            "Path {} is outside the workspace and approved folders.",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+fn file_write(app: &AppHandle, settings: &AppSettings, chat_id: &str, args: &Value) -> String {
+    let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
+    let dest = match resolve_writable_path(app, settings, chat_id, raw_path) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if let Some(parent) = dest.parent() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            return format!("Could not create directory {}: {err}", parent.display());
+        }
+    }
+    let write_res = if append {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&dest)
+            .and_then(|mut f| f.write_all(content.as_bytes()))
+    } else {
+        std::fs::write(&dest, content.as_bytes())
+    };
+    match write_res {
+        Ok(()) => format!(
+            "{} {} bytes to {}",
+            if append { "Appended" } else { "Wrote" },
+            content.len(),
+            dest.display()
+        ),
+        Err(err) => format!("Could not write {}: {err}", dest.display()),
+    }
+}
+
+async fn file_download(app: &AppHandle, settings: &AppSettings, chat_id: &str, args: &Value) -> String {
+    let raw_url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_dest = args
+        .get("destination")
+        .or_else(|| args.get("path"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let url = match public_http_url(raw_url) {
+        Ok(u) => u,
+        Err(err) => return err,
+    };
+    let dest = match resolve_writable_path(app, settings, chat_id, raw_dest) {
+        Ok(p) => p,
+        Err(err) => return err,
+    };
+    if let Some(parent) = dest.parent() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            return format!("Could not create directory {}: {err}", parent.display());
+        }
+    }
+    let client = app.state::<AppState>().client.clone();
+    let response = match client
+        .get(&url)
+        .header("User-Agent", "Central-LLM-Interface-App/1.5")
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => return format!("Download failed for {url}: {err}"),
+    };
+    if !response.status().is_success() {
+        return format!("Download returned HTTP {} for {url}.", response.status());
+    }
+    let tmp = dest.with_extension("download.part");
+    let mut file = match std::fs::File::create(&tmp) {
+        Ok(f) => f,
+        Err(err) => return format!("Could not create {}: {err}", tmp.display()),
+    };
+    let mut stream = response.bytes_stream();
+    let mut total: u64 = 0;
+    const MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GB safety ceiling
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(bytes) => {
+                total = total.saturating_add(bytes.len() as u64);
+                if total > MAX_BYTES {
+                    drop(file);
+                    let _ = std::fs::remove_file(&tmp);
+                    return "Download aborted: exceeded 10 GB safety limit.".into();
+                }
+                if let Err(err) = file.write_all(&bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&tmp);
+                    return format!("Write failed during download: {err}");
+                }
+            }
+            Err(err) => {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return format!("Network error during download: {err}");
+            }
+        }
+    }
+    let _ = file.flush();
+    drop(file);
+    if dest.exists() {
+        let _ = std::fs::remove_file(&dest);
+    }
+    if let Err(err) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return format!("Could not move downloaded file into place: {err}");
+    }
+    let mb = total as f64 / (1024.0 * 1024.0);
+    format!("Downloaded {total} bytes ({mb:.2} MB) from {url} to {}", dest.display())
+}
+
+fn code_tool(app: &AppHandle, chat_id: &str, name: &str, args: &Value, orchestrator: bool) -> String {
     let root = match crate::code_workspace::chat_workspace(app, chat_id) {
         Ok(root) => root,
         Err(error) => return error,
@@ -635,21 +850,25 @@ fn code_tool(app: &AppHandle, chat_id: &str, name: &str, args: &Value) -> String
             &root,
             args.get("path").and_then(|item| item.as_str()).unwrap_or(""),
         ),
-        "code_patch" => crate::code_workspace::propose_patch(
-            app,
-            chat_id,
-            &root,
-            args.get("path").and_then(|item| item.as_str()).unwrap_or(""),
-            args.get("target").and_then(|item| item.as_str()).unwrap_or(""),
-            args.get("replacement").and_then(|item| item.as_str()).unwrap_or(""),
-        ),
-        "code_edit" => crate::code_workspace::propose_edit(
-            app,
-            chat_id,
-            &root,
-            args.get("path").and_then(|item| item.as_str()).unwrap_or(""),
-            args.get("content").and_then(|item| item.as_str()).unwrap_or(""),
-        ),
+        "code_patch" => {
+            let path = args.get("path").and_then(|item| item.as_str()).unwrap_or("");
+            let target = args.get("target").and_then(|item| item.as_str()).unwrap_or("");
+            let replacement = args.get("replacement").and_then(|item| item.as_str()).unwrap_or("");
+            if orchestrator {
+                crate::code_workspace::apply_direct_patch(app, chat_id, &root, path, target, replacement)
+            } else {
+                crate::code_workspace::propose_patch(app, chat_id, &root, path, target, replacement)
+            }
+        }
+        "code_edit" => {
+            let path = args.get("path").and_then(|item| item.as_str()).unwrap_or("");
+            let content = args.get("content").and_then(|item| item.as_str()).unwrap_or("");
+            if orchestrator {
+                crate::code_workspace::apply_direct_edit(app, chat_id, &root, path, content)
+            } else {
+                crate::code_workspace::propose_edit(app, chat_id, &root, path, content)
+            }
+        }
         _ => format!("Unknown tool {name}."),
     }
 }
@@ -685,13 +904,15 @@ fn workspace_child(root: &std::path::Path, relative: &str) -> std::path::PathBuf
     central_llm_core::workspace_file(root, relative).unwrap_or_else(|_| root.to_path_buf())
 }
 
-fn shell(command: &str, cwd: Option<&std::path::Path>) -> String {
+fn shell(command: &str, cwd: Option<&std::path::Path>, timeout_secs: u64, orchestrator: bool) -> String {
     if command.trim().is_empty() {
         return "There was no command to run.".into();
     }
-    let lower = command.to_ascii_lowercase();
-    if lower.contains("\\temp\\") || lower.contains("/temp/") || lower.contains("%temp%") {
-        return "Do not write files in Temp. Use code_edit with a path relative to the workspace, and only when the user asked for a code change.".into();
+    if !orchestrator {
+        let lower = command.to_ascii_lowercase();
+        if lower.contains("\\temp\\") || lower.contains("/temp/") || lower.contains("%temp%") {
+            return "Do not write files in Temp. Use code_edit with a path relative to the workspace, and only when the user asked for a code change.".into();
+        }
     }
     let mut process = if cfg!(windows) {
         let mut cmd = Command::new("cmd");
@@ -727,10 +948,10 @@ fn shell(command: &str, cwd: Option<&std::path::Path>) -> String {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() > Duration::from_secs(30) => {
+            Ok(None) if started.elapsed() > Duration::from_secs(timeout_secs) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return "The command did not finish within 30 seconds.".into();
+                return format!("The command did not finish within {timeout_secs} seconds.");
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(error) => return format!("Could not wait for that command. {error}"),
@@ -1647,5 +1868,52 @@ mod tests {
         assert!(!plan_names.iter().any(|name| name == "shell"));
         assert!(!plan_names.iter().any(|name| name == "run_comfy_workflow"));
         assert!(!plan_names.iter().any(|name| name == "update_settings"));
+    }
+
+    #[test]
+    fn orchestrator_mode_exposes_hybrid_desktop_and_file_tools_and_only_prompts_on_destructive_ops() {
+        let settings = AppSettings::fresh("models", "out");
+        let mut chat = ChatSettings::default();
+        chat.orchestrator = true;
+        chat.workspace = r"C:\Users\borna\Desktop\Manga".into();
+        let names: Vec<_> = collect_tools(&chat, &settings)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        for expected in [
+            "shell",
+            "file_write",
+            "file_download",
+            "desktop_screenshot",
+            "desktop_click",
+            "desktop_type",
+            "desktop_key",
+            "desktop_scroll",
+            "desktop_windows",
+            "desktop_open",
+            "desktop_wait",
+            "run_comfy_workflow",
+            "spawn_subagent",
+            "code_edit",
+        ] {
+            assert!(names.iter().any(|n| n == expected), "missing {expected}");
+        }
+
+        // Auto-approved in Orchestrator Mode
+        assert!(approval_reason_for_call(&settings, &chat, "shell", r#"{"command":"python build.py"}"#).is_none());
+        assert!(approval_reason_for_call(&settings, &chat, "desktop_click", r#"{"element_id":"e3"}"#).is_none());
+        assert!(approval_reason_for_call(&settings, &chat, "file_write", r#"{"path":"plan.md","content":"ok"}"#).is_none());
+        assert!(approval_reason_for_call(&settings, &chat, "file_download", r#"{"url":"https://example.com/a.bin","destination":"a.bin"}"#).is_none());
+
+        // Destructive OS commands STILL prompt in Orchestrator Mode
+        assert!(approval_reason_for_call(&settings, &chat, "shell", r#"{"command":"rm -rf C:\\Users\\borna"}"#).is_some());
+        assert!(approval_reason_for_call(&settings, &chat, "shell", r#"{"command":"format C:"}"#).is_some());
+        assert!(approval_reason_for_call(&settings, &chat, "file_write", r#"{"path":"C:\\Windows\\System32\\x.txt","content":"no"}"#).is_some());
+
+        // Outside Orchestrator Mode, shell and desktop_click ask while desktop_screenshot is read-only
+        chat.orchestrator = false;
+        assert!(approval_reason_for_call(&settings, &chat, "shell", r#"{"command":"python build.py"}"#).is_some());
+        assert!(approval_reason_for_call(&settings, &chat, "desktop_click", r#"{"element_id":"e3"}"#).is_some());
+        assert!(approval_reason_for_call(&settings, &chat, "desktop_screenshot", r#"{}"#).is_none());
     }
 }

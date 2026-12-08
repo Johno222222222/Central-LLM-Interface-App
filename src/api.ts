@@ -1977,6 +1977,10 @@ const preview = {
     executorModelId: "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
     reviewerModelId: "Agents-A1-4B-Q4_K_M.gguf",
     localSubagentVramSwap: true,
+    orchestratorModelId: "Gemma-4-12B-Vision-Q4_K_M.gguf",
+    orchestratorProvider: "local",
+    defaultOrchestratorMode: false,
+    orchestratorStepCap: 200,
   } as AppSettings,
   runtime: {
     mode: "bundled",

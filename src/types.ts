@@ -34,6 +34,7 @@ export interface ChatSettings {
   code: boolean;
   plan?: boolean;
   desktop: boolean;
+  orchestrator?: boolean;
   workspace: string;
   voice: boolean;
   think: boolean;
@@ -64,6 +65,7 @@ export interface ToolToggles {
   comfy?: boolean;
   app: boolean;
   engine?: boolean;
+  desktopControl?: boolean;
 }
 
 export interface ToolStep {
@@ -131,6 +133,7 @@ export interface ScheduledTask {
   lastOutput: string;
   lastChatId: string;
   createdAt: string;
+  orchestratorMode?: boolean;
 }
 
 export interface ModelDownloadProgress {
@@ -194,6 +197,10 @@ export interface AppSettings {
   executorModelId?: string;
   reviewerModelId?: string;
   localSubagentVramSwap?: boolean;
+  orchestratorModelId?: string;
+  orchestratorProvider?: string;
+  defaultOrchestratorMode?: boolean;
+  orchestratorStepCap?: number;
 }
 
 export interface EngineNodeStatus {
@@ -668,6 +675,7 @@ export function defaultChatSettings(): ChatSettings {
     code: false,
     plan: false,
     desktop: false,
+    orchestrator: false,
     workspace: "",
     voice: false,
     think: false,
@@ -682,6 +690,7 @@ export function defaultChatSettings(): ChatSettings {
       comfy: true,
       app: true,
       engine: true,
+      desktopControl: false,
     },
     personaId: "",
     agentId: "",
@@ -692,9 +701,10 @@ export function defaultChatSettings(): ChatSettings {
 
 export const TOOL_TOGGLES: { key: keyof ToolToggles; label: string; hint: string }[] = [
   { key: "webSearch", label: "Web search", hint: "Needs a Brave Search key" },
-  { key: "webFetch", label: "Web fetch", hint: "Public http and https pages" },
-  { key: "files", label: "Files", hint: "Read folders you approve" },
-  { key: "shell", label: "Shell", hint: "You approve each command" },
+  { key: "webFetch", label: "Web fetch & download", hint: "Fetch public pages & download files" },
+  { key: "files", label: "Files", hint: "Read & write files in approved folders" },
+  { key: "shell", label: "Shell", hint: "Run commands (auto in Orchestrator; destructive OS guard active)" },
+  { key: "desktopControl", label: "Computer Use", hint: "Hybrid Windows UI Automation + screenshot grid mouse & keyboard" },
   { key: "screenshot", label: "Screenshot", hint: "Capture the primary screen" },
   { key: "comfy", label: "ComfyUI", hint: "Run workflows inline with 12 GB VRAM swap" },
   { key: "engine", label: "Engine Bridge", hint: "Local Asset Vault, headless Blender 5.3 FBX, UE 5.8 UBT/logs" },

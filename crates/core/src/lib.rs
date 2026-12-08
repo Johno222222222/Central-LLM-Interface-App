@@ -138,14 +138,14 @@ pub use studio::{
 pub use tokens::{estimate_thread_tokens, estimate_tokens, format_context, title_from_message};
 pub use tools::{
     anthropic_tools, brave_search_url, build_comfy_media_policy, builtin_tools, code_tools,
-    comfy_tool_guidance, comfy_tools,
+    comfy_tool_guidance, comfy_tools, desktop_tools,
     enabled_builtin, encode_mcp_message, engine_tools, extract_text_tool_calls, gemini_tools,
-    html_to_text, mcp_initialize, mcp_initialized_notification, mcp_tool_name, mcp_tools_call,
-    mcp_tools_list, needs_command_approval, openai_tools, parse_mcp_tool_list, path_is_inside,
-    paths_contain, plan_mode_instructions, plan_read_only_tools, public_http_url, skill_tools,
-    tool_enabled, tool_guidance, McpBuffer, ParsedToolCall, RepeatDecision, RepeatGuard,
-    TextTools, ToolSpec, ALREADY_READ, BRAVE_SEARCH_ACCOUNT, MAX_TOOL_ROUNDS, MAX_TOOL_STEPS,
-    STEP_LIMIT_REACHED,
+    html_to_text, is_destructive_command, mcp_initialize, mcp_initialized_notification,
+    mcp_tool_name, mcp_tools_call, mcp_tools_list, needs_command_approval, openai_tools,
+    orchestrator_mode_instructions, parse_mcp_tool_list, path_is_inside, paths_contain,
+    plan_mode_instructions, plan_read_only_tools, public_http_url, skill_tools, tool_enabled,
+    tool_guidance, McpBuffer, ParsedToolCall, RepeatDecision, RepeatGuard, TextTools, ToolSpec,
+    ALREADY_READ, BRAVE_SEARCH_ACCOUNT, MAX_TOOL_ROUNDS, MAX_TOOL_STEPS, STEP_LIMIT_REACHED,
 };
 pub use types::*;
 

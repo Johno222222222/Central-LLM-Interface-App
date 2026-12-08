@@ -469,7 +469,14 @@ function ToolStepCard({
         {stepDuration(step, now) ? ` · ${stepDuration(step, now)}` : ""}
       </summary>
       {comfyPreview ? <ComfyInlinePreview payload={comfyPreview} onZoomImage={onZoomImage} /> : null}
-      {step.name === "desktop" && step.preview ? <img className="desktop-shot" src={step.preview} alt="" /> : null}
+      {(step.name === "desktop" || step.name === "desktop_screenshot") && step.preview ? (
+        <img
+          className="desktop-shot"
+          src={step.preview}
+          alt="Annotated desktop screenshot"
+          onClick={() => onZoomImage?.(step.preview!, "Desktop Screenshot")}
+        />
+      ) : null}
       {step.name === "update_settings" && step.status === "approval" ? (
         <div className="approval-card">
           <strong>Change setting</strong>

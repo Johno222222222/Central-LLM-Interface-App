@@ -52,6 +52,9 @@ pub struct ScheduledTask {
     pub last_chat_id: String,
     #[serde(default)]
     pub created_at: String,
+    /// When true, this scheduled task runs with full Orchestrator tools (file writes, ComfyUI, subagents, non-destructive shell) instead of read-only.
+    #[serde(default)]
+    pub orchestrator_mode: bool,
 }
 
 /// Normalize "H:MM" or "HH:MM" into strict "HH:MM" 24-hour form, or return Err.
@@ -117,16 +120,27 @@ pub fn schedule_safe_tools(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
         .filter(|tool| {
             !tool.risky
                 && !crate::plugins::needs_each_call(&tool.name)
-                && !matches!(
-                    tool.name.as_str(),
-                    "code_edit"
-                        | "shell"
-                        | "update_settings"
-                        | "open_tab"
-                        | "run_comfy_workflow"
-                        | "screenshot"
-                        | "spawn_subagent"
-                )
+            && !matches!(
+                tool.name.as_str(),
+                "code_edit"
+                    | "code_patch"
+                    | "file_write"
+                    | "file_download"
+                    | "shell"
+                    | "update_settings"
+                    | "open_tab"
+                    | "run_comfy_workflow"
+                    | "screenshot"
+                    | "desktop_screenshot"
+                    | "desktop_click"
+                    | "desktop_type"
+                    | "desktop_key"
+                    | "desktop_scroll"
+                    | "desktop_windows"
+                    | "desktop_open"
+                    | "desktop_wait"
+                    | "spawn_subagent"
+            )
         })
         .collect()
 }
@@ -173,6 +187,7 @@ mod tests {
             last_output: String::new(),
             last_chat_id: String::new(),
             created_at: "2026-12-02T00:00:00Z".into(),
+            orchestrator_mode: false,
         }
     }
 

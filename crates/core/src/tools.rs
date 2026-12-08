@@ -64,12 +64,40 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
             risky: true,
         },
         ToolSpec {
-            name: "shell".into(),
-            title: "Shell".into(),
-            description: "Run one command after the user approves it.".into(),
+            name: "file_write".into(),
+            title: "Write file".into(),
+            description: "Create, overwrite, or append UTF-8 text to a file inside the active workspace or an approved folder. Parent folders are created automatically.".into(),
             parameters: object_schema(
                 json!({
-                    "command": {"type": "string", "description": "The command line to run"}
+                    "path": {"type": "string", "description": "Absolute path inside an approved folder, or relative path inside the active workspace"},
+                    "content": {"type": "string", "description": "UTF-8 text content to write"},
+                    "append": {"type": "boolean", "description": "Append instead of overwriting (default false)"}
+                }),
+                &["path", "content"],
+            ),
+            risky: true,
+        },
+        ToolSpec {
+            name: "file_download".into(),
+            title: "Download file".into(),
+            description: "Download a public http(s) binary or text file (model weights, LoRAs, assets, scripts, archives) directly to disk inside the workspace or an approved folder.".into(),
+            parameters: object_schema(
+                json!({
+                    "url": {"type": "string", "description": "Public http or https URL to download"},
+                    "destination": {"type": "string", "description": "Absolute destination file path (or relative path inside the active workspace)"}
+                }),
+                &["url", "destination"],
+            ),
+            risky: true,
+        },
+        ToolSpec {
+            name: "shell".into(),
+            title: "Shell".into(),
+            description: "Run a shell command (cmd / PowerShell / Python / scripts). In Orchestrator Mode non-destructive commands execute automatically; destructive OS commands prompt for confirmation.".into(),
+            parameters: object_schema(
+                json!({
+                    "command": {"type": "string", "description": "The command line to run"},
+                    "timeout_secs": {"type": "integer", "description": "Optional timeout in seconds (default 60, Orchestrator default 180, max 600)"}
                 }),
                 &["command"],
             ),
@@ -330,6 +358,122 @@ pub fn engine_tools() -> Vec<ToolSpec> {
     ]
 }
 
+/// True hybrid Windows UI Automation + annotated screenshot grid mouse/keyboard computer-use tools.
+pub fn desktop_tools() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "desktop_screenshot".into(),
+            title: "Desktop screenshot + UI tree".into(),
+            description: "Capture the screen with a labeled coordinate grid overlay AND inspect interactive Windows UI Automation elements (buttons, inputs, tabs, menus) with exact IDs and (x, y) coordinates. Always call this before clicking unfamiliar UI.".into(),
+            parameters: object_schema(
+                json!({
+                    "grid": {"type": "boolean", "description": "Draw a labeled coordinate grid on the screenshot for visual grounding (default true)"},
+                    "include_uia": {"type": "boolean", "description": "Query Windows UI Automation interactive elements for the foreground window (default true)"}
+                }),
+                &[],
+            ),
+            risky: false,
+        },
+        ToolSpec {
+            name: "desktop_click".into(),
+            title: "Desktop click / drag".into(),
+            description: "Move the mouse and click, double-click, right-click, or drag. Prefer element_id from desktop_screenshot (e.g. \"e5\") for exact targeting, or pass screenshot pixel coordinates (x, y).".into(),
+            parameters: object_schema(
+                json!({
+                    "element_id": {"type": "string", "description": "Optional element ID from the latest desktop_screenshot UIA list (e.g. \"e12\")"},
+                    "x": {"type": "integer", "description": "X coordinate in screenshot space (origin top-left)"},
+                    "y": {"type": "integer", "description": "Y coordinate in screenshot space (origin top-left)"},
+                    "button": {"type": "string", "enum": ["left", "right", "double", "middle", "drag"], "description": "Mouse action (default left)"},
+                    "to_x": {"type": "integer", "description": "Destination X coordinate when button is \"drag\""},
+                    "to_y": {"type": "integer", "description": "Destination Y coordinate when button is \"drag\""},
+                    "label": {"type": "string", "description": "Short human description of what you are clicking"}
+                }),
+                &[],
+            ),
+            risky: true,
+        },
+        ToolSpec {
+            name: "desktop_type".into(),
+            title: "Desktop type text".into(),
+            description: "Type or paste text into the active input field. Optionally pass element_id to click and focus that UI element first, and press_enter to submit.".into(),
+            parameters: object_schema(
+                json!({
+                    "text": {"type": "string", "description": "Text to enter"},
+                    "element_id": {"type": "string", "description": "Optional UIA element ID to click before typing"},
+                    "press_enter": {"type": "boolean", "description": "Press Enter after typing (default false)"}
+                }),
+                &["text"],
+            ),
+            risky: true,
+        },
+        ToolSpec {
+            name: "desktop_key".into(),
+            title: "Desktop key / hotkey".into(),
+            description: "Press a single key or hotkey chord such as [\"ctrl\",\"s\"], [\"alt\",\"tab\"], [\"win\",\"r\"], or [\"enter\"].".into(),
+            parameters: object_schema(
+                json!({
+                    "keys": {"type": "array", "items": {"type": "string"}, "description": "Key names pressed together in order"},
+                    "label": {"type": "string", "description": "Short description of the shortcut"}
+                }),
+                &["keys"],
+            ),
+            risky: true,
+        },
+        ToolSpec {
+            name: "desktop_scroll".into(),
+            title: "Desktop scroll".into(),
+            description: "Scroll vertically at a coordinate or UIA element_id. Positive dy scrolls up; negative dy scrolls down.".into(),
+            parameters: object_schema(
+                json!({
+                    "element_id": {"type": "string", "description": "Optional UIA element ID to hover before scrolling"},
+                    "x": {"type": "integer", "description": "X coordinate in screenshot space"},
+                    "y": {"type": "integer", "description": "Y coordinate in screenshot space"},
+                    "dy": {"type": "integer", "description": "Scroll wheel ticks (negative = down, positive = up, default -4)"}
+                }),
+                &[],
+            ),
+            risky: true,
+        },
+        ToolSpec {
+            name: "desktop_windows".into(),
+            title: "Desktop windows".into(),
+            description: "List open top-level desktop windows, or focus/minimize/maximize a specific window by title substring.".into(),
+            parameters: object_schema(
+                json!({
+                    "action": {"type": "string", "enum": ["list", "focus", "minimize", "maximize"], "description": "list (default), focus, minimize, or maximize"},
+                    "title": {"type": "string", "description": "Case-insensitive window title substring for focus/minimize/maximize"}
+                }),
+                &[],
+            ),
+            risky: false,
+        },
+        ToolSpec {
+            name: "desktop_open".into(),
+            title: "Desktop open app / URL".into(),
+            description: "Launch a Windows application, executable path, folder, or URL.".into(),
+            parameters: object_schema(
+                json!({
+                    "target": {"type": "string", "description": "Executable name, absolute path, folder path, or URL (e.g. \"notepad\", \"https://...\", \"C:\\\\...\")"}
+                }),
+                &["target"],
+            ),
+            risky: true,
+        },
+        ToolSpec {
+            name: "desktop_wait".into(),
+            title: "Desktop wait".into(),
+            description: "Wait for a GUI transition, app launch, or render before taking the next screenshot.".into(),
+            parameters: object_schema(
+                json!({
+                    "ms": {"type": "integer", "description": "Milliseconds to wait (100 to 30000, default 1000)"}
+                }),
+                &[],
+            ),
+            risky: false,
+        },
+    ]
+}
+
 /// Filter tools for read-only Plan Mode so investigation cannot mutate files, settings, or run shell/ComfyUI generation.
 pub fn plan_read_only_tools(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
     tools
@@ -339,10 +483,17 @@ pub fn plan_read_only_tools(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
                 tool.name.as_str(),
                 "code_edit"
                     | "code_patch"
+                    | "file_write"
+                    | "file_download"
                     | "shell"
                     | "update_settings"
                     | "run_comfy_workflow"
                     | "blender_process_mesh"
+                    | "desktop_click"
+                    | "desktop_type"
+                    | "desktop_key"
+                    | "desktop_scroll"
+                    | "desktop_open"
             ) && !crate::plugins::needs_each_call(&tool.name)
         })
         .collect()
@@ -350,6 +501,166 @@ pub fn plan_read_only_tools(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
 
 pub fn plan_mode_instructions() -> &'static str {
     "PLAN MODE (READ-ONLY): Investigate using read-only tools only (such as code_list, code_read, code_search, list_comfy_workflows, search_knowledge). Do NOT propose file edits, run shell commands, write scripts to search for ComfyUI workflows, or mutate state. Produce a clear step-by-step plan naming the exact files or built-in tools (such as run_comfy_workflow with a real workflow id from list_comfy_workflows) to execute once the user clicks Approve & Execute."
+}
+
+pub fn orchestrator_mode_instructions(workspace: &str) -> String {
+    let ws_line = if workspace.trim().is_empty() {
+        "Active workspace: none selected yet (you may create or write inside any approved folder such as Desktop or project directories).".to_string()
+    } else {
+        format!("Active workspace: {workspace}. Persist plans, scripts, and outputs here.")
+    };
+    format!(
+        "ORCHESTRATOR MODE (AUTONOMOUS EXECUTION — SINGLE POINT OF CONTACT):\n\
+         You are the main Orchestrator in complete charge of planning and executing the user's request end-to-end. The user only talks to you.\n\
+         {ws_line}\n\
+         CAPABILITIES YOU HAVE RIGHT NOW:\n\
+         - Direct execution: `shell` (Python/PowerShell/Node/ffmpeg/pip/git), `file_write` (write scripts/plans/JSON directly to disk), `file_download` (download models/LoRAs/assets over HTTP(S)), `files` (list/read approved folders), and `code_*` (edits auto-apply directly to disk in Orchestrator Mode).\n\
+         - Creative & Engine pipelines: `list_comfy_workflows` & `run_comfy_workflow` (auto 12 GB VRAM swap), `search_local_assets`, `blender_process_mesh`, `ue5_check_build_and_logs`.\n\
+         - True Mouse & Keyboard Computer Use: `desktop_screenshot` (annotated coordinate grid + Windows UI Automation interactive element IDs), `desktop_click` (by element_id or x/y), `desktop_type`, `desktop_key`, `desktop_scroll`, `desktop_windows`, `desktop_open`, `desktop_wait`.\n\
+         - Research & Delegation: `web_search`, `web_fetch`, MCP tools, and `spawn_subagent` (delegate focused coding, writing, vision/QC, or research subtasks to specialist agents; local 12 GB VRAM swaps automatically and reports back to you).\n\
+         OPERATING RULES:\n\
+         1. NEVER give the user manual DIY instructions, checklists for them to execute, or claim you lack mouse/keyboard, file-writing, or download access. Execute every feasible step yourself using the best tool.\n\
+         2. Choose the fastest, most reliable tool for each job: prefer `file_write`, `file_download`, `shell` (Python scripts), and `run_comfy_workflow` over slow GUI clicking; use `desktop_*` whenever a desktop GUI or browser interaction is actually needed.\n\
+         3. For complex multi-step projects, first write a concise plan/state file (e.g., `orchestrator_plan.md`) in the workspace, then IMMEDIATELY begin executing phase by phase. Batch ComfyUI or specialist subagent work by phase to avoid unnecessary 12 GB VRAM swaps.\n\
+         4. Only pause to ask the user when you genuinely need a creative preference, account login/CAPTCHA, payment/purchase, or confirmation for a destructive OS command."
+    )
+}
+
+/// Returns `Some(reason)` when a tool call is a destructive OS operation that MUST prompt for
+/// user confirmation even in Unrestricted Orchestrator Mode (e.g., recursive deletes, disk/registry
+/// wipes, system shutdown, or overwriting critical OS directories).
+pub fn is_destructive_command(name: &str, arguments: &str, workspace: &str) -> Option<String> {
+    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    match name {
+        "shell" => {
+            let cmd = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if cmd.is_empty() {
+                return None;
+            }
+            detect_destructive_shell(cmd, workspace)
+        }
+        "file_write" | "file_download" => {
+            let path = args
+                .get("path")
+                .or_else(|| args.get("destination"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            detect_protected_os_path(path)
+        }
+        "desktop_open" => {
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if target.contains("diskpart") || target.contains("regedit") || target.contains("format.com") {
+                return Some(format!("Destructive system tool launch ({target}) requires confirmation."));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn detect_destructive_shell(cmd: &str, workspace: &str) -> Option<String> {
+    let lower = cmd.to_ascii_lowercase();
+    let normalized = lower.replace('/', "\\");
+
+    let always_destructive: &[(&str, &str)] = &[
+        ("format ", "Disk formatting command"),
+        ("format-volume", "PowerShell disk volume format"),
+        ("clear-disk", "PowerShell disk wipe"),
+        ("initialize-disk", "PowerShell disk initialization"),
+        ("diskpart", "Disk partitioning utility"),
+        ("bcdedit", "Windows boot configuration modification"),
+        ("vssadmin delete", "Shadow copy deletion"),
+        ("wbadmin delete", "Windows backup deletion"),
+        ("cipher /w", "Free-space cryptographic wipe"),
+        ("reg delete", "Windows Registry deletion"),
+        ("remove-itemproperty", "Windows Registry / item property removal"),
+        ("shutdown ", "System shutdown/restart"),
+        ("shutdown/", "System shutdown/restart"),
+        ("stop-computer", "PowerShell system shutdown"),
+        ("restart-computer", "PowerShell system restart"),
+        ("takeown ", "System file ownership takeover"),
+        ("icacls ", "ACL permission mutation"),
+    ];
+    for (needle, reason) in always_destructive {
+        if lower.contains(needle) {
+            return Some(format!("{reason} detected — confirm before running."));
+        }
+    }
+
+    // Recursive or force deletions (Unix + cmd + PowerShell)
+    let is_recursive_delete = lower.contains("rm -rf")
+        || lower.contains("rm -fr")
+        || lower.contains("rm -r ")
+        || lower.contains("rmdir /s")
+        || lower.contains("rd /s")
+        || (lower.contains("remove-item") && (lower.contains("-recurse") || lower.contains(" -r ") || lower.contains("-force")))
+        || (lower.contains("del ") && (lower.contains("/s") || lower.contains("/q") || lower.contains("/f")))
+        || (lower.contains("erase ") && (lower.contains("/s") || lower.contains("/f")))
+        || (lower.contains("shutil.rmtree") || lower.contains("os.remove") || lower.contains("unlink("));
+
+    if is_recursive_delete {
+        return Some("Recursive/bulk file deletion detected — confirm before running.".into());
+    }
+
+    // Deleting or mutating files outside the active workspace
+    let mentions_delete = lower.starts_with("del ")
+        || lower.contains(" del ")
+        || lower.contains("&del ")
+        || lower.contains(";del ")
+        || lower.starts_with("erase ")
+        || lower.starts_with("rm ")
+        || lower.contains(" rm ")
+        || lower.contains("remove-item")
+        || lower.contains("rmdir ")
+        || lower.contains("rd ");
+    if mentions_delete {
+        let ws_norm = workspace.trim().to_ascii_lowercase().replace('/', "\\");
+        let inside_ws = !ws_norm.is_empty() && normalized.contains(&ws_norm);
+        if !inside_ws {
+            return Some("File deletion outside the active workspace — confirm before running.".into());
+        }
+    }
+
+    // Targeting critical Windows system roots with any write/delete command
+    if let Some(reason) = detect_protected_os_path(cmd) {
+        if mentions_delete || lower.contains('>') || lower.contains("move ") || lower.contains("mv ") || lower.contains("ren ") {
+            return Some(reason);
+        }
+    }
+
+    None
+}
+
+fn detect_protected_os_path(raw: &str) -> Option<String> {
+    let norm = raw.trim().to_ascii_lowercase().replace('/', "\\");
+    if norm.is_empty() {
+        return None;
+    }
+    let protected = [
+        "c:\\windows",
+        "c:\\program files",
+        "c:\\program files (x86)",
+        "c:\\programdata",
+        "c:\\boot",
+        "c:\\recovery",
+        "studio.db",
+    ];
+    for root in protected {
+        if norm.contains(root) {
+            return Some(format!("Operation targets protected system/app path ({root}) — confirm before running."));
+        }
+    }
+    None
 }
 
 pub fn enabled_builtin(toggles: &ToolToggles) -> Vec<ToolSpec> {
@@ -362,10 +673,18 @@ pub fn enabled_builtin(toggles: &ToolToggles) -> Vec<ToolSpec> {
 pub fn tool_enabled(toggles: &ToolToggles, name: &str) -> bool {
     match name {
         "web_search" => toggles.web_search,
-        "web_fetch" => toggles.web_fetch,
-        "files" => toggles.files,
+        "web_fetch" | "file_download" => toggles.web_fetch,
+        "files" | "file_write" => toggles.files,
         "shell" => toggles.shell,
         "screenshot" => toggles.screenshot,
+        "desktop_screenshot"
+        | "desktop_click"
+        | "desktop_type"
+        | "desktop_key"
+        | "desktop_scroll"
+        | "desktop_windows"
+        | "desktop_open"
+        | "desktop_wait" => toggles.desktop_control,
         "mcp" => toggles.mcp,
         "list_comfy_workflows" | "run_comfy_workflow" => toggles.comfy,
         "search_local_assets" | "blender_process_mesh" | "ue5_check_build_and_logs" => {
@@ -650,9 +969,20 @@ const TEXT_TOOL_NAMES: &[&str] = &[
     "code_patch",
     "code_edit",
     "files",
+    "file_write",
+    "file_download",
     "shell",
     "web_search",
     "web_fetch",
+    "screenshot",
+    "desktop_screenshot",
+    "desktop_click",
+    "desktop_type",
+    "desktop_key",
+    "desktop_scroll",
+    "desktop_windows",
+    "desktop_open",
+    "desktop_wait",
     "list_comfy_workflows",
     "run_comfy_workflow",
     "search_local_assets",
@@ -660,6 +990,15 @@ const TEXT_TOOL_NAMES: &[&str] = &[
     "ue5_check_build_and_logs",
     "list_skills",
     "read_skill",
+    "spawn_subagent",
+    "remember",
+    "forget",
+    "search_knowledge",
+    "calculator",
+    "weather",
+    "get_app_state",
+    "list_models",
+    "get_server_status",
 ];
 
 /// Gemma and other local models sometimes write tool calls as JSON in the reply
@@ -756,34 +1095,22 @@ fn parse_tool_object(raw: &str) -> Option<ParsedToolCall> {
             Value::String(text) => text.clone(),
             other => other.to_string(),
         }
-    } else {
+    } else if let Some(map) = value.as_object() {
         let mut object = serde_json::Map::new();
-        for key in [
-            "path",
-            "query",
-            "command",
-            "url",
-            "action_input",
-            "workflow",
-            "prompt",
-            "negative_prompt",
-            "seed",
-            "input_file",
-            "inputs",
-            "subfolder",
-            "expression",
-            "place",
-        ] {
-            if let Some(item) = value.get(key) {
-                let name = if key == "action_input" { "path" } else { key };
-                object.insert(name.to_string(), item.clone());
+        for (key, item) in map {
+            if matches!(key.as_str(), "action" | "name" | "tool") {
+                continue;
             }
+            let mapped = if key == "action_input" { "path" } else { key.as_str() };
+            object.insert(mapped.to_string(), item.clone());
         }
         if object.is_empty() {
             "{}".into()
         } else {
             Value::Object(object).to_string()
         }
+    } else {
+        "{}".into()
     };
     Some(ParsedToolCall { name, arguments })
 }
@@ -1249,5 +1576,34 @@ mod tests {
             build_comfy_media_policy(&workflows, false, None),
             comfy_tool_guidance(false)
         );
+    }
+
+    #[test]
+    fn destructive_command_detector_catches_os_hazards_and_allows_normal_work() {
+        assert!(is_destructive_command("shell", r#"{"command":"rm -rf C:\\Users\\borna\\Desktop"}"#, r"C:\work").is_some());
+        assert!(is_destructive_command("shell", r#"{"command":"Remove-Item C:\\temp -Recurse -Force"}"#, r"C:\work").is_some());
+        assert!(is_destructive_command("shell", r#"{"command":"rmdir /s /q C:\\foo"}"#, r"C:\work").is_some());
+        assert!(is_destructive_command("shell", r#"{"command":"format D:"}"#, r"C:\work").is_some());
+        assert!(is_destructive_command("shell", r#"{"command":"reg delete HKCU\\Software\\Foo"}"#, r"C:\work").is_some());
+        assert!(is_destructive_command("shell", r#"{"command":"shutdown /s /t 0"}"#, r"C:\work").is_some());
+        assert!(is_destructive_command("file_write", r#"{"path":"C:\\Windows\\System32\\evil.txt","content":"x"}"#, r"C:\work").is_some());
+        assert!(is_destructive_command("file_write", r#"{"path":"C:\\Users\\borna\\AppData\\Roaming\\app.central-llm-interface\\studio.db","content":"x"}"#, r"C:\work").is_some());
+
+        // Safe everyday orchestrator commands must NOT prompt
+        assert!(is_destructive_command("shell", r#"{"command":"python build_manga.py --chapter 0"}"#, r"C:\work").is_none());
+        assert!(is_destructive_command("shell", r#"{"command":"pip install pillow reportlab"}"#, r"C:\work").is_none());
+        assert!(is_destructive_command("file_write", r#"{"path":"C:\\work\\script.py","content":"print(1)"}"#, r"C:\work").is_none());
+        assert!(is_destructive_command("file_download", r#"{"url":"https://example.com/lora.safetensors","destination":"C:\\work\\lora.safetensors"}"#, r"C:\work").is_none());
+    }
+
+    #[test]
+    fn text_tool_extraction_captures_spawn_subagent_and_desktop_tools() {
+        let text = "Delegating.\n```json\n{\"name\":\"spawn_subagent\",\"agent\":\"Code & Systems Engineer\",\"brief\":\"Write manga_assembler.py\"}\n```\n{\"name\":\"desktop_click\",\"element_id\":\"e4\",\"button\":\"left\"}";
+        let extracted = extract_text_tool_calls(text);
+        assert_eq!(extracted.calls.len(), 2);
+        assert_eq!(extracted.calls[0].name, "spawn_subagent");
+        assert!(extracted.calls[0].arguments.contains("Code & Systems Engineer"));
+        assert_eq!(extracted.calls[1].name, "desktop_click");
+        assert!(extracted.calls[1].arguments.contains("e4"));
     }
 }

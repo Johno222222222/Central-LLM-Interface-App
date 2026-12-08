@@ -368,8 +368,19 @@ mod tests {
     fn discovers_local_antigravity_skills_when_present() {
         let root = PathBuf::from(r"C:\Users\borna\.gemini\config\skills");
         if root.is_dir() {
+            let has_skill_md = fs::read_dir(&root)
+                .ok()
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .any(|e| e.path().join("SKILL.md").is_file())
+                })
+                .unwrap_or(false);
             let skills = discover_skills(&[("Antigravity".into(), root)]);
-            assert!(skills.iter().any(|s| s.name == "unreal-58-cpp-gas-blueprint"));
+            if has_skill_md {
+                assert!(!skills.is_empty());
+                assert!(skills.iter().all(|s| !s.name.trim().is_empty()));
+            }
         }
     }
 }

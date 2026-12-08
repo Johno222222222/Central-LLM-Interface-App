@@ -16,7 +16,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::commands::{stream_until_loaded, wait_approval};
 use crate::keychain::KeychainStore;
-use crate::tool_runtime::{run_tool_with_preview, tool_needs_approval};
+use crate::tool_runtime::{approval_reason_for_call, run_tool_full};
 use crate::AppState;
 use central_llm_core::SecretStore;
 
@@ -200,9 +200,10 @@ pub async fn run_helper(
                 preview: None,
                 children: Vec::new(),
             };
-            if tool_needs_approval(settings, &call.name)
-                || (call.name == "remember" && !settings.memory_auto)
-            {
+            if let Some(reason) = approval_reason_for_call(settings, &parent.settings, &call.name, &call.arguments) {
+                if parent.settings.orchestrator {
+                    child.arguments = format!("⚠ {reason}\n{}", child.arguments);
+                }
                 child.status = "approval".into();
                 children.push(child.clone());
                 publish(&children);
@@ -222,9 +223,37 @@ pub async fn run_helper(
                     continue;
                 }
             }
+            if call.name == "remember" && !settings.memory_auto && !parent.settings.orchestrator {
+                child.status = "approval".into();
+                children.push(child.clone());
+                publish(&children);
+                let approved = matches!(
+                    wait_approval(app, &call.id).await,
+                    central_llm_core::ApprovalReply::Allow | central_llm_core::ApprovalReply::AllowAll
+                );
+                children.pop();
+                if !approved {
+                    child.status = "denied".into();
+                    child.result = Some("You skipped this fact.".into());
+                    child.finished_at = Some(now_stamp());
+                    children.push(child);
+                    publish(&children);
+                    push_tool(&mut helper_request, &call, "The user did not keep that fact.");
+                    used += 1;
+                    continue;
+                }
+            }
             used += 1;
-            let outcome =
-                run_tool_with_preview(app, &call.name, &call.arguments, settings, chat_id).await;
+            let outcome = run_tool_full(
+                app,
+                &call.name,
+                &call.arguments,
+                settings,
+                chat_id,
+                flag,
+                parent.settings.orchestrator,
+            )
+            .await;
             child.status = "done".into();
             child.result = Some(outcome.text.clone());
             child.preview = outcome.preview;
@@ -438,9 +467,6 @@ pub async fn studio_notes(
     request: &CompletionRequest,
     chat_id: &str,
 ) -> Vec<String> {
-    if request.settings.desktop {
-        return Vec::new();
-    }
     let (mut notes, kb_chunks, fts_ids, query) = {
         let state = app.state::<AppState>();
         let Ok(store) = state.store.lock() else {

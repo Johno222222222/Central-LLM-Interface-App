@@ -63,7 +63,7 @@ const SETTINGS_SECTIONS: SectionMeta[] = [
     subtitle: "Specialist handoffs, agents, rules, skills, memory & MCP",
     cardCount: 4,
     focusTargets: ["orchestration", "rules", "memory", "plugins"],
-    keywords: "orchestration planner executor reviewer handoff vram swap agent agents rules rule skill skills skill.md library memory fact facts plugins mcp server",
+    keywords: "orchestration orchestrator unrestricted default mode autonomous planner executor reviewer handoff vram swap agent agents rules rule skill skills skill.md library memory fact facts plugins mcp server",
   },
   {
     id: "automation",
@@ -106,7 +106,7 @@ const SETTINGS_CARD_INDEX: SettingsCardDef[] = [
   { id: "ollama", section: "engines", keywords: "ollama base url local cloud test connection" },
   { id: "webSearch", section: "engines", keywords: "web search brave api key credential" },
   { id: "providers", section: "engines", keywords: "providers keys openai anthropic gemini deepseek openrouter ollama cloud api key" },
-  { id: "orchestration", section: "rules", keywords: "orchestration planner executor reviewer handoff vram swap agent agents subagent" },
+  { id: "orchestration", section: "rules", keywords: "orchestration orchestrator unrestricted default mode step cap autonomous planner executor reviewer handoff vram swap agent agents subagent" },
   { id: "rules", section: "rules", keywords: "rules skill skills skill.md library global workspace glob markdown" },
   { id: "memory", section: "rules", keywords: "memory facts remember auto memory" },
   { id: "plugins", section: "rules", keywords: "plugins mcp server tool discovery import" },
