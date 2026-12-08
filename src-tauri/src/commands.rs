@@ -928,17 +928,38 @@ pub async fn send_message(
         user_images.push(image);
     }
 
+    let overrides = guard(&state.store)?
+        .model_context_overrides()
+        .unwrap_or_default();
+    let has_new_images = !user_images.is_empty();
+    vision_gate(
+        &settings,
+        &overrides,
+        chat.provider,
+        &chat.model_id,
+        has_new_images,
+    )?;
+    let model_accepts_images = vision_gate(
+        &settings,
+        &overrides,
+        chat.provider,
+        &chat.model_id,
+        true,
+    )
+    .is_ok();
+
     let mut outgoing = Vec::new();
     for message in &chat.messages {
         let mut images = Vec::new();
-        for file in &message.attachments {
-            if let Ok((_, image)) = load_image(&state.data_dir, &file.path) {
-                images.push(image);
+        if model_accepts_images {
+            for file in &message.attachments {
+                if let Ok((_, image)) = load_image(&state.data_dir, &file.path) {
+                    images.push(image);
+                }
             }
         }
         push_history_message(&mut outgoing, message, images);
     }
-    let has_new_images = !user_images.is_empty();
     let mut user_turn = OutgoingMessage::text("user", content.clone());
     user_turn.images = user_images;
     outgoing.push(user_turn);
@@ -960,17 +981,6 @@ pub async fn send_message(
     } else {
         chat.title.clone()
     };
-    let overrides = guard(&state.store)?
-        .model_context_overrides()
-        .unwrap_or_default();
-    let has_images = has_new_images || chat_has_images(&chat);
-    vision_gate(
-        &settings,
-        &overrides,
-        chat.provider,
-        &chat.model_id,
-        has_images,
-    )?;
     if chat.provider == ProviderId::Local {
         let mut process = guard(&state.llama)?;
         sync_runtime(
@@ -1394,16 +1404,19 @@ async fn run_stream(
     } else {
         (None, Vec::new())
     };
-    if let Some(ref img_path) = latest_image_path {
-        request.messages.insert(
-            0,
-            OutgoingMessage::text(
-                "system",
-                format!(
-                    "The user attached an image to this conversation ({img_path}). Visually inspect the attached image directly before answering, proposing designs, or editing it."
+    let request_has_images = request.messages.iter().any(|m| !m.images.is_empty());
+    if request_has_images {
+        if let Some(ref img_path) = latest_image_path {
+            request.messages.insert(
+                0,
+                OutgoingMessage::text(
+                    "system",
+                    format!(
+                        "The user attached an image to this conversation ({img_path}). Visually inspect the attached image directly before answering, proposing designs, or editing it."
+                    ),
                 ),
-            ),
-        );
+            );
+        }
     }
     if !request.tools.is_empty() {
         if request
@@ -3583,13 +3596,22 @@ fn spawn_reply(app: AppHandle, state: &AppState, chat_id: &str) -> Result<SendSt
     let overrides = guard(&state.store)?
         .model_context_overrides()
         .unwrap_or_default();
+    let last_user_has_images = !user.attachments.is_empty();
     vision_gate(
         &settings,
         &overrides,
         chat.provider,
         &chat.model_id,
-        chat_has_images(&chat),
+        last_user_has_images,
     )?;
+    let model_accepts_images = vision_gate(
+        &settings,
+        &overrides,
+        chat.provider,
+        &chat.model_id,
+        true,
+    )
+    .is_ok();
     if chat.provider == ProviderId::Local {
         let mut process = guard(&state.llama)?;
         sync_runtime(
@@ -3612,9 +3634,11 @@ fn spawn_reply(app: AppHandle, state: &AppState, chat_id: &str) -> Result<SendSt
     let mut outgoing = Vec::new();
     for message in &chat.messages {
         let mut images = Vec::new();
-        for file in &message.attachments {
-            if let Ok((_, image)) = load_image(&state.data_dir, &file.path) {
-                images.push(image);
+        if model_accepts_images {
+            for file in &message.attachments {
+                if let Ok((_, image)) = load_image(&state.data_dir, &file.path) {
+                    images.push(image);
+                }
             }
         }
         push_history_message(&mut outgoing, message, images);

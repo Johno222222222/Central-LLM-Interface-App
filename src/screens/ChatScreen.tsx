@@ -912,16 +912,16 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
       text = stripped;
     }
     try {
-      const hasImages = pending.length > 0 || activeChat.messages.some((m) => m.attachments.length > 0);
+      const hasNewImages = pending.length > 0;
       if (activeChat.settings.autoRoute) {
         activeChat = await applyAutoRouteIfEnabled(
           activeChat,
-          hasImages,
+          hasNewImages,
           activeChat.settings.code,
           Boolean(activeChat.settings.plan),
         );
       }
-      if (hasImages) {
+      if (hasNewImages) {
         activeChat = (await ensureVisionModelForImage(activeChat)) ?? activeChat;
       }
       if (editingId) {
