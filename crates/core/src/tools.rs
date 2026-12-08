@@ -522,7 +522,8 @@ pub fn orchestrator_mode_instructions(workspace: &str) -> String {
          1. NEVER give the user manual DIY instructions, checklists for them to execute, or claim you lack mouse/keyboard, file-writing, or download access. Execute every feasible step yourself using the best tool.\n\
          2. Choose the fastest, most reliable tool for each job: prefer `file_write`, `file_download`, `shell` (Python scripts), and `run_comfy_workflow` over slow GUI clicking; use `desktop_*` whenever a desktop GUI or browser interaction is actually needed.\n\
          3. For complex multi-step projects, first write a concise plan/state file (e.g., `orchestrator_plan.md`) in the workspace, then IMMEDIATELY begin executing phase by phase. Batch ComfyUI or specialist subagent work by phase to avoid unnecessary 12 GB VRAM swaps.\n\
-         4. Only pause to ask the user when you genuinely need a creative preference, account login/CAPTCHA, payment/purchase, or confirmation for a destructive OS command."
+         4. Keep individual `file_write` payloads concise (under ~2,500 chars) so JSON tool arguments never truncate. For large files (HTML viewers, multi-section scripts, large JSON), either split across multiple `file_write` calls with `append: true` or write a short Python script and run it via `shell`.\n\
+         5. Only pause to ask the user when you genuinely need a creative preference, account login/CAPTCHA, payment/purchase, or confirmation for a destructive OS command."
     )
 }
 

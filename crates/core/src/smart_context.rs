@@ -201,6 +201,10 @@ pub fn compact_chat_transcript(messages: &[ChatMessage], max_chars: usize) -> St
                 .collect();
             entry.push_str(&format!(" [tools: {}]", names.join(", ")));
         }
+        if matches!(msg.status.as_str(), "error" | "cut_off") && !msg.stop_reason.trim().is_empty() {
+            let reason_excerpt: String = msg.stop_reason.trim().chars().take(240).collect();
+            entry.push_str(&format!(" [status={}: {}]", msg.status, reason_excerpt));
+        }
         blocks.push(entry);
     }
     if blocks.is_empty() {

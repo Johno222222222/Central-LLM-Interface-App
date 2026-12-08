@@ -155,6 +155,11 @@ fn openai_body(request: &CompletionRequest) -> Value {
         "top_p": request.settings.top_p,
     });
     let effective_max_tokens = if request.provider == ProviderId::Local
+        && request.settings.orchestrator
+        && request.settings.max_tokens < 8_192
+    {
+        8_192
+    } else if request.provider == ProviderId::Local
         && (!request.tools.is_empty() || request.settings.think)
         && request.settings.max_tokens <= 1_024
     {
@@ -176,11 +181,14 @@ fn openai_body(request: &CompletionRequest) -> Value {
             json!("none")
         };
         if !request.tools.is_empty() {
-            // Keep tool-calling JSON syntax clean: aggressive DRY/frequency penalties corrupt quotes and colons into backticks.
-            body["repeat_penalty"] = json!(1.03);
+            // Keep tool-calling JSON syntax clean (frequency_penalty=0) while preventing local Gemma/Qwen repetition loops.
+            body["repeat_penalty"] = json!(1.06);
             body["frequency_penalty"] = json!(0.0);
-            body["presence_penalty"] = json!(0.0);
-            body["dry_multiplier"] = json!(0.0);
+            body["presence_penalty"] = json!(0.15);
+            body["dry_multiplier"] = json!(0.25);
+            body["dry_base"] = json!(1.75);
+            body["dry_allowed_length"] = json!(3);
+            body["dry_penalty_last_n"] = json!(256);
         } else {
             // Keep a local text-only model from looping the same sentence until max tokens.
             body["repeat_penalty"] = json!(1.1);
@@ -1128,13 +1136,18 @@ mod tests {
     }
 
     #[test]
-    fn local_tool_calls_disable_aggressive_dry_and_frequency_penalties() {
+    fn local_tool_calls_use_json_safe_anti_loop_sampling_and_orchestrator_token_floor() {
         let mut request = text_request(ProviderId::Local);
         request.tools = crate::comfy_tools();
         let body = build_body(&request);
-        assert_eq!(body["repeat_penalty"], 1.03);
+        assert_eq!(body["repeat_penalty"], 1.06);
         assert_eq!(body["frequency_penalty"], 0.0);
-        assert_eq!(body["presence_penalty"], 0.0);
-        assert_eq!(body["dry_multiplier"], 0.0);
+        assert_eq!(body["presence_penalty"], 0.15);
+        assert_eq!(body["dry_multiplier"], 0.25);
+
+        request.settings.orchestrator = true;
+        request.settings.max_tokens = 4_096;
+        let orch_body = build_body(&request);
+        assert_eq!(orch_body["max_tokens"], 8_192);
     }
 }

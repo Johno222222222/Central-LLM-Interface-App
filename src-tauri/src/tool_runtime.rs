@@ -182,7 +182,23 @@ pub async fn run_tool_full(
     flag: &AtomicBool,
     orchestrator: bool,
 ) -> ToolExecution {
-    let args: Value = serde_json::from_str(arguments).unwrap_or(json!({}));
+    let trimmed_args = arguments.trim();
+    let args: Value = if trimmed_args.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str::<Value>(trimmed_args) {
+            Ok(v) => v,
+            Err(err) => {
+                return ToolExecution {
+                    text: format!(
+                        "Malformed or truncated JSON arguments for {name} ({err}). Keep each tool payload concise (under ~2,500 chars); for large files, split across multiple file_write calls with append=true or run a short Python generator script via shell."
+                    ),
+                    preview: None,
+                    image: None,
+                };
+            }
+        }
+    };
     if let Some(rest) = name.strip_prefix("mcp_") {
         let text = call_named_mcp(settings, rest, &args);
         return ToolExecution {

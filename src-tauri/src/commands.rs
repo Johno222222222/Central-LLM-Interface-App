@@ -1365,10 +1365,11 @@ async fn run_stream(
         let note = if folder.is_empty() {
             "Code mode is on, but no workspace folder is chosen yet.".to_string()
         } else {
-            let budget = (limit as usize).saturating_mul(4).saturating_mul(60) / 100;
-            let brief = crate::code_workspace::project_brief(std::path::Path::new(folder), budget.max(8_000));
+            let max_brief = if request.settings.orchestrator { 6_000 } else { 12_000 };
+            let budget = ((limit as usize).saturating_mul(4).saturating_mul(25) / 100).min(max_brief);
+            let brief = crate::code_workspace::project_brief(std::path::Path::new(folder), budget.max(3_000));
             format!(
-                "Workspace: {folder}. Cite paths from the project files below. Do not say a listed file likely exists. Use code_read or code_list only for workspace files not already excerpted below; other enabled tools (such as list_comfy_workflows and run_comfy_workflow) remain available whenever relevant. code_edit only when the user asked for a change.\n\n{brief}"
+                "Workspace: {folder}. Cite paths from the project files below. Do not say a listed file likely exists. Use code_read, code_list, or files to read full file contents on demand; other enabled tools remain available whenever relevant.\n\n{brief}"
             )
         };
         request
@@ -1625,11 +1626,14 @@ async fn run_stream(
                 }),
         };
         if tool_json_parse_err && !request.tools.is_empty() && !flag.load(Ordering::Relaxed) {
-            if request.provider == ProviderId::Local && json_tool_retries < 1 {
+            if request.provider == ProviderId::Local && json_tool_retries < 2 {
                 json_tool_retries += 1;
+                if request.settings.max_tokens < 8_192 {
+                    request.settings.max_tokens = 8_192;
+                }
                 request.messages.push(OutgoingMessage::text(
                     "user",
-                    "Your previous tool call had invalid JSON. Emit one concise, valid JSON tool call using a workflow index (e.g. \"5\") and a short prompt, or answer in plain text.",
+                    "Your previous tool call was cut off or had invalid JSON (usually because the payload was too long for a single JSON string). Keep each tool call concise (under ~2,500 chars): split large files across multiple `file_write` calls using `append: true`, or write a short Python script and run it via `shell`. Retry with valid JSON now.",
                 ));
                 continue;
             }
@@ -1639,7 +1643,7 @@ async fn run_stream(
             fallback_req.messages.push(OutgoingMessage::text(
                 "user",
                 format!(
-                    "Native tool-call JSON failed to parse. Reply cleanly in plain text, OR if you need to call one tool ({}), output ONLY a single valid JSON object like {{\"name\":\"list_comfy_workflows\",\"arguments\":{{}}}} with properly escaped quotes.",
+                    "Native tool-call JSON failed to parse. Reply cleanly in plain text, OR if you need to call one tool ({}), output ONLY a single concise valid JSON object with properly escaped quotes (split large files with append=true or use a short Python script).",
                     tool_names.join(", ")
                 ),
             ));
