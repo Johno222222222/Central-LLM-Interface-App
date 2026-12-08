@@ -920,6 +920,56 @@ fn workspace_child(root: &std::path::Path, relative: &str) -> std::path::PathBuf
     central_llm_core::workspace_file(root, relative).unwrap_or_else(|_| root.to_path_buf())
 }
 
+#[cfg(windows)]
+fn detect_windows_python_dir() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = vec![
+        PathBuf::from(r"C:\Python315"),
+        PathBuf::from(r"C:\Python314"),
+        PathBuf::from(r"C:\Python313"),
+        PathBuf::from(r"C:\Python312"),
+        PathBuf::from(r"C:\Python311"),
+    ];
+    if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+        let py_root = PathBuf::from(local_app).join("Programs").join("Python");
+        if let Ok(entries) = std::fs::read_dir(py_root) {
+            let mut found: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.join("python.exe").is_file())
+                .collect();
+            found.sort();
+            found.reverse();
+            candidates.extend(found);
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("python.exe").is_file())
+}
+
+#[cfg(windows)]
+fn normalize_windows_python_command(command: &str, python_dir: Option<&Path>) -> String {
+    let Some(dir) = python_dir else {
+        return command.to_string();
+    };
+    if dir.join("python3.exe").is_file() {
+        return command.to_string();
+    }
+    let py_exe = dir.join("python.exe");
+    let py_str = py_exe.display().to_string();
+    let trimmed = command.trim_start();
+    if let Some(rest) = trimmed
+        .strip_prefix("python3 ")
+        .or_else(|| trimmed.strip_prefix("python3\t"))
+    {
+        return format!("\"{py_str}\" {rest}");
+    }
+    if trimmed.eq_ignore_ascii_case("python3") {
+        return format!("\"{py_str}\"");
+    }
+    command.replace(" python3 ", &format!(" \"{py_str}\" "))
+}
+
 fn shell(command: &str, cwd: Option<&std::path::Path>, timeout_secs: u64, orchestrator: bool) -> String {
     if command.trim().is_empty() {
         return "There was no command to run.".into();
@@ -930,13 +980,29 @@ fn shell(command: &str, cwd: Option<&std::path::Path>, timeout_secs: u64, orches
             return "Do not write files in Temp. Use code_edit with a path relative to the workspace, and only when the user asked for a code change.".into();
         }
     }
+    #[cfg(windows)]
+    let (effective_cmd, py_dir) = {
+        let dir = detect_windows_python_dir();
+        let norm = normalize_windows_python_command(command, dir.as_deref());
+        (norm, dir)
+    };
+    #[cfg(not(windows))]
+    let effective_cmd = command.to_string();
+
     let mut process = if cfg!(windows) {
         let mut cmd = Command::new("cmd");
-        cmd.args(["/C", command]);
+        cmd.args(["/C", &effective_cmd]);
+        #[cfg(windows)]
+        if let Some(dir) = py_dir.as_ref() {
+            let scripts = dir.join("Scripts");
+            let current_path = std::env::var("PATH").unwrap_or_default();
+            let patched_path = format!("{};{};{}", dir.display(), scripts.display(), current_path);
+            cmd.env("PATH", patched_path);
+        }
         cmd
     } else {
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", command]);
+        cmd.args(["-c", &effective_cmd]);
         cmd
     };
     if let Some(cwd) = cwd {

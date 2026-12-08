@@ -922,7 +922,19 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
         );
       }
       if (hasNewImages) {
+        const beforeVision = {
+          prevProvider: activeChat.provider,
+          prevModelId: activeChat.modelId,
+          prevPlan: Boolean(activeChat.settings.plan),
+        };
         activeChat = (await ensureVisionModelForImage(activeChat)) ?? activeChat;
+        if (
+          !reviewSnapshot &&
+          (activeChat.modelId !== beforeVision.prevModelId ||
+            activeChat.provider !== beforeVision.prevProvider)
+        ) {
+          reviewSnapshot = beforeVision;
+        }
       }
       if (editingId) {
         const started = await api.editMessage(activeChat.id, editingId, text);
@@ -950,13 +962,13 @@ export function ChatScreen({ active = true }: { active?: boolean } = {}) {
       );
       if (isReviewTurn) {
         void api.setMessagePlanState(started.assistant.id, "audit").catch(() => undefined);
-        if (reviewSnapshot) {
-          reviewRestoreRef.current = {
-            chatId: activeChat.id,
-            messageId: started.assistant.id,
-            ...reviewSnapshot,
-          };
-        }
+      }
+      if (reviewSnapshot) {
+        reviewRestoreRef.current = {
+          chatId: activeChat.id,
+          messageId: started.assistant.id,
+          ...reviewSnapshot,
+        };
       }
       const assistantMsg = isReviewTurn
         ? { ...started.assistant, planMode: true, planState: "audit" }
